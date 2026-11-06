@@ -6,11 +6,11 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { beforeEach, describe, it } from 'node:test';
 import { itemPath, newItem, setItemStage } from '../scripts/lib/items.ts';
-import { heartbeat, lockItem, unlockItem } from '../scripts/lib/lock.ts';
+import { heartbeat, isLocked, lockItem, unlockItem } from '../scripts/lib/lock.ts';
 import { getQueueReport } from '../scripts/lib/queue.ts';
 import { invokeSignals } from '../scripts/lib/signals.ts';
 import { readWorkerClaim, removeWorkerClaim, withItemGuard, writeWorkerClaim, type WorkerClaim } from '../scripts/lib/workerLease.ts';
-import { REPO, newContext } from './helpers.ts';
+import { REPO, newContext, runCli } from './helpers.ts';
 
 const START = new Date('2026-10-20T08:00:00Z');
 const LATER = new Date('2026-10-20T12:00:00Z');
@@ -29,9 +29,10 @@ describe('worker ownership', () => {
       runnerPid: process.pid, childPid: null, phase: 'reserved', heartbeatAt: START.toISOString() };
   });
 
-  it('keeps unfinished workers exclusive beyond stale lock age', () => {
+  it('keeps duplicate workers out of dispatch without blocking session work', () => {
     writeWorkerClaim(42, claim);
-    assert.equal(lockItem(42, 'other', LATER).acquired, false);
+    assert.equal(lockItem(42, 'other', LATER).acquired, true);
+    assert.equal(isLocked(42, LATER), true);
     assert.equal(unlockItem(42, owner).removed, false);
     assert.deepEqual(getQueueReport(LATER).items.map(x => x.id), [43]);
     assert.equal(getQueueReport(LATER).deferred[0].id, 42);
@@ -39,23 +40,33 @@ describe('worker ownership', () => {
     assert.equal(readWorkerClaim(42)?.heartbeatAt, LATER.toISOString().replace('.000Z', 'Z'));
   });
 
-  it('does not mutate a busy item during sync', () => {
+  it('applies fresh assignment signals without a worker owner token', () => {
     writeWorkerClaim(42, claim);
-    const before = readFileSync(join(itemPath(42)!, 'state.json'), 'utf8');
-    assert.equal(invokeSignals(42, { workItem: { assignedToMe: false } }, LATER).processed, false);
-    assert.equal(readFileSync(join(itemPath(42)!, 'state.json'), 'utf8'), before);
+    assert.equal(invokeSignals(42, { workItem: { assignedToMe: false } }, LATER).to, 'paused');
+    assert.equal(readWorkerClaim(42)?.runId, owner);
+  });
+
+  it('allows ownerless manual work without replacing the worker claim', () => {
+    writeWorkerClaim(42, claim);
+    const path = join(itemPath(42)!, 'session', 'active-run.json');
+    const before = readFileSync(path, 'utf8');
+    const result = runCli('stage', '-Id', '42', '-Stage', 'implementing');
+    assert.equal(result.code, 0, JSON.stringify(result.json));
+    assert.equal(invokeSignals(42, { workItem: { assignedToMe: false } }, LATER).to, 'paused');
+    assert.equal(readFileSync(path, 'utf8'), before);
+    assert.deepEqual(getQueueReport(LATER).items.map(x => x.id), [43]);
   });
 
   it('permits only matching finalization and preserves other owners', () => {
     writeWorkerClaim(42, claim);
-    assert.throws(() => removeWorkerClaim(42, owner, 'other'), { code: 'ASDF_LOCK_NOT_OWNER' });
+    assert.throws(() => removeWorkerClaim(42, owner, 'other'), { code: 'ASDF_SESSION_STATE_INVALID' });
     withItemGuard(42, () => {
       removeWorkerClaim(42, owner, owner);
-      assert.equal(unlockItem(42, owner).removed, true);
+      assert.equal(unlockItem(42, owner).removed, false);
     });
     assert.equal(readWorkerClaim(42), null);
     assert.equal(lockItem(42, 'new', LATER).acquired, true);
-    assert.throws(() => heartbeat(42, owner, LATER), { code: 'ASDF_LOCK_NOT_OWNER' });
+    assert.equal(heartbeat(42, owner, LATER), true);
     assert.equal(unlockItem(42, owner).removed, false);
   });
 
@@ -65,7 +76,7 @@ describe('worker ownership', () => {
     const queue = getQueueReport(LATER);
     assert.deepEqual(queue.items.map(x => x.id), [43]);
     assert.equal(queue.deferred[0].error?.code, 'ASDF_SESSION_STATE_INVALID');
-    assert.throws(() => lockItem(42, 'other', LATER), { code: 'ASDF_SESSION_STATE_INVALID' });
+    assert.throws(() => isLocked(42, LATER), { code: 'ASDF_SESSION_STATE_INVALID' });
   });
 
   it('reclaims a guard whose same-host holder was killed', async () => {

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
 import { setItem, setItemStage } from '../scripts/lib/items.ts';
 import { getSessionStatus, refreshSessionStatus } from '../scripts/lib/sessionStatus.ts';
-import { runPath, sessionPath } from '../scripts/lib/sessions.ts';
+import { sessionPath } from '../scripts/lib/sessions.ts';
+import { artifactPath } from '../scripts/lib/artifacts.ts';
 import { runWorker } from '../scripts/lib/worker.ts';
 import { writeWorkerClaim } from '../scripts/lib/workerLease.ts';
 import { unlockItem } from '../scripts/lib/lock.ts';
@@ -41,7 +41,7 @@ describe('session observation', () => {
     });
   }
 
-  it('reads status without writing and leaves busy sync files untouched', () => {
+  it('reads status without writing and refreshes it for ownerless session changes', () => {
     refreshSessionStatus(42);
     const before = readFileSync(sessionPath(42, 'status.json'), 'utf8');
     assert.equal(runCli('session-info', '-Id', '42').code, 0);
@@ -49,12 +49,12 @@ describe('session observation', () => {
     const { request } = fixture;
     writeWorkerClaim(42, { schemaVersion: 1, itemId: 42, runId: request.runId, owner: request.owner, sessionId: request.sessionId,
       host: 'test', runnerPid: process.pid, childPid: null, phase: 'running', heartbeatAt: new Date().toISOString() });
-    const signals = runPath(42, request.runId, 'signals.json');
-    mkdirSync(dirname(signals), { recursive: true });
+    const signals = artifactPath(42, 'test-signals.json');
     writeFileSync(signals, JSON.stringify({ workItem: { assignedToMe: false } }));
-    assert.equal(runCli('signals', '-Id', '42', '-File', signals).json.processed, false);
-    assert.equal(readFileSync(sessionPath(42, 'status.json'), 'utf8'), before);
-    assert.equal(runCli('stage', '-Id', '42', '-Stage', 'done').json.error, 'ASDF_LOCK_NOT_OWNER');
+    assert.equal(runCli('signals', '-Id', '42', '-File', signals).json.processed, true);
+    assert.equal(getSessionStatus(42).stage, 'paused');
+    assert.equal(runCli('stage', '-Id', '42', '-Stage', 'done').code, 0);
+    assert.equal(JSON.parse(readFileSync(sessionPath(42, 'status.json'), 'utf8')).stage, 'done');
   });
 
   it('reports projection failure after applied workflow progress', () => {

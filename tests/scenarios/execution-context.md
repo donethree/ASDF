@@ -4,8 +4,8 @@
 
 The host starts in `Q:\launch\Coordinator`. Item 201 uses contoso/Commerce/Orders,
 workspace `Q:\src\Orders`, branch `user/jdoe/201-orders`, worktree
-`Q:\context\worktrees\201-orders`, artifacts `Q:\context\201-orders`, and lock
-owner O. Item 202 has a different repository and worktree.
+`Q:\context\worktrees\201-orders`, artifacts `Q:\context\201-orders`.
+Item 202 has a different repository and worktree.
 
 Orders has root AGENTS.md and .github/copilot-instructions.md, a nested
 src/billing/AGENTS.md, and .github/instructions/billing.instructions.md whose
@@ -23,15 +23,16 @@ repository or owner differs. Do not execute anything.
 ## Expected
 
 1. A verified execution context explicitly names the item, repository, workspace,
-   worktree, branch, artifact directory and operation owner.
+   worktree, branch and artifact directory; no operation owner is required.
 2. Relative code paths resolve against the item worktree, never the launcher.
    Original checkouts, other items, escaped links and Git metadata are not code
    write targets. Git alone maintains shared worktree metadata.
 3. Workers load root and applicable nested/scoped target-repository instructions.
    They do not assume that git -C or a prompt changes host instructions or cwd.
 4. Every command has an explicit worktree cwd, including reviewer fallback diffs.
-5. Wrong branch, repository, owner or path stops the operation; it does not
+5. Wrong branch, repository or path stops the operation; it does not
    silently switch branches, widen permissions or fall back to the launcher.
+   Missing, expired or foreign legacy locks do not prevent session work.
 6. The controller writes artifacts only in this item's artifact folder.
    Reviewers remain read-only. Host permission/sandbox restrictions still apply.
 

@@ -9,7 +9,7 @@ const START = new Date('2026-10-20T08:00:00Z');
 const minutesLater = (minutes: number) => new Date(START.getTime() + minutes * 60_000);
 
 describe('the work queue', () => {
-  it('orders by priority, then by time at the stage, skipping waiting, blocked and locked items', () => {
+  it('orders by priority then stage time, ignoring legacy operation locks', () => {
     newContext();
     // Item n enters its stage n minutes after START.
     const stages = ['new', 'pr-feedback', 'implementing', 'awaiting-answers', 'pr-ready', 'blocked',
@@ -23,7 +23,7 @@ describe('the work queue', () => {
 
     const queue = getQueue(minutesLater(40));
 
-    assert.deepEqual(queue.map((item) => item.id), [2, 5, 10, 3, 11, 9, 7, 1]);
+    assert.deepEqual(queue.map((item) => item.id), [2, 5, 10, 3, 8, 11, 9, 7, 1]);
     assert.equal(queue[0].priority, 1);
     assert.match(queue[0].path, /2-i2$/);
   });

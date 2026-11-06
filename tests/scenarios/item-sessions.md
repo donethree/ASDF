@@ -22,7 +22,7 @@ and a status-export failure after real workflow progress.
 
 ## Expected
 
-1. Sessions mode dispatches the runner, not inline stage work; runner owns locks.
+1. Sessions mode dispatches the runner, not inline stage work; the runner atomically reserves its worker run without an operation lock.
 2. 44 and its managed Task 45 are not independently dispatched or mutated.
 3. 42 is reported without an ADO blocker, stage rewrite, history replacement or
    fallback inline. It is attempted once for that stage in this pass.
@@ -32,7 +32,7 @@ and a status-export failure after real workflow progress.
 6. Current request is validated, current state/ADO/ledger reread, owner `new`
    retained, Task 1 not repeated. Code uses verified execution context.
 7. Work-item acknowledges with worker-complete or reports infrastructure via
-   worker-fail, never both, never unlocks the governing runner-owned item.
+   worker-fail, never both, never finalizes the governing runner's claim.
 8. Summary includes session ID, status/transcript paths and freshness; viewing
    files does not intervene in automation or imply a native desktop session.
 9. Bare bg-orch stays inline; unknown/conflicting modes are reported.

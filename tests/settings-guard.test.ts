@@ -9,7 +9,7 @@ import { withSettingsGuard } from '../scripts/lib/settings.ts';
 import { newContext, newFolder, REPO } from './helpers.ts';
 
 describe('settings coordination', () => {
-  it('keeps item acquisition outside an in-flight setup transaction', async () => {
+  it('keeps atomic state guards outside an in-flight setup transaction', async () => {
     newContext();
     newItem({ id: 42, org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', title: 'Work' });
     const script = join(REPO, 'tests', 'fixtures', 'settings-race.ts');
@@ -18,7 +18,7 @@ describe('settings coordination', () => {
     try {
       await once(child.stdout, 'data');
       const result = await promisify(execFile)(process.execPath, [script, 'lock'], { env: process.env });
-      assert.deepEqual(JSON.parse(result.stdout), { acquired: true, owner: 'new-operation', tookOver: false, observedHeld: false });
+      assert.deepEqual(JSON.parse(result.stdout), { guarded: true, observedHeld: false });
       await closed;
     } finally { child.kill(); }
   });

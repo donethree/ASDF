@@ -5,8 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { artifactPath, atomicJson, check, text } from './artifacts.ts';
 import { buildCliInvocation, checkCliCapabilities, resolveCopilotExecutable, startCopilot, type CliExecutable, type RunningCli } from './copilotProcess.ts';
 import { getItem, getItems, managedChildReason, STAGE_PRIORITY } from './items.ts';
-import { assertItemOwner, heartbeat, lockItem, unlockItem } from './lock.ts';
-import { getConfig } from './settings.ts';
+import { heartbeat, isLocked } from './lock.ts';
+import { getConfig, withSettingsGuard } from './settings.ts';
 import { confirmBinding, listRuns, readAcknowledgement, readWorkerError, reserveBinding, runPath, writeRun,
   type ErrorInfo, type WorkerOutcome, type WorkerRequest, type WorkerRun } from './sessions.ts';
 import { readWorkerClaim, removeWorkerClaim, withItemGuard, writeWorkerClaim } from './workerLease.ts';
@@ -29,11 +29,10 @@ export async function runWorker(input: { id: number; passId: string }, executabl
   const result: WorkerDispatchResult = { itemId: id, runId: null, sessionId: null, status: 'failed',
     fromStage: '', toStage: '', outcome: null, error: null, observationError: null };
   const owner = randomUUID();
-  let acquired = false;
+  let runReserved = false;
   let run: WorkerRun | null = null;
   let child: RunningCli | null = null;
   let timer: ReturnType<typeof setInterval> | undefined;
-  let ownershipError: ErrorInfo | null = null;
   let heartbeatError: ErrorInfo | null = null;
   let cancelled = false;
   const stop = () => { cancelled = true; child?.terminate(); };
@@ -45,16 +44,13 @@ export async function runWorker(input: { id: number; passId: string }, executabl
     if (managedChildReason(initial, getItems()) || !Object.hasOwn(STAGE_PRIORITY, initial.stage)) {
       result.status = 'deferred'; return result;
     }
-    if (!lockItem(id, owner).acquired) { result.status = 'deferred'; return result; }
-    acquired = true;
-    const state = getItem(id);
-    if (managedChildReason(state, getItems()) || !Object.hasOwn(STAGE_PRIORITY, state.stage)) {
-      result.status = 'deferred'; return result;
-    }
     const config = getConfig();
-    const org = config.orgs.find((o: { org: string }) => o.org.toLowerCase() === String(state.org).toLowerCase());
+    const org = config.orgs.find((o: { org: string }) => o.org.toLowerCase() === String(initial.org).toLowerCase());
     if (!org) fail('ASDF_CONFIG_INVALID', 'work-item organization is not configured');
-    withItemGuard(id, () => {
+    const reserved = withSettingsGuard(() => withItemGuard(id, () => {
+      if (isLocked(id)) return false;
+      const state = getItem(id);
+      if (managedChildReason(state, getItems()) || !Object.hasOwn(STAGE_PRIORITY, state.stage)) return false;
       const previous = listRuns(id);
       if (previous.some(r => !r.endedAt || r.termination === 'unknown')) {
         fail('ASDF_SESSION_RECOVERY_REQUIRED', 'an earlier run has unresolved process ownership');
@@ -69,13 +65,16 @@ export async function runWorker(input: { id: number; passId: string }, executabl
       run = { schemaVersion: 1, request, state: 'reserved', cliMode: binding.provisioning === 'confirmed' || past.some(r => r.termination !== 'not-started') ? 'resume' : 'create',
         startedAt: new Date().toISOString(), endedAt: null, host: hostname(), runnerPid: process.pid, childPid: null,
         termination: 'not-started', cliExitCode: null, finalStage: null, error: null, observationError: null };
-      writeRun(id, run);
-      atomicJson(runPath(id, owner, 'request.json'), request);
       writeWorkerClaim(id, { schemaVersion: 1, itemId: id, owner, runId: owner, sessionId: binding.sessionId,
         host: hostname(), runnerPid: process.pid, childPid: null, phase: 'reserved', heartbeatAt: new Date().toISOString() });
+      runReserved = true;
+      writeRun(id, run);
+      atomicJson(runPath(id, owner, 'request.json'), request);
       result.runId = owner;
       result.sessionId = binding.sessionId;
-    });
+      return true;
+    }));
+    if (!reserved) { result.status = 'deferred'; return result; }
     // TypeScript does not track assignments inside the synchronous guard callback.
     const current = listRuns(id).find(r => r.request.runId === owner)!;
     run = current;
@@ -100,20 +99,13 @@ export async function runWorker(input: { id: number; passId: string }, executabl
       try { heartbeat(id, owner); }
       catch (error) {
         if (error instanceof AsdfError && error.code === 'ASDF_LOCK_BUSY') return;
-        if (error instanceof AsdfError && error.code === 'ASDF_LOCK_NOT_OWNER') ownershipError = info(error);
-        else heartbeatError = info(error);
+        heartbeatError = info(error);
         child?.terminate();
       }
     }, interval);
     const exit = await child.result;
     clearInterval(timer);
     timer = undefined;
-    if (ownershipError) {
-      result.status = 'recovery-needed';
-      result.error = ownershipError;
-      return result;
-    }
-    assertItemOwner(id, owner);
     run.cliExitCode = exit.exitCode;
     run.termination = !exit.started ? 'not-started'
       : !cancelled && !exit.interrupted && !exit.signal ? 'closed' : 'unknown';
@@ -157,10 +149,11 @@ export async function runWorker(input: { id: number; passId: string }, executabl
     if (timer) clearInterval(timer);
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
-    if (acquired && !ownershipError) {
+    if (runReserved) {
       try {
         withItemGuard(id, () => {
-          assertItemOwner(id, owner);
+          const claim = readWorkerClaim(id);
+          check(claim?.runId === owner, 'worker claim changed');
           if (run) {
             run.endedAt = new Date().toISOString();
             run.finalStage = String(getItem(id).stage);
@@ -180,7 +173,6 @@ export async function runWorker(input: { id: number; passId: string }, executabl
               writeRun(id, run);
             }
           }
-          if (!readWorkerClaim(id)) unlockItem(id, owner);
         });
       } catch (error) {
         result.status = 'recovery-needed';

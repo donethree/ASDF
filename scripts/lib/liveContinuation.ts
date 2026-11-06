@@ -3,11 +3,10 @@ import { readdirSync } from 'node:fs';
 import { artifactPath, atomicJson, optionalJson, uuid } from './artifacts.ts';
 import { designTarget, pendingDesignRevision, sameDesignTarget, validateDesignTarget, type DesignTarget } from './approval.ts';
 import { getItem, getItems, managedChildReason, setItem, setItemStage } from './items.ts';
-import { assertItemOwner, isLocked, lockItem, unlockItem } from './lock.ts';
 import { LIVE_INTERVAL_SECONDS, LIVE_MAX_INTERVAL_SECONDS, LIVE_RESERVATION_GRACE_SECONDS, LIVE_WAIT_STAGES,
-  assertLiveMutation, isLiveReserved, readLiveWatch, validateLiveKey, writeLiveWatch, type LiveKey, type LiveWatch } from './liveWatch.ts';
+  isLiveReserved, readLiveWatch, validateLiveKey, writeLiveWatch, type LiveKey, type LiveWatch } from './liveWatch.ts';
 import { getConfig, withSettingsGuard } from './settings.ts';
-import { readWorkerClaim, withItemGuard } from './workerLease.ts';
+import { withItemGuard } from './workerLease.ts';
 import { fail, isObject, now, same, toList } from './util.ts';
 
 function interactive(): void {
@@ -17,23 +16,10 @@ function guarded<T>(id: number, action: () => T): T {
   interactive();
   return withSettingsGuard(() => withItemGuard(id, action));
 }
-function owned(id: number, owner: string, key?: LiveKey, at?: Date): LiveWatch | null {
-  assertItemOwner(id, owner, at);
-  if (readWorkerClaim(id)) fail('ASDF_LIVE_INTERACTIVE_ONLY', 'persistent worker owns this item');
-  const watch = key ? validateLiveKey(id, key) : readLiveWatch(id);
-  if (key && watch?.operationOwner !== owner) fail('ASDF_LOCK_NOT_OWNER', 'live operation owner changed');
-  return watch;
-}
-function annotate(id: number, owner: string, watch: LiveWatch): void {
-  const lock = optionalJson(artifactPath(id, '.lock'));
-  if (!isObject(lock) || lock.owner !== owner) fail('ASDF_LOCK_NOT_OWNER', 'operation lock changed');
-  atomicJson(artifactPath(id, '.lock'), { ...lock, liveWatchId: watch.watchId, liveGeneration: watch.generation });
-}
 export function prepareLiveWait(id: number, owner: string, threadId: string, rootItemId: number, at?: Date): LiveWatch {
   return guarded(id, () => {
-    const previous = owned(id, owner, undefined, at);
+    const previous = readLiveWatch(id);
     if (!uuid(threadId) || !Number.isSafeInteger(rootItemId) || rootItemId <= 0) fail('ASDF_BAD_ARGUMENT', 'live wait needs a thread UUID and root item ID');
-    if (previous && isLiveReserved(previous, at) && previous.threadId !== threadId) fail('ASDF_LIVE_STALE', 'another thread has a live wait');
     const item = getItem(id);
     if (!LIVE_WAIT_STAGES.some(s => s === item.stage)) fail('ASDF_LIVE_NOT_WAITING', 'only design answer/approval and PR waits are monitored');
     if (rootItemId !== id) {
@@ -56,22 +42,19 @@ export function prepareLiveWait(id: number, owner: string, threadId: string, roo
     const watch: LiveWatch = { schemaVersion: 1, item: { id, org: item.org, project: item.project },
       threadId, rootItemId, watchId: previous?.threadId === threadId ? previous.watchId : randomUUID(),
       generation: (previous?.generation ?? 0) + 1, status: 'preparing', waitStage: item.stage, target,
-      prId: item.ado?.prId ?? null, scheduleId: null, operationOwner: owner,
+      prId: item.ado?.prId ?? null, scheduleId: null, operationOwner: null,
       intervalSeconds: continuing?.intervalSeconds ?? LIVE_INTERVAL_SECONDS,
       lastSuccessfulCheckAt: continuing?.lastSuccessfulCheckAt ?? null,
       expiresAt: continuing?.expiresAt ?? new Date(time.getTime() + (LIVE_INTERVAL_SECONDS + LIVE_RESERVATION_GRACE_SECONDS) * 1000).toISOString() };
     writeLiveWatch(id, watch);
-    annotate(id, owner, watch);
     return watch;
   });
 }
 export function bindLiveSchedule(id: number, owner: string, key: LiveKey, scheduleId: number, at?: Date): LiveWatch {
   return guarded(id, () => {
-    owned(id, owner, undefined, at);
     const watch = validateLiveKey(id, key);
     if (!Number.isSafeInteger(scheduleId) || scheduleId <= 0) fail('ASDF_BAD_ARGUMENT', 'use the actual host schedule ID');
     if (watch.status === 'armed' && watch.scheduleId === scheduleId) return watch;
-    if (watch.operationOwner !== owner) fail('ASDF_LIVE_STALE', 'watch is already bound or owned by another operation');
     if (watch.status !== 'preparing') fail('ASDF_LIVE_STALE', 'watch is not awaiting schedule registration');
     watch.scheduleId = scheduleId;
     watch.status = 'armed';
@@ -83,21 +66,17 @@ export function bindLiveSchedule(id: number, owner: string, key: LiveKey, schedu
 export function enterLiveCheck(id: number, key: LiveKey, owner: string, at?: Date): { acquired: boolean; watch: LiveWatch | null; reason: string | null } {
   return guarded(id, () => {
     const watch = validateLiveKey(id, key);
-    // An interrupted check/arming turn is recoverable after its operation lock
-    // is free or stale. Normal lock acquisition still protects a live owner.
-    if (!lockItem(id, owner, at, key).acquired) return { acquired: false, watch, reason: 'another operation owns the item' };
-    if (readWorkerClaim(id)) { unlockItem(id, owner); return { acquired: false, watch, reason: 'persistent worker owns the item' }; }
     // A working generation inherited a retired timer, not a timer for this key.
     if (!['armed', 'checking'].includes(watch.status)) watch.scheduleId = null;
     watch.status = 'checking';
-    watch.operationOwner = owner;
+    watch.operationOwner = null;
     writeLiveWatch(id, watch);
     return { acquired: true, watch, reason: watch.scheduleId === null ? 'host schedule needs reconciliation' : null };
   });
 }
 export function finishLiveCheck(id: number, key: LiveKey, owner: string, readsSucceeded: boolean, at?: Date, scheduleMissing = false): LiveWatch {
   return guarded(id, () => {
-    const watch = owned(id, owner, key, at)!;
+    const watch = validateLiveKey(id, key);
     if (watch.status !== 'checking') fail('ASDF_LIVE_STALE', 'no live check is in progress');
     if (typeof readsSucceeded !== 'boolean') fail('ASDF_BAD_ARGUMENT', 'ReadsSucceeded must be true or false');
     const intervalSeconds = watch.scheduleId === null || scheduleMissing ? watch.intervalSeconds
@@ -118,25 +97,22 @@ export function finishLiveCheck(id: number, key: LiveKey, owner: string, readsSu
       watch.status = 'preparing';
       watch.scheduleId = null;
       writeLiveWatch(id, watch);
-      annotate(id, owner, watch);
       return watch;
     }
     watch.status = 'armed';
     watch.operationOwner = null;
     writeLiveWatch(id, watch);
-    unlockItem(id, owner);
     return watch;
   });
 }
 export function suspendLiveWatch(id: number, key: LiveKey, owner: string): LiveWatch {
   return guarded(id, () => {
-    const watch = owned(id, owner, key)!;
+    const watch = validateLiveKey(id, key);
     watch.generation++;
     watch.status = 'working';
     watch.intervalSeconds = LIVE_INTERVAL_SECONDS;
     watch.lastSuccessfulCheckAt = null;
     writeLiveWatch(id, watch);
-    annotate(id, owner, watch);
     return watch;
   });
 }
@@ -144,12 +120,11 @@ export function stopLiveWatch(id: number, key: LiveKey, owner: string): LiveWatc
   return guarded(id, () => {
     const existing = readLiveWatch(id);
     if (existing?.status === 'stopped' && existing.watchId === key.watchId && existing.generation === key.generation + 1) return existing;
-    const watch = owned(id, owner, key)!;
+    const watch = validateLiveKey(id, key);
     watch.status = 'stopped';
     watch.operationOwner = null;
     watch.generation++;
     writeLiveWatch(id, watch);
-    unlockItem(id, owner);
     return watch;
   });
 }
@@ -210,7 +185,7 @@ function ensureFeedbackMarker(id: number, receipt: LiveInteraction): void {
 export function beginLiveInteraction(id: number, key: LiveKey, owner: string,
   input: { kind: 'approval' | 'feedback'; target: DesignTarget; author: string; summary: string }): LiveInteraction {
   return guarded(id, () => {
-    const watch = owned(id, owner, key)!;
+    const watch = validateLiveKey(id, key);
     if (watch.status !== 'working') fail('ASDF_LIVE_STALE', 'suspend the waiting generation before recording chat input');
     if (!isObject(input)) fail('ASDF_BAD_ARGUMENT', 'interaction must be an object');
     const target = currentTarget(id, input.target);
@@ -244,7 +219,7 @@ export function beginLiveInteraction(id: number, key: LiveKey, owner: string,
 }
 export function recordLiveInteraction(id: number, key: LiveKey, owner: string, interactionId: string, commentId: number): LiveInteraction {
   return guarded(id, () => {
-    owned(id, owner, key);
+    validateLiveKey(id, key);
     const receipt = readInteraction(id, interactionId);
     if (receipt.kind === 'feedback') return recordDesignFeedback(id, owner, interactionId, commentId);
     currentTarget(id, receipt.target);
@@ -275,8 +250,6 @@ export function publishDesignRequest(id: number, owner: string, expected: Design
 }
 export function checkDesignRequest(id: number, owner: string, expected: DesignTarget, version: number, requestedAt: string): DesignTarget {
   return withSettingsGuard(() => withItemGuard(id, () => {
-    assertItemOwner(id, owner);
-    assertLiveMutation(id, owner);
     readDesignFeedback(id, owner);
     const target = currentTarget(id, expected);
     const item = getItem(id);
@@ -292,16 +265,11 @@ export function checkDesignRequest(id: number, owner: string, expected: DesignTa
 }
 export function readDesignFeedback(id: number, owner?: string, at?: string | Date) {
   return withSettingsGuard(() => withItemGuard(id, () => {
-    if (owner !== undefined) {
-      assertItemOwner(id, owner, at);
-      assertLiveMutation(id, owner);
-    }
     let pending = pendingDesignRevision(getItem(id));
     if (!pending) {
       const target = designTarget(getItem(id));
       const receipt = pendingInteractions(id).find(r => r.kind === 'feedback' && target && sameDesignTarget(r.target, target));
       if (receipt) {
-        if (!owner) fail('ASDF_LOCK_NOT_OWNER', 'acquire the item operation to recover pending feedback before applying signals');
         ensureFeedbackMarker(id, receipt);
         pending = pendingDesignRevision(getItem(id));
       }
@@ -311,8 +279,6 @@ export function readDesignFeedback(id: number, owner?: string, at?: string | Dat
 }
 export function recordDesignFeedback(id: number, owner: string, interactionId: string, commentId: number): LiveInteraction {
   return withSettingsGuard(() => withItemGuard(id, () => {
-    assertItemOwner(id, owner);
-    assertLiveMutation(id, owner);
     const receipt = readInteraction(id, interactionId);
     if (receipt.kind !== 'feedback') fail('ASDF_BAD_ARGUMENT', 'fresh-owner reconciliation is only for feedback, not old approvals');
     if (!Number.isSafeInteger(commentId) || commentId <= 0) fail('ASDF_BAD_ARGUMENT', 'use the confirmed ADO comment ID');
@@ -329,7 +295,6 @@ export function recordDesignFeedback(id: number, owner: string, interactionId: s
 }
 export function consumeDesignFeedback(id: number, owner: string, feedbackId: string, summary: string) {
   return withSettingsGuard(() => withItemGuard(id, () => {
-    assertItemOwner(id, owner); assertLiveMutation(id, owner);
     const pending = pendingDesignRevision(getItem(id));
     if (!pending || pending.feedbackId !== feedbackId || !pending.recordedAt || typeof summary !== 'string' || !summary.trim()) {
       fail('ASDF_DESIGN_REVISION_PENDING', 'read and record the current feedback before acknowledging its resolution');
@@ -340,7 +305,6 @@ export function consumeDesignFeedback(id: number, owner: string, feedbackId: str
 }
 export function observeDesignDriver(id: number, owner: string, mode: 'owned' | 'shared') {
   return withSettingsGuard(() => withItemGuard(id, () => {
-    assertItemOwner(id, owner); assertLiveMutation(id, owner);
     if (!['owned', 'shared'].includes(mode)) fail('ASDF_BAD_ARGUMENT', 'design driver mode must be owned or shared');
     const item = getItem(id);
     if (mode === 'owned' && !(item.ado?.hldOwned === true || (item.kind === 'feature' && item.ado?.hldId === id))) fail('ASDF_DESIGN_NOT_OWNED', 'this item does not drive the design');
@@ -380,7 +344,7 @@ export function selectLiveChild(featureId: number, input: unknown, visited: numb
     if (!child.assignedToMe || child.parentId !== featureId || !types.some(t => same(t, child.type))
       || !['InProgress', 'Resolved'].includes(child.stateCategory)
       || toList(entry.waitsFor).some(id => children.get(id)?.stateCategory !== 'Completed')
-      || !local || local.stage === 'done' || managedChildReason(local, items) || isLocked(child.id)) {
+      || !local || local.stage === 'done' || managedChildReason(local, items)) {
       deferred.push(child.id); continue;
     }
     return { id: child.id, deferred };

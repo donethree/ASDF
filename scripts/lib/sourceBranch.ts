@@ -1,8 +1,6 @@
 import { isAbsolute, relative, resolve } from 'node:path';
 import { checkoutUser, executionContext, workspaceContext } from './execution.ts';
 import { getItems, setItem } from './items.ts';
-import { assertItemOwner } from './lock.ts';
-import { assertLiveMutation } from './liveWatch.ts';
 import { physical, stat } from './localState.ts';
 import { branchPrefix, withSettingsGuard } from './settings.ts';
 import { AsdfError, fail, git, now, same, stamp } from './util.ts';
@@ -14,7 +12,6 @@ import { resolveWorkspace } from './workspaces.ts';
 export function recordCheckout(id: number, owner: string, path: string, reason: string) {
   return withSettingsGuard(() => withItemGuard(id, () => {
     const { repo, workspaceReadRoot } = workspaceContext(id, owner);
-    assertLiveMutation(id, owner);
     if (typeof reason !== 'string' || !reason.trim()) fail('ASDF_CHECKOUT_RECORD', 'say how this checkout was created');
     if (typeof path !== 'string' || !isAbsolute(path)) fail('ASDF_CHECKOUT_RECORD', 'use the absolute checkout folder');
     let actual;
@@ -35,7 +32,6 @@ export function recordCheckout(id: number, owner: string, path: string, reason: 
     const other = checkoutUser(id, root);
     if (other !== null) fail('ASDF_CHECKOUT_IN_USE', `unfinished item ${other} also uses ${path}; finish it before another item works there`);
     const commit = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
-    assertItemOwner(id, owner);
     setItem(id, { repo: { worktreePath: resolve(path), branch,
       checkoutMode: relative(workspaceReadRoot, root) === '' ? 'source' : 'worktree', sourceFallback: null,
       checkoutRecord: { reason: reason.trim(), recordedAt: stamp(now()), head: commit.code === 0 ? commit.out.trim() : null } } });
@@ -47,7 +43,6 @@ export function recordCheckout(id: number, owner: string, path: string, reason: 
 export function sourceFallback(id: number, owner: string, baseRef: string, reason: string) {
   return withSettingsGuard(() => withItemGuard(id, () => {
     const { repo, workspaceReadRoot } = workspaceContext(id, owner);
-    assertLiveMutation(id, owner);
     if (repo.checkoutMode === 'source') return executionContext(id, owner);
     if (typeof baseRef !== 'string' || !/^[A-Za-z0-9][\w./-]*$/.test(baseRef) || baseRef.includes('..') || !reason.trim()) {
       fail('ASDF_SOURCE_FALLBACK', 'fallback requires a failure reason and a fetched remote base such as origin/main');
@@ -100,13 +95,11 @@ export function sourceFallback(id: number, owner: string, baseRef: string, reaso
       clean(context.codeRoot);
       detachedWorktree = context.codeRoot;
     }
-    assertItemOwner(id, owner);
     if (detachedWorktree) checked(detachedWorktree, ['switch', '--detach']);
     const switched = git(workspaceReadRoot, existing.code === 0
       ? ['switch', '--no-overwrite-ignore', repo.branch]
       : ['switch', '--no-overwrite-ignore', '-c', repo.branch, `refs/remotes/${baseRef}`]);
     if (switched.code !== 0) {
-      assertItemOwner(id, owner);
       if (detachedWorktree) {
         const restored = git(detachedWorktree, ['switch', repo.branch]);
         if (restored.code !== 0) {
@@ -115,7 +108,6 @@ export function sourceFallback(id: number, owner: string, baseRef: string, reaso
       }
       fail('ASDF_SOURCE_FALLBACK', switched.error.trim());
     }
-    assertItemOwner(id, owner);
     setItem(id, { repo: { checkoutMode: 'source', worktreePath: repo.clonePath,
       sourceFallback: { reason, baseRef, baseCommit, previousBranch, previousHead, worktreePath: detachedWorktree } } });
     return executionContext(id, owner);

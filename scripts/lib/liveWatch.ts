@@ -61,12 +61,3 @@ export function validateLiveKey(id: number, key: LiveKey): LiveWatch {
   }
   return watch;
 }
-export function assertLiveMutation(id: number, owner?: string): void {
-  const watch = readLiveWatch(id);
-  if (!watch) return;
-  const lock = optionalJson(artifactPath(id, '.lock'));
-  const annotated = isObject(lock) && lock.liveWatchId === watch.watchId && lock.liveGeneration === watch.generation;
-  if (isLiveReserved(watch) || annotated) {
-    if (!owner || !annotated || lock.owner !== owner) fail('ASDF_LOCK_NOT_OWNER', `item ${id} belongs to a live operation; supply its current Owner`);
-  }
-}

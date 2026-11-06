@@ -9,7 +9,7 @@ ASDF is a GitHub Copilot plugin with three kinds of parts:
 | Part | Where | Role |
 |---|---|---|
 | Skills | `skills/<name>/SKILL.md` | Judgment, and every Azure DevOps (ADO) read and write. The agent follows them. |
-| Scripts | [`scripts/asdf.ts`](scripts/asdf.ts) and `scripts/lib/*.ts` | Everything with one right answer: settings and workspaces, item state and stages, approval detection, locks, the work queue, repo-skill discovery, the SDD folder and the guard rules. TypeScript that Node runs directly, with tests on Node's built-in test runner. |
+| Scripts | [`scripts/asdf.ts`](scripts/asdf.ts) and `scripts/lib/*.ts` | Everything with one right answer: settings and workspaces, item state and stages, approval detection, atomic guards, the work queue, repo-skill discovery, the SDD folder and the guard rules. TypeScript that Node runs directly, with tests on Node's built-in test runner. |
 | Hooks | [`hooks/hooks.json`](hooks/hooks.json) | `sessionStart` loads ASDF's rules into every session. `preToolUse` blocks what ASDF must never do. |
 
 A step that needs judgment, or talks to ADO, belongs in a skill. A step with one right answer belongs in TypeScript behind the CLI: which stage comes next, whether a comment approves the HLD, which item to work on first. Skills never edit item state directly; they call the CLI.
@@ -64,14 +64,14 @@ stage table, with explicit live, unattended inline and persistent origins.
 |---|---|
 | [approval.ts](scripts/lib/approval.ts) | Design target identity and pending-feedback guards shared by all modes. |
 | [liveWatch.ts](scripts/lib/liveWatch.ts) | Validated item-local live-watch intervals and reservation eligibility through the next delay plus ten minutes. |
-| [liveContinuation.ts](scripts/lib/liveContinuation.ts) | Owner-checked lifecycle, interaction receipts, publication and sequential child selection. |
+| [liveContinuation.ts](scripts/lib/liveContinuation.ts) | Generation-checked session lifecycle, interaction receipts, publication and sequential child selection. |
 
 `live-prepare`, `live-bind`, `live-enter`, `live-finish`, `live-suspend`,
 `live-stop` and read-only `live-info` expose the watch lifecycle. `live-interaction`
 records version-bound chat input, `live-recorded` binds confirmed ADO comment
 receipts, and `live-child` chooses from a complete refreshed child snapshot.
-`design-feedback-info` recovers interrupted feedback receipts under current
-ownership; `design-feedback-recorded` reconciles confirmed ADO comments without
+`design-feedback-info` recovers interrupted feedback receipts in the current
+session; `design-feedback-recorded` reconciles confirmed ADO comments without
 requiring the retired live key; `design-feedback-consume` records how the
 feedback was incorporated or forwarded. `design-role` records the currently
 observed owned/shared design driver without discarding ownership history.
@@ -82,21 +82,20 @@ Host schedule creation/
 cancellation and ADO calls stay in the skill. No local file claims a timer
 exists without a successful host bind.
 
-Interrupted checks/arming recover through normal operation-lock acquisition,
-never by overriding a fresh owner or persistent worker claim. Restoration
-reconciles the exact host prompt before reusing or replacing a timer; terminal
-items cancel their own monitor even when another operation holds item state.
+Interrupted checks/arming resume immediately in the session without acquiring
+an operation owner token. Legacy locks and worker claims do not gate session
+mutations. Restoration reconciles the exact host prompt before reusing or
+replacing a timer; terminal items cancel their own monitor.
 
 Success renews waiting priority through the next delay plus ten minutes; read
 failure preserves its previous deadline. `live-finish` returns a new preparing
-generation and retains ownership when the timer needs replacement. The host
-binds its actual replacement schedule before ownership is released. At the cap,
+generation when the timer needs replacement. The host
+binds its actual replacement schedule before ending that turn. At the cap,
 an existing timer is reused; `-ScheduleMissing true` restores a lost timer
 without resetting or advancing the persisted delay.
-Fresh operation locks protect actual actions; stale generations cannot reenter.
-Worker claims are never overridden. Setup and ordinary acquisition defer
-unexpired live reservations; expired/stopped metadata alone does not create
-a permanent lock. Pending feedback remains durable across takeover, while
+Stale generations cannot reenter. Worker claims remain intact for runner
+finalization; background dispatch defers active workers and unexpired live
+reservations. Session mutations do not acquire locks. Pending feedback remains durable across resume, while
 nonowning shared-design waiters do not gain publication rights.
 
 ### Automation decision log
@@ -208,10 +207,10 @@ same-host/dead-PID checks. Automation cannot provide this acknowledgement.
 
 Sidecars live in `<item>\session\`, outside the code worktree. Copilot owns its
 native session storage. ASDF reserves the UUID before creation and resumes by
-exact ID, never by name/most-recent. The Node runner owns lock release; stage
-skills and subagents retain the same owner. A normal CLI exit without a
+exact ID, never by name/most-recent. The Node runner atomically reserves and
+finalizes its run; stage skills need no operation owner. A normal CLI exit without a
 matching acknowledgement is incomplete. Uncertain termination keeps the
-claim and blocks competing sync/live/worker operations.
+claim and prevents duplicate worker launches, without blocking session mutations.
 
 The stable artifact cwd survives worktree removal. Code workers still use the
 verified execution packet and explicit worktree cwd. Transcripts/status are
@@ -369,7 +368,7 @@ stateDiagram-v2
    - from `pr-open`, approved and green with no active thread goes to `pr-ready`.
 10. `blocked` with a human comment on the blocker's work item, newer than `blocker.commentAt`, goes back to `resumeStage`.
 
-A *human comment* is one whose plain text doesn't start with `[ASDF]`. Plain text means HTML stripped, `@mention` anchors and Markdown `@<id>` mentions removed, entities decoded, and Markdown escapes and emphasis (`*`, `_`, `~`, backticks) dropped. `invokeSignals` applies the result. With `-Owner`, it first verifies/heartbeats that owner's lock; without it, it skips locked items for compatibility. For a Feature at `awaiting-pbis`, it also returns `ready` from `readyPbis`: the PBIs still Proposed whose every prerequisite is Completed.
+A *human comment* is one whose plain text doesn't start with `[ASDF]`. Plain text means HTML stripped, `@mention` anchors and Markdown `@<id>` mentions removed, entities decoded, and Markdown escapes and emphasis (`*`, `_`, `~`, backticks) dropped. `invokeSignals` applies the result without operation-owner checks. For a Feature at `awaiting-pbis`, it also returns `ready` from `readyPbis`: the PBIs still Proposed whose every prerequisite is Completed.
 
 Flags that `bg-orch` writes by hand (`assignedToMe`, `lastCommentIsAsdf`, `mergeConflicts`, `approved`) are read leniently: booleans, `1` and `0`, and the text `true` and `false` in any case.
 
@@ -384,7 +383,7 @@ flowchart TD
     orgs -->|yes| sync["Tracked roots and verified descendants<br>bounded assignment, item.md, signals"]
     sync --> queue["asdf.ts queue"]
     queue --> next{"an item not yet handled<br>at its current stage?"}
-    next -->|yes| work["lock, run the stage's skill<br>with heartbeats, unlock"]
+    next -->|yes| work["refresh current state,<br>run the stage's skill"]
     work --> queue
     next -->|no| summary
 ```
@@ -402,12 +401,15 @@ flowchart TD
      type and ownership before tracking. Other owners' containers are read-only.
    - Separate paginated queries for tracked IDs determine assignment without team/area/type/tag/completed filters, including projects without watches. An incomplete/failed batch is unknown and its items receive no signals or work that pass.
    - Classify Features and PBIs before Tasks. New ids get `item-new`, which refuses design tasks and unstarted children governed by a tracked, nonpaused, unfinished PBI in the same org. Existing standalone work retains its workflow/PR; the parent must not plan overlapping work. Numeric ids that another org already tracks still report a collision.
-   - Acquire each item's lock before refreshing its snapshot or signals file; skip held items without overwriting their context.
-   - Apply `signals -Owner <pass owner>`, then release the sync lock.
-4. **Work the queue.** Exclude items whose necessary reads failed. Inline mode locks and invokes the shared item router; sessions mode invokes the Node worker. A pass handles an item at most once per stage. Business failures use the blocker flow; infrastructure failures are reported without changing business state. Lost ownership stops further writes.
+   - Refresh each item's current state before writing its snapshot or signals file.
+   - Apply fresh `signals` without an operation owner token.
+4. **Work the queue.** Exclude items whose necessary reads failed. Inline mode invokes the shared item router; sessions mode invokes the Node worker. A pass handles an item at most once per stage. Business failures use the blocker flow; infrastructure failures are reported without changing business state. Invalid worker requests stop that worker.
 5. **Summarize** what moved, what's blocked, what's waiting on people, and which orgs were skipped.
 
-Live sessions use the same item-operation lock protocol as hourly passes, retain their owner across handoffs, and heartbeat after user waits before recording answers. `queue` skips locked and managed-child items. Lock stale takeover remains the existing `lockStaleMinutes` mechanism (90 by default).
+Live sessions and their scheduled checks continue without operation locks or
+owner tokens. `queue` skips active worker claims, unexpired live waits and
+managed-child items; legacy `.lock` files are ignored. Short atomic guards
+still serialize file writes and persistent worker reservation.
 
 ### Work items and comments in ADO
 
@@ -545,23 +547,23 @@ node "<plugin root>/scripts/asdf.ts" <command> -Name value ...
 | `item-repo` | `setItemRepo` | `-Id -Name [-Org -Project]`: records the workspace, matched by repo name then folder name within optional identity qualifiers. Ambiguity fails explicitly. |
 | `memory-path` | `memoryPath` | `-Org -Project -Repo`: returns the qualified, filesystem-safe memory index path; creates no files. |
 | `phase-instructions` | `phaseInstructions` / `repositoryPhaseInstructions` | `-Phase` and either `-Id` or `-Org -Project -Repo`: reads current before/after instructions by recorded item repo or a qualified configured workspace. Missing legacy files return `exists: false` and empty hooks; invalid files fail explicitly. Executes no instruction and creates no files. |
-| `source-fallback` | `sourceFallback` | `-Id -Owner -BaseRef -Reason`: switches the clean configured checkout to the item branch: an existing branch is adopted with its commits; a new one starts at the fetched remote base (`refs/remotes/<BaseRef>`, any branch). Preserves the previous branch/HEAD and any clean detached worktree. Rejects uncommitted changes, Git operations in progress and competing reservations; never resets or stashes. |
-| `checkout-record` | `recordCheckout` | `-Id -Owner -Path -Reason`: records a checkout made by the repo's README procedure, or an existing branch to adopt. Requires the item's repository origin, a branch under `user/<userName>/` and no other unfinished item in that checkout. Switches, resets and moves nothing. |
-| `baseline` | `runBaseline` | `-Id -Owner -BuildCommand [-TestCommand]`: runs the repo build then baseline tests in verified codeRoot, retaining baseline.json/log in artifactRoot. A failing build skips tests. Always exits 0 once recorded; `passed: false` means known failures, not a blocker. |
-| `execution-context` | `executionContext` | `-Id -Owner`: verifies the held lock, the checkout's repository origin, the recorded branch and that no other unfinished item uses the checkout. Any location and base are allowed. Returns checkoutMode (`source` when codeRoot is the configured checkout), CLI entry, roots, HEAD and instructions without granting permissions or renewing the lock. |
-| `code-path` | `codePath` | `-Id -Owner -Path`: resolves an edit target against the verified code root and returns an absolute path plus applicable directory-instruction files. Rejects escapes, metadata and nested repos. Scoped instruction files remain candidates whose scope must be evaluated by the worker. |
+| `source-fallback` | `sourceFallback` | `-Id -BaseRef -Reason`: switches the clean configured checkout to the item branch: an existing branch is adopted with its commits; a new one starts at the fetched remote base (`refs/remotes/<BaseRef>`, any branch). Preserves the previous branch/HEAD and any clean detached worktree. Rejects uncommitted changes, Git operations in progress and competing reservations; never resets or stashes. |
+| `checkout-record` | `recordCheckout` | `-Id -Path -Reason`: records a checkout made by the repo's README procedure, or an existing branch to adopt. Requires the item's repository origin, a branch under `user/<userName>/` and no other unfinished item in that checkout. Switches, resets and moves nothing. |
+| `baseline` | `runBaseline` | `-Id -BuildCommand [-TestCommand]`: runs the repo build then baseline tests in verified codeRoot, retaining baseline.json/log in artifactRoot. A failing build skips tests. Always exits 0 once recorded; `passed: false` means known failures, not a blocker. |
+| `execution-context` | `executionContext` | `-Id`: verifies the checkout's repository origin, the recorded branch and that no other unfinished item uses the checkout. Returns checkoutMode (`source` when codeRoot is the configured checkout), CLI entry, roots, HEAD and instructions without granting permissions. |
+| `code-path` | `codePath` | `-Id -Path`: resolves an edit target against the verified code root and returns an absolute path plus applicable directory-instruction files. Rejects escapes, metadata and nested repos. Scoped instruction files remain candidates whose scope must be evaluated by the worker. |
 | `stage` | `setItemStage` | `-Id -Stage [-Reason] [-WorkItemId]`: moves the item and records when and why. `blocked` needs `-Reason`, and records the blocker. |
-| `signals` | `invokeSignals` | `-Id -File [-Owner]`: applies rules under the supplied owner's lock; otherwise skips locked items. A waiting Feature also returns `ready`. |
+| `signals` | `invokeSignals` | `-Id -File`: applies fresh signal rules without operation-owner checks. A waiting Feature also returns `ready`. |
 | `queue` | `getQueue` | The items `bg-orch` can work on now, in order. |
 | `sessions` | `getSessions` | Read-only local session/work-item associations with Feature, PBI, stage and work/status; no ADO access or resumption. |
-| `lock` | `lockItem` | `-Id -Owner`: takes the item's lock, and returns whether it was `acquired`. |
-| `heartbeat` | `heartbeat` | `-Id -Owner`: keeps the lock fresh. |
-| `unlock` | `unlockItem` | `-Id -Owner`: releases the lock. Only its owner can. |
+| `lock` | `lockItem` | `-Id [-Owner]`: compatibility response with `acquired: true, locking: "disabled"`; creates no operation lock. |
+| `heartbeat` | `heartbeat` | `-Id [-Owner]`: requires no operation lock; a matching persistent run updates its observation heartbeat. |
+| `unlock` | `unlockItem` | `-Id [-Owner]`: compatibility response with `removed: false, locking: "disabled"`; does not delete old files or worker records. |
 | `repo-skills` | `findRepoSkills` | `-RepoPath -Kind`: the repo's own skills and agents for `review`, `build`, `test` or `worktree`, including bootstrap/setup guidance in .github, .agents, .claude and .copilot skill folders. |
 | `task-brief` | `taskBrief` | `-Id -PlanPath -TaskNumber`: cuts one task from an item-local plan into `sdd\`; rejects a foreign plan path. |
-| `task-start` | `taskStart` | `-Id -Owner -PlanPath -TaskNumber -RepoPath`: verifies the item checkout and its recorded baseline before producing the brief, base commit and execution context. |
-| `task-done` | `taskDone` | `-Id -Owner -TaskNumber -Base -RepoPath -TestCommand [-KnownFailure]`: runs the test in the verified item checkout through the system shell (cmd on Windows, sh elsewhere). A pass is written to the ledger; so is a failure with `-KnownFailure`, which is accepted only when the recorded baseline was red. |
-| `review-package` | `reviewPackage` | `-Id -Owner -RepoPath -Base -Head`: verifies the item worktree and produces commit list, stat and diff. Every Git command must succeed before an artifact is written. |
+| `task-start` | `taskStart` | `-Id -PlanPath -TaskNumber -RepoPath`: verifies the item checkout and its recorded baseline before producing the brief, base commit and execution context. |
+| `task-done` | `taskDone` | `-Id -TaskNumber -Base -RepoPath -TestCommand [-KnownFailure]`: runs the test in the verified item checkout through the system shell (cmd on Windows, sh elsewhere). A pass is written to the ledger; so is a failure with `-KnownFailure`, which is accepted only when the recorded baseline was red. |
+| `review-package` | `reviewPackage` | `-Id -RepoPath -Base -Head`: verifies the item worktree and produces commit list, stat and diff. Every Git command must succeed before an artifact is written. |
 | `ledger-add` | `ledgerAdd` | `-Id -Text`: appends a timestamped line to the ledger. |
 
 ### The library
@@ -575,10 +577,10 @@ node "<plugin root>/scripts/asdf.ts" <command> -Name value ...
 | [`settings.ts`](scripts/lib/settings.ts) | The settings file and `asdf.config.json`: paths, validation, defaults (including the `feature` type list), and the branch prefix `user/<userName>`. |
 | [`workspaces.ts`](scripts/lib/workspaces.ts) | Reading an Azure DevOps remote URL, and resolving a checkout to its org, project and repo. |
 | [`items.ts`](scripts/lib/items.ts) | Item folders and `state.json`: the stage list, queue priorities, slugs, creation, patches, stage changes, blocker bookkeeping, stats, and recording an item's workspace. |
-| [`lock.ts`](scripts/lib/lock.ts) | Per-item locks: atomic creation, owner checks, heartbeats and taking over a stale lock. |
+| [`lock.ts`](scripts/lib/lock.ts) | Legacy command compatibility, worker observation heartbeats and background dispatch reservation checks. No operation lock authorization. |
 | [`execution.ts`](scripts/lib/execution.ts) | Validated per-item execution context, instruction inventory, code-path containment and artifact-path containment. Uses native canonical paths for Windows short-name/junction identity. |
 | [`customInstructions.ts`](scripts/lib/customInstructions.ts) | All 13 named workflow phases and schema-version-1 hooks. Normalizes omitted hooks to empty strings, rejects unknown phases/hooks and unsafe linked paths. Uses full repository identity, not work-item project. |
-| [`queue.ts`](scripts/lib/queue.ts) | The work queue: unlocked items in stages with a priority, ordered by priority, then time in the stage. |
+| [`queue.ts`](scripts/lib/queue.ts) | The work queue: dispatchable items in stages with a priority, ordered by priority, then time in the stage. |
 | [`signals.ts`](scripts/lib/signals.ts) | Reading comments (HTML or Markdown to text, the `[ASDF]` marker, "approved"), deciding whether the governing item is active, the transition rules, and which of a Feature's PBIs are ready to start. |
 | [`repoSkills.ts`](scripts/lib/repoSkills.ts) | Finds a repo's review, build and test skills (under `.github/skills`, `.agents/skills` and `.claude/skills`) and agents (under `.github/agents`). |
 | [`sdd.ts`](scripts/lib/sdd.ts) | The SDD folder (`<item>\sdd\`): task briefs, review packages, test runs and the ledger. Ports of Superpowers' workspace scripts. |
@@ -589,7 +591,7 @@ Conventions:
 - **Node runs the TypeScript as is.** Only erasable syntax (no `enum`, `namespace` or parameter properties), imports with their `.ts` extension, and `import type` for types. `npm run typecheck` holds the code to this (`erasableSyntaxOnly` and `verbatimModuleSyntax` in [`tsconfig.json`](tsconfig.json)).
 - **No runtime packages.** Only Node's built-in modules, so the plugin needs nothing but Node.
 - **Execution paths.** Comparisons use native canonical paths, while `codeRoot` retains the verified recorded path for commands, preserving drive mappings and short-path enlistments. Windows `task-done` rejects UNC cwd rather than allowing cmd to fall back to another directory.
-- **Imports run one way:** `util` ← `workspaces` ← `settings` ← `items` ← `lock` ← `queue` and `signals`. `execution` uses those helpers, and `sdd` uses `execution` and `util`; `repoSkills` and `guard` use only `util`; `cli` uses them all.
+- **Imports:** `util`, `workspaces`, `settings` and `items` provide shared primitives. `queue` uses worker/live reservation checks; `signals` uses design-feedback and item helpers. `sdd` uses `execution` and `util`; `repoSkills` and `guard` use `util`; `cli` registers the commands.
 - **JSON:** timestamps stay strings, written as UTC `yyyy-MM-ddTHH:mm:ssZ`. Names and states from ADO or from people compare case-insensitively.
 - **Time:** functions that depend on the time take an optional `now` (the CLI's `-Now`), so tests can fix the clock.
 - **Errors:** functions throw an `AsdfError` with its `ASDF_<CODE>`, and the CLI turns that into its JSON error.
@@ -606,7 +608,7 @@ Conventions:
 | `ASDF_NO_WORKSPACE` | `item-repo` found no single workspace for the package. The message lists the configured workspaces. |
 | `ASDF_PATCH_FORBIDDEN_KEY` | `item-set` tried to change `id`, `stage`, `resumeStage` or `stats`. |
 | `ASDF_STAGE_UNKNOWN`, `ASDF_REASON_REQUIRED` | `stage` got an unknown stage, or `blocked` without `-Reason`. |
-| `ASDF_LOCK_NOT_OWNER` | `heartbeat` was called on a lock another pass holds. |
+| `ASDF_LOCK_BUSY` | A short atomic file guard is busy or its process metadata cannot be verified. No session owner token is required. |
 | `ASDF_BAD_REF`, `ASDF_TASK_NOT_FOUND` | A git ref doesn't resolve, or the plan has no task with that number. |
 | `ASDF_GIT_FAILED` | A Git command failed while generating a review package; no incomplete artifact is returned. |
 | `ASDF_EXECUTION_CONTEXT` | The recorded/configured repo, checkout registration, physical slot or branch does not match. Stop rather than switching or choosing an unregistered fallback checkout. |
@@ -630,7 +632,6 @@ Conventions:
   # The item's code worktree is elsewhere: <worktreeRoot>\<six-character-name>
   <id>-<slug>\                   one folder per work item
     state.json                   stage, ADO ids, HLD times, blocker, stats
-    .lock                        present while a pass works on the item
     item.md                      snapshot of the work item
     execution-context.json       refreshed CLI-produced execution packet passed to code workers
     deep-dive.md                 the deep dive into the existing code that the design stands on
@@ -646,7 +647,7 @@ Conventions:
 | File | Written by |
 |---|---|
 | `settings.json`, `asdf.config.json` | Manual guided setup with confirmed local save; programmatic `settings-set` and `config-set` remain compatible |
-| `state.json`, `.lock` | the CLI only |
+| `state.json` | the CLI only; legacy `.lock` files are ignored |
 | `item.md` | `intake` and `bg-orch` |
 | `execution-context.json` | The controller saves `execution-context` output after worktree setup and refreshes it before dispatch/resume. Workers revalidate; it is not a host permission grant. |
 | `baseline.json`, `baseline.log` | `baseline` records the actual build/test commands, codeRoot, branch, HEAD, exit code and result. It is reused across sessions while checkout and branch are unchanged and HEAD descends from it. A red result means known failures, summarized by the controller in `known-failures.md`; only other failures block tasks and the PR. |
@@ -690,9 +691,9 @@ npm test
 | [`settings.test.ts`](tests/settings.test.ts) | The settings location, the context-folder checks, config validation and defaults, and workspaces in the config |
 | [`workspaces.test.ts`](tests/workspaces.test.ts) | Reading Azure DevOps remote URLs, resolving workspaces, and recording an item's workspace |
 | [`items.test.ts`](tests/items.test.ts) | Slugs, item folders, id lookup, stages, blocker bookkeeping, patches, refusing ASDF's own tasks |
-| [`lock.test.ts`](tests/lock.test.ts) | Locks, heartbeats, stale takeover, and two racing passes |
-| [`queue.test.ts`](tests/queue.test.ts) | Queue order, and skipping waiting, blocked and locked items |
-| [`signals.test.ts`](tests/signals.test.ts) | Comment parsing, approval text, every transition rule (one table row each), and lock-aware signals |
+| [`lock.test.ts`](tests/lock.test.ts) | Ownerless legacy command compatibility and ignored legacy lock files |
+| [`queue.test.ts`](tests/queue.test.ts) | Queue order, waiting/blocked stages and ignored legacy operation locks |
+| [`signals.test.ts`](tests/signals.test.ts) | Comment parsing, approval text, every transition rule (one table row each), and ownerless signals |
 | [`repo-skills.test.ts`](tests/repo-skills.test.ts) | Finding a repo's review, build and test skills and agents |
 | [`sdd.test.ts`](tests/sdd.test.ts) | Task briefs (including code fences), review packages, and the test log and ledger line `task-done` writes |
 | [`cli.test.ts`](tests/cli.test.ts) | The CLI contract: JSON output, errors and exit codes, `-File`, no prompts |

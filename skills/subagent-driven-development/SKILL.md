@@ -53,13 +53,13 @@ The default task loop below runs only when no replacement driver is selected.
 - **Persistent entry.** When `ASDF_WORKER_REQUEST` is present, these task/review
   agents remain children of the governing item's conversation. Reuse its
   current owner, await every child, and return to `asdf:work-item` for final
-  acknowledgement. Do not unlock the runner's item or detach helpers.
-- **Execution packet.** Follow `asdf:using-asdf`'s Code execution context contract. Before each dispatch or resumed worker, refresh `<item>\execution-context.json` with `execution-context -Id <id> -Owner <operation owner>`. Supply `[EXECUTION_CONTEXT_FILE]` to implementers, task reviewers, re-reviewers and repository reviewers. They load target-repo instructions, bind every shell cwd and validate edit paths; a prompt's "Work from" line is not sufficient.
+  acknowledgement. Do not finalize the runner's active run or detach helpers.
+- **Execution packet.** Follow `asdf:using-asdf`'s Code execution context contract. Before each dispatch or resumed worker, refresh `<item>\execution-context.json` with `execution-context -Id <id>`. Supply `[EXECUTION_CONTEXT_FILE]` to implementers, task reviewers, re-reviewers and repository reviewers. They load target-repo instructions, bind every shell cwd and validate edit paths; a prompt's "Work from" line is not sufficient.
 - **ADO tasks.**
   - When a plan task starts, move its implementation task (`ado.implIds`) to the `InProgress` category.
   - When its task review passes, move it to `Completed`.
   - Grouped plan tasks share one implementation task, which completes when the last of them passes.
-- **Heartbeat.** Reuse the live or unattended operation owner from `asdf:using-asdf`; acquire one on direct entry. Between tasks, run `asdf.ts heartbeat -Id <id> -Owner <operation owner>` so the item's lock stays fresh. If heartbeat fails with ASDF_LOCK_NOT_OWNER, stop at once and write nothing more. Another pass has taken the item over: no commits, comments, stage changes or unlock.
+- **Session authority.** Refresh current item state and assignment between tasks. No operation lock, owner token or heartbeat is required; resume remaining work in the same session rather than restarting completed tasks.
 - **Rulings are planning decisions.** Besides the ledger line, add a `P<n>` row to `decisions.md` with provenance `ASDF planning decision`. The PR description lists them.
 - **Repo build and test.** Implementers run builds and tests through the repo's own skills when `asdf.ts repo-skills -RepoPath "<codeRoot>" -Kind build` (or `-Kind test`) finds any.
 - **No subagents?** If the `task` tool isn't available in this session and no replacement driver is selected, switch to `asdf:executing-plans`. An unavailable named driver fails explicitly; never substitute the default loop.
@@ -340,7 +340,7 @@ Template: [implementer-prompt.md](implementer-prompt.md)
 
 Implementer subagents report one of four statuses. Handle each appropriately:
 
-**DONE:** Generate the review package (`asdf.ts review-package -Id <id> -Owner <operation owner> -RepoPath <worktree> -Base BASE -Head HEAD` — it prints the unique file path it wrote; BASE is the commit you recorded before dispatching the implementer — never `HEAD~1`, which silently drops all but the last commit of a multi-commit task), then dispatch the task reviewer with the printed path and execution packet.
+**DONE:** Generate the review package (`asdf.ts review-package -Id <id> -RepoPath <worktree> -Base BASE -Head HEAD` — it prints the unique file path it wrote; BASE is the commit you recorded before dispatching the implementer — never `HEAD~1`, which silently drops all but the last commit of a multi-commit task), then dispatch the task reviewer with the printed path and execution packet.
 
 **DONE_WITH_CONCERNS:** The implementer completed the work but flagged doubts. Read the concerns before proceeding. If the concerns are about correctness or scope, address them before review. If they're observations (e.g., "this file is getting large"), note them and proceed to review.
 
@@ -367,7 +367,7 @@ required. Implementer self-review never replaces the task review; both are
 needed.
 
 - Hand the reviewer its diff as a file: run this skill's
-  `asdf.ts review-package -Id <id> -Owner <operation owner> -RepoPath <worktree> -Base BASE -Head HEAD` and pass the reviewer the file path
+  `asdf.ts review-package -Id <id> -RepoPath <worktree> -Base BASE -Head HEAD` and pass the reviewer the file path
   it prints (or, without bash: `git log --oneline`, `git diff --stat`,
   and `git diff -U10` for the range, redirected to one uniquely named
   file). The output never enters your own context, and the reviewer sees
@@ -446,7 +446,7 @@ output; dispatch the re-review once all three are present. Name the
 covering test files in the fix message — a one-line fix does not need the
 whole suite.
 
-**The re-review is scoped.** Run `asdf.ts review-package -Id <id> -Owner <operation owner> -RepoPath <worktree> -Base FIX_BASE -Head HEAD`
+**The re-review is scoped.** Run `asdf.ts review-package -Id <id> -RepoPath <worktree> -Base FIX_BASE -Head HEAD`
 where FIX_BASE is the head the previous review saw, and dispatch
 [re-review-prompt.md](re-review-prompt.md) with the findings list, the
 brief, the report file, and the printed diff path. The re-reviewer verdicts

@@ -2,8 +2,6 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { getItem, getItems, setItem } from './items.ts';
-import { assertItemOwner } from './lock.ts';
-import { assertLiveMutation } from './liveWatch.ts';
 import { physical, inside, stat } from './localState.ts';
 import { contextPath, getConfig, validateContextPath, withSettingsGuard } from './settings.ts';
 import { withItemGuard } from './workerLease.ts';
@@ -37,10 +35,8 @@ export function validateWorktreeLocation(id: number, path: string): string {
   return root;
 }
 
-export function reserveWorktreePath(id: number, owner: string): { path: string; reused: boolean; maxLength: number } {
+export function reserveWorktreePath(id: number, _owner = ''): { path: string; reused: boolean; maxLength: number } {
   return withSettingsGuard(() => withItemGuard(id, () => {
-    assertItemOwner(id, owner);
-    assertLiveMutation(id, owner);
     const item = getItem(id);
     if (item.kind === 'feature' || !item.repo?.clonePath || !item.repo?.branch) fail('ASDF_EXECUTION_CONTEXT', 'choose a code repository and recorded branch before reserving a worktree');
     if (item.repo.worktreePath) {

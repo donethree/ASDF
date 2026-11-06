@@ -187,6 +187,7 @@ describe('offline setup persistence', () => {
     setItemRepo(42, 'Storage');
     lockItem(42, 'active');
     const folder = itemPath(42)!;
+    writeFileSync(join(folder, '.lock'), JSON.stringify({ owner: 'legacy' }));
     const lock = readFileSync(join(folder, '.lock'), 'utf8');
     const state = readFileSync(join(folder, 'state.json'), 'utf8');
     loaded.draft.config.userName = 'other';
@@ -194,7 +195,7 @@ describe('offline setup persistence', () => {
     assert.equal(getConfig().userName, 'other');
     assert.equal(readFileSync(join(folder, '.lock'), 'utf8'), lock);
     assert.equal(readFileSync(join(folder, 'state.json'), 'utf8'), state);
-    assert.equal(lockItem(42, 'competing').acquired, false);
+    assert.equal(lockItem(42, 'competing').acquired, true);
   });
 
   for (const phase of ['reserved', 'running', 'stopping', 'recovery-needed'] as const) {
@@ -205,13 +206,14 @@ describe('offline setup persistence', () => {
       writeWorkerClaim(42, { schemaVersion: 1, itemId: 42, runId: owner, owner, sessionId: randomUUID(),
         host: hostname(), runnerPid: process.pid, childPid: null, phase, heartbeatAt: new Date().toISOString() });
       const folder = itemPath(42)!;
+      writeFileSync(join(folder, '.lock'), JSON.stringify({ owner: 'legacy' }));
       const files = [join(folder, '.lock'), join(folder, 'session', 'active-run.json'), join(folder, 'state.json')];
       const before = files.map(f => readFileSync(f, 'utf8'));
       loaded.draft.config.maxQuestionsPerRound = 2;
       saveSetup(prepareSetupSave(loaded));
       assert.equal(getConfig().maxQuestionsPerRound, 2);
       assert.deepEqual(files.map(f => readFileSync(f, 'utf8')), before);
-      assert.equal(lockItem(42, 'competing').acquired, false);
+      assert.equal(lockItem(42, 'competing').acquired, true);
     });
   }
 
@@ -254,6 +256,7 @@ describe('offline setup persistence', () => {
     lockItem(42, 'active');
     const folder = itemPath(42)!;
     const files = [join(folder, '.lock'), join(folder, 'state.json'), join(loaded.draft.contextPath, 'asdf.config.json')];
+    writeFileSync(join(folder, '.lock'), JSON.stringify({ owner: 'legacy' }));
     const before = files.map(f => readFileSync(f, 'utf8'));
     const target = join(newFolder(), 'new-context');
     saveSetup(prepareSetupSave(selectContext(loaded, target)));

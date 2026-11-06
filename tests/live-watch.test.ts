@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
 import { artifactPath } from '../scripts/lib/artifacts.ts';
 import { newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
-import { lockItem, unlockItem } from '../scripts/lib/lock.ts';
+import { isLocked, lockItem } from '../scripts/lib/lock.ts';
 import { getQueueReport } from '../scripts/lib/queue.ts';
 import { isLiveReserved, readLiveWatch, validateLiveKey, writeLiveWatch, type LiveWatch } from '../scripts/lib/liveWatch.ts';
 import { writeWorkerClaim } from '../scripts/lib/workerLease.ts';
+import { enterLiveCheck } from '../scripts/lib/liveContinuation.ts';
 import { newContext } from './helpers.ts';
 
 const START = new Date('2026-10-23T18:00:00Z');
@@ -25,12 +26,12 @@ describe('live reservations', () => {
       prId: null, scheduleId: 1, operationOwner: null, intervalSeconds: 300,
       lastSuccessfulCheckAt: START.toISOString(), expiresAt: minute(15).toISOString() };
   });
-  it('excludes unrelated owners until expiry but permits matching controller ownership', () => {
+  it('reserves background dispatch without restricting session operations', () => {
     writeLiveWatch(42, watch);
-    assert.equal(lockItem(42, 'automatic', minute(5)).acquired, false);
+    assert.equal(isLocked(42, minute(5)), true);
+    assert.equal(lockItem(42, 'automatic', minute(5)).acquired, true);
     assert.equal(lockItem(42, 'poll', minute(5), watch).acquired, true);
-    assert.equal(unlockItem(42, 'poll').removed, true);
-    assert.equal(lockItem(42, 'automatic', minute(15)).acquired, true);
+    assert.equal(isLocked(42, minute(15)), false);
   });
   it('rejects foreign identities and stale generations', () => {
     assert.throws(() => writeLiveWatch(42, { ...watch, item: { ...watch.item, org: 'other' } }), { code: 'ASDF_LIVE_INVALID' });
@@ -59,12 +60,16 @@ describe('live reservations', () => {
     assert.equal(isLiveReserved({ ...watch, status: 'stopped' }, minute(5)), false);
     assert.equal(isLiveReserved({ ...watch, status: 'working' }, minute(5)), false);
   });
-  it('does not override a persistent worker claim even after live expiry', () => {
+  it('allows session work while retaining persistent-worker dispatch exclusion', () => {
     const owner = randomUUID();
     lockItem(42, owner, START);
     writeWorkerClaim(42, { schemaVersion: 1, itemId: 42, runId: owner, owner, sessionId: randomUUID(), host: 'test',
       runnerPid: process.pid, childPid: null, phase: 'running', heartbeatAt: START.toISOString() });
     writeLiveWatch(42, watch);
-    assert.equal(lockItem(42, 'poll', minute(16), watch).acquired, false);
+    const claimFile = artifactPath(42, 'session', 'active-run.json');
+    const before = readFileSync(claimFile, 'utf8');
+    assert.equal(enterLiveCheck(42, watch, 'poll', minute(16)).acquired, true);
+    assert.equal(readFileSync(claimFile, 'utf8'), before);
+    assert.equal(isLocked(42, minute(16)), true);
   });
 });

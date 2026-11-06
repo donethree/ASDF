@@ -3,7 +3,6 @@ import { hostname } from 'node:os';
 import { readdirSync } from 'node:fs';
 import { artifactPath, atomicJson, check, object, optionalJson, text, time, uuid } from './artifacts.ts';
 import { getItem, STAGE_PRIORITY } from './items.ts';
-import { assertItemOwner, lockItem, unlockItem } from './lock.ts';
 import { readWorkerClaim, removeWorkerClaim, withItemGuard } from './workerLease.ts';
 import { fail, now, same, stamp } from './util.ts';
 import { withSettingsGuard } from './settings.ts';
@@ -73,7 +72,6 @@ export function readBinding(id: number): SessionBinding | null {
 
 export function reserveBinding(id: number, owner: string): SessionBinding {
   return withItemGuard(id, () => {
-  assertItemOwner(id, owner);
   const existing = readBinding(id);
   if (existing) return existing;
   const item = identity(id);
@@ -90,7 +88,6 @@ export function reserveBinding(id: number, owner: string): SessionBinding {
 
 export function confirmBinding(id: number, owner: string, sessionId: string): SessionBinding {
   return withItemGuard(id, () => {
-  assertItemOwner(id, owner);
   const binding = readBinding(id);
   check(binding && binding.sessionId === sessionId, 'session identity mismatch');
   binding.provisioning = 'confirmed';
@@ -141,7 +138,6 @@ export function readRun(id: number, runId: string): WorkerRun | null {
 
 export function writeRun(id: number, run: WorkerRun): void {
   withItemGuard(id, () => {
-    assertItemOwner(id, run.request.owner);
     validateRequest(id, run.request);
     atomicJson(runPath(id, run.request.runId, 'run.json'), run);
   });
@@ -163,7 +159,6 @@ export function listRuns(id: number): WorkerRun[] {
 
   export function validateWorkerRequest(id: number, runId: string, owner: string): WorkerRequest {
     return withItemGuard(id, () => {
-      assertItemOwner(id, owner);
       const claim = readWorkerClaim(id);
       const binding = readBinding(id);
       const run = readRun(id, runId);
@@ -243,26 +238,22 @@ export function listRuns(id: number): WorkerRun[] {
           }
         }
       }
-      const recoveryOwner = run.request.owner;
-      if (!lockItem(id, recoveryOwner).acquired) fail('ASDF_LOCK_BUSY', 'item is held by another operation');
-      try {
-        atomicJson(runPath(id, runId, 'recovery.json'), { action, reason, at: stamp(now()), sessionId: binding.sessionId, processesStopped });
-        if (uncertain) {
-          run.termination = 'closed';
-          run.endedAt = new Date().toISOString();
-          run.state = 'failed';
-          run.error ??= { code: 'ASDF_WORKER_INTERRUPTED', message: 'Operator verified termination after interrupted run' };
-          writeRun(id, run);
-        }
-        if (action === 'replace') {
-          binding.previous.push({ sessionId: binding.sessionId, name: binding.name, replacedAt: stamp(now()), reason });
-          binding.sessionId = randomUUID();
-          binding.createdAt = stamp(now());
-          binding.provisioning = 'reserved';
-          atomicJson(sessionPath(id, 'binding.json'), binding);
-        }
-        if (claim) removeWorkerClaim(id, runId, recoveryOwner);
-        return binding;
-      } finally { unlockItem(id, recoveryOwner); }
+      atomicJson(runPath(id, runId, 'recovery.json'), { action, reason, at: stamp(now()), sessionId: binding.sessionId, processesStopped });
+      if (uncertain) {
+        run.termination = 'closed';
+        run.endedAt = new Date().toISOString();
+        run.state = 'failed';
+        run.error ??= { code: 'ASDF_WORKER_INTERRUPTED', message: 'Operator verified termination after interrupted run' };
+        writeRun(id, run);
+      }
+      if (action === 'replace') {
+        binding.previous.push({ sessionId: binding.sessionId, name: binding.name, replacedAt: stamp(now()), reason });
+        binding.sessionId = randomUUID();
+        binding.createdAt = stamp(now());
+        binding.provisioning = 'reserved';
+        atomicJson(sessionPath(id, 'binding.json'), binding);
+      }
+      if (claim) removeWorkerClaim(id, runId, run.request.owner);
+      return binding;
     }));
   }

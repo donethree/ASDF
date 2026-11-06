@@ -59,9 +59,9 @@ preflight, ownership, approval or dependency blockers.
 - **Workspace and ledger.** The item's `sdd\` folder, through `asdf.ts task-start`, `asdf.ts task-done`, `asdf.ts review-package` and `asdf.ts ledger-add`. It's the same ledger `asdf:subagent-driven-development` uses, so either can resume the other's work.
 - **The code checkout** is the execution packet's `codeRoot`: whatever `asdf:using-git-worktrees` set up and recorded, following the repo's README.
 - **Preflight is a gate.** On every entry and resume, run `asdf:using-git-worktrees`: reuse the recorded checkout and baseline when they're unchanged, otherwise set them up. A recorded baseline (`recorded: true`) is required before task-start or code edits; a red one is known failures, not a blocker.
-- **Execution context.** Refresh `asdf.ts execution-context -Id <id> -Owner <operation owner>` at entry, resume and before commits. Follow `asdf:using-asdf`'s Code execution context contract: load the target-repo instructions, use `code-path` before edits, absolute file paths and an explicit codeRoot cwd for each command. Inline execution has no exemption from these boundaries.
+- **Execution context.** Refresh `asdf.ts execution-context -Id <id>` at entry, resume and before commits. Follow `asdf:using-asdf`'s Code execution context contract: load the target-repo instructions, use `code-path` before edits, absolute file paths and an explicit codeRoot cwd for each command. Inline execution has no exemption from these boundaries.
 - **ADO tasks.** Move each implementation task to `InProgress` when it starts, and to `Completed` when its task is done.
-- **Heartbeat.** Reuse the live or unattended operation owner from `asdf:using-asdf`; acquire one on direct entry. Run `asdf.ts heartbeat -Id <id> -Owner <operation owner>` between tasks. If heartbeat fails with ASDF_LOCK_NOT_OWNER, stop at once and write nothing more. Another pass has taken the item over: no commits, comments, stage changes or unlock.
+- **Session authority.** Refresh current item state and assignment between tasks. No operation lock, owner token or heartbeat is required; resume remaining work in the same session rather than restarting completed tasks.
 - **Task completion.** `task-done` must exit 0 and report `recorded: true`. A nonzero exit or `recorded: false` leaves the task incomplete; read its test log and fix or block, never advance on a success-shaped tool response. Pass `-KnownFailure "<which known failures>"` only when every failure in the log is listed in `known-failures.md`.
 - **Rulings** also become `P<n>` rows in `decisions.md`.
 - **The final review is the Review task.** When every task is done, complete `implementation.after` as in Final Review, then run `asdf.ts stage -Id <id> -Stage self-review` and `asdf:requesting-code-review`. Without subagents, that skill runs its reviews itself and says so in the Review task.
@@ -205,7 +205,7 @@ in the workspace and read its tail; read a brief, not the whole plan.
 
 ### 1. Take the task
 
-- Run `asdf.ts task-start -Id <id> -Owner <operation owner> -PlanPath <item>\plan.md -TaskNumber N -RepoPath "<codeRoot>"`. It prints the verified execution context, brief
+- Run `asdf.ts task-start -Id <id> -PlanPath <item>\plan.md -TaskNumber N -RepoPath "<codeRoot>"`. It prints the verified execution context, brief
   path and BASE (the commit the task's range is cut from) in one call.
   Read the brief for every task, including ones you remember from setup:
   what you remember is a summary, the brief has the exact values,
@@ -259,7 +259,7 @@ the claim. If any item is missing, the task is not complete: finish it.
 
 ### 4. Complete the task
 
-Run `asdf.ts task-done -Id <id> -Owner <operation owner> -TaskNumber N -Base BASE -RepoPath "<codeRoot>" -TestCommand "<test command>"`
+Run `asdf.ts task-done -Id <id> -TaskNumber N -Base BASE -RepoPath "<codeRoot>" -TestCommand "<test command>"`
 with the test command the brief names for the whole task. It runs the
 tests, keeps the full output in the workspace, prints the tail, and appends
 the completion line to the ledger when they pass, or when you add

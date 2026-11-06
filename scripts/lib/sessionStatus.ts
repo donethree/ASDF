@@ -5,7 +5,7 @@ import { identity, listRuns, readBinding, runPath, sessionPath,
   type ErrorInfo, type ItemIdentity, type SessionBinding, type WorkerRun } from './sessions.ts';
 import { readWorkerClaim, withItemGuard, workerNeedsRecovery } from './workerLease.ts';
 import { fail, same } from './util.ts';
-import { assertLiveMutation, readLiveWatch, type LiveWatch } from './liveWatch.ts';
+import { readLiveWatch, type LiveWatch } from './liveWatch.ts';
 
 export type SessionStatus = {
   schemaVersion: 1; item: ItemIdentity; title: string; stage: string;
@@ -105,13 +105,10 @@ export function getSessions(): SessionOverview[] {
   return rows;
 }
 
-export function refreshSessionStatus(id: number, syncedAt?: string, owner?: string): SessionStatus {
+export function refreshSessionStatus(id: number, syncedAt?: string, _owner?: string): SessionStatus {
   return withItemGuard(id, () => {
-    const claim = readWorkerClaim(id);
-    if (claim && claim.owner !== owner) fail('ASDF_LOCK_NOT_OWNER', 'cannot rewrite status for another worker');
     const status = getSessionStatus(id);
     if (!status.binding && !status.liveWatch) return status;
-    assertLiveMutation(id, owner);
     if (syncedAt !== undefined) { check(time(syncedAt), 'invalid sync time'); status.lastSyncedAt = syncedAt; }
     const escape = (s: string) => s.replace(/[\r\n]+/g, ' ').replace(/([\\`*_{}[\]<>])/g, '\\$1');
     const lines = [

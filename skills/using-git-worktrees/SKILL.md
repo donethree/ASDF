@@ -11,7 +11,7 @@ a short linked worktree from the default branch. Worktrees may live outside asdf
 
 **Announce at start:** "I'm using the using-git-worktrees skill to set up the item's checkout."
 
-Hold the item operation lock from `asdf:using-asdf`. The app's selected project
+Use the current item/session context from `asdf:using-asdf`. The app's selected project
 is only the launch location; the repository is the configured `repo.clonePath`.
 
 Follow [the phase-instructions contract](../using-asdf/phase-instructions.md).
@@ -57,7 +57,7 @@ Then pick the first case that applies:
    `user/<userName>/`. Prefer `repo.branch` unless the README needs another form.
    Run its documented initialization in the resulting checkout.
 3. **Otherwise, the default worktree:**
-   1. `asdf.ts worktree-path -Id <id> -Owner <operation owner>` reserves a short
+   1. `asdf.ts worktree-path -Id <id>` reserves a short
       unused path under the init-selected root (at most 13 characters) and records it.
       If the config has no root, direct the user to manual `asdf.js --init`.
    2. `git -C "<workspace>" fetch origin`
@@ -68,7 +68,7 @@ Then pick the first case that applies:
 For cases 1 and 2, record the checkout:
 
 ```text
-asdf.ts checkout-record -Id <id> -Owner <operation owner> -Path "<checkout root>" -Reason "<README procedure or existing branch>"
+asdf.ts checkout-record -Id <id> -Path "<checkout root>" -Reason "<README procedure or existing branch>"
 ```
 
 It checks the origin is the item's repository, that a branch under
@@ -76,8 +76,8 @@ It checks the origin is the item's repository, that a branch under
 checkout. It records the branch and folder as they are; it switches, resets and
 moves nothing. In-place use of the configured checkout is allowed this way.
 
-Then run `asdf.ts execution-context -Id <id> -Owner <operation owner>` and save
-the JSON as `<item>\execution-context.json`. It verifies only the lock, the
+Then run `asdf.ts execution-context -Id <id>` and save
+the JSON as `<item>\execution-context.json`. It verifies the
 repository origin, the recorded branch and that no other unfinished item uses
 the checkout.
 
@@ -87,10 +87,10 @@ If the default worktree cannot be created or initialized (for example, the
 repo's tooling refuses linked worktrees), diagnose with `asdf:systematic-debugging`,
 then use the configured checkout instead:
 
-1. Re-read assignment and heartbeat. `git -C "<workspace>" fetch origin`.
+1. Re-read assignment and current item state. `git -C "<workspace>" fetch origin`.
    Pick the fetched base the README names (for example `origin/build/main/latest`),
    or the default branch from step 3.
-2. `asdf.ts source-fallback -Id <id> -Owner <operation owner> -BaseRef "<origin/...>" -Reason "<initialization failure>"`.
+2. `asdf.ts source-fallback -Id <id> -BaseRef "<origin/...>" -Reason "<initialization failure>"`.
    It switches the clean configured checkout to `repo.branch`: an existing item
    branch is adopted as it is, with its commits; a new one starts at the base.
    It refuses only when the checkout has uncommitted changes or a Git operation
@@ -106,7 +106,7 @@ Run the repository's real build and baseline tests once for each checkout and
 branch, after initialization:
 
 ```text
-asdf.ts baseline -Id <id> -Owner <operation owner> -BuildCommand "<repo build command>" -TestCommand "<repo baseline test command>"
+asdf.ts baseline -Id <id> -BuildCommand "<repo build command>" -TestCommand "<repo baseline test command>"
 ```
 
 - Use the README's or skill's executable commands, not a skill name, `echo` or

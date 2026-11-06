@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { itemPath, newItem, setItemRepo } from '../scripts/lib/items.ts';
@@ -56,6 +56,7 @@ describe('public ASDF launcher', () => {
     setItemRepo(42, 'Storage');
     lockItem(42, 'active');
     const lockFile = join(itemPath(42)!, '.lock');
+    writeFileSync(lockFile, JSON.stringify({ owner: 'legacy' }));
     const before = readFileSync(lockFile, 'utf8');
     const answers = ['', process.platform === 'win32' ? 'C:\\w' : '/tmp/w', '4', '4', '4', '4', '4', 'updated', '1'];
     const result = spawnSync(process.execPath, [join(REPO, 'asdf.js'), '--init'], {
@@ -65,6 +66,6 @@ describe('public ASDF launcher', () => {
     assert.equal(result.status, 0, result.stderr + result.stdout);
     assert.equal(JSON.parse(readFileSync(join(ctx.context, 'asdf.config.json'), 'utf8')).userName, 'updated');
     assert.equal(readFileSync(lockFile, 'utf8'), before);
-    assert.equal(lockItem(42, 'competing').acquired, false);
+    assert.equal(lockItem(42, 'competing').acquired, true);
   });
 });

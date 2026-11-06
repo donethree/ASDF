@@ -423,7 +423,15 @@ To run it every hour, create the automation in the GitHub Copilot app:
 5. Configure tool approvals according to your organization's policy and retain repository branch policies. The guard below is supplementary; it is not a replacement for permissions or server-side enforcement.
 6. Choose **Create and run**. Check that the run finishes and prints a `bg-orch` summary.
 
-Live sessions and automation both lock each item before updating its files or doing work. The owner is retained across handoffs and heartbeats; a competing operation defers the item. A lock goes stale after 90 minutes. If an item gets stuck, ASDF comments on it, marks it Blocked, and moves on. A failed final suite is repaired directly, with at most two attempts before blocking, rather than restarting a completed plan.
+A session working on a PBI, Task or Feature, including its scheduled checks,
+can make changes without an operation lock, owner token or heartbeat.
+Missing, expired or foreign legacy `.lock` files do not block manual continuation.
+Short atomic file guards remain, along with current assignment and design/PR
+target checks and repository, branch and edit-path validation. Background
+dispatch avoids duplicate persistent workers and respects live wait priority;
+those reservations do not prevent active session work. A failed final suite is
+repaired directly, with at most two attempts before blocking, rather than
+restarting a completed plan.
 
 ### Persistent item conversations
 
@@ -475,7 +483,8 @@ sidebar sessions**. The portable viewing surface is these local files.
 do not attach while a worker runs, and close the inspector before another
 scheduled pass. Reading status/transcripts is safe while automation continues.
 
-An unfinished worker excludes competing passes even if its ordinary lock ages.
+An unfinished worker excludes duplicate background worker launches, not manual
+session work or its scheduled checks.
 An uncertain termination reports `recovery-needed`; ASDF does not assume an
 old PID or missing heartbeat proves all tools have stopped. For a proven stopped
 latest run, `session-recover -Id <id> -RunId <run-id> -Action retry -Reason "<why>"`
@@ -485,7 +494,7 @@ uncertain run, first verify that **all descendants have stopped**, then explicit
 add `-ProcessesStopped true` and describe that investigation in `-Reason`.
 This acknowledgement is never supplied by automation. Recovery also checks the
 recorded host and refuses any known live PID or mismatched run; a missing PID
-alone is insufficient. Do not edit or delete run/lock files.
+alone is insufficient. Do not edit or delete worker run records.
 
 Short operation guards record their owner. A guard from a provably dead local
 process is reclaimed without removing a new holder's guard. Foreign-host,
@@ -517,7 +526,7 @@ logging package, configuration step, background timer or external service is use
 
 ### Execution across repositories
 
-The coordinator may start in one folder and work on items in different configured repositories. Each code worker receives a verified `execution-context.json`: repository identity, original checkout (read-only), item worktree, branch, artifact folder, owner, CLI entry and target-repo instruction files.
+The coordinator may start in one folder and work on items in different configured repositories. Each code worker receives a verified `execution-context.json`: repository identity, original checkout (read-only), item worktree, branch, artifact folder, CLI entry and target-repo instruction files.
 
 Workers use explicit checkout working directories and absolute file paths, load root and applicable nested/scoped repository instructions, and validate edit targets with `code-path`. Build/review CLI helpers reject another repo or branch before running. Code is edited only in the item's recorded checkout; two unfinished items never share one.
 
@@ -559,7 +568,7 @@ To check that it works, ask Copilot to run `echo ASDF-GUARD-SELFTEST`. It should
     reviews\              self-review reports
     sdd\ledger.md         implementation progress, so a later run can resume
     session\             persistent CLI binding, current status, last complete transcript and per-run evidence
-    state.json            stage, Azure DevOps ids, PR, branch, lock and timestamps
+    state.json            stage, Azure DevOps ids, PR, branch and timestamps
 ```
 
 Nothing goes into your repos except the code changes on ASDF's branches.
@@ -593,7 +602,7 @@ Use `asdf.ts memory-path -Org <org> -Project <project> -Repo <repo>` for the enc
 - **How it fits together:** [ARCHITECTURE.md](ARCHITECTURE.md) describes the flow, the hooks, the skills and the scripts.
 - **Deterministic logic** is TypeScript under `scripts/lib/`, behind the CLI `scripts/asdf.ts`. Node runs it as is, with no build step and no runtime packages:
   - settings, and item state and stages;
-  - approval detection, locks and the work queue;
+  - approval detection, atomic guards and the work queue;
   - repo-skill discovery and the SDD workspace;
   - the guard.
 - **Judgment and Azure DevOps calls** live in the skills, under `skills/`.

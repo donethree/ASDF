@@ -9,7 +9,7 @@ Large work is a Feature, built as one or more PBIs. ASDF works out the Feature a
 
 Use the CLI (`asdf.ts`) for state, and `asdf:ado-work-items` for every ADO read, write and template. In the templates, `{design}` is `Breakdown`.
 
-Acquire or reuse the item operation lock from `asdf:using-asdf` on every entry. Recheck the Feature's assignment before writes. Before revising or approving its design, check the Breakdown task's current owner and `ado.hldOwned`, even at `answers-received`. A shared Breakdown follows brainstorming's shared-design path: read replies and wait, never rewrite it. The fallback `ado.hldId == id` may be edited only while the Feature itself is assigned to you; it is not permission to close the Feature as a design task.
+Use the session authority contract from `asdf:using-asdf` on every entry; no operation owner token is needed. Recheck the Feature's assignment before writes. Before revising or approving its design, check the Breakdown task's current owner and `ado.hldOwned`, even at `answers-received`. A shared Breakdown follows brainstorming's shared-design path: read replies and wait, never rewrite it. The fallback `ado.hldId == id` may be edited only while the Feature itself is assigned to you; it is not permission to close the Feature as a design task.
 
 Every design entry also follows brainstorming's pending-feedback reconciliation
 and `design-role` observation, including fresh unattended ownership after a
@@ -139,9 +139,8 @@ Section 6 uses brainstorming's `designApproval.before` publication boundary.
 7. **Start the PBIs that wait for nothing:** re-read each PBI and move it to the first `InProgress` state only if it is still assigned to you and still Proposed. Leave other people's and already-started PBIs untouched. Unattended entry leaves pickup to bg-orch. Never start a PBI that waits for another; a person starts it.
 8. Run `asdf.ts stage -Id <feature id> -Stage awaiting-pbis`.
 9. In live mode return to live-continuation: refresh all child identities/states,
-   select the next ready child with live-child, release the Feature's operation,
-   and acquire that child's own lock. Keep the logical thread/root, not the
-   old watch or owner. Continue eligible PBIs sequentially through their HLD/
+   select the next ready child with live-child and refresh that child's state.
+   Keep the logical thread/root, not the old watch. Continue eligible PBIs sequentially through their HLD/
    PR workflows. If none can proceed, report prerequisites/other owners and
    stop monitoring; do not start dependent Proposed work or steal a child.
 
@@ -177,7 +176,7 @@ Someone moved the Breakdown task out of `Completed`, so the Feature is back at `
    - If the PBI is already under a Feature (a parent whose type is in `workItemTypes.feature`), check that Feature's assignment before changing it.
    - If that Feature is assigned to someone else, ASDF can't break it down. Say so: in a live session, tell the person; unattended, post the `blocker` comment on the PBI asking for the Feature to be assigned to you, and run `asdf.ts stage -Id <pbi id> -Stage blocked -Reason "Feature <feature id> is someone else's"`. Then stop.
    - Otherwise create a Feature with the PBI's title and description, and put the PBI under it (`asdf:ado-work-items`, "Creating a Feature"). If no tool can link existing work items, ask the person to put the PBI under the Feature, and stop.
-   - Bootstrap its local folder with `item-new` if needed, then acquire the Feature's own operation lock before changing an existing Feature or writing its context; the PBI's lock is not sufficient. Move an existing Feature to In Progress only after confirming it is yours. If the lock is unavailable, defer the handoff without parking the PBI.
+   - Bootstrap its local folder with `item-new` if needed, then refresh the Feature's assignment and state before writing its context. Move an existing Feature to In Progress only after confirming it is yours. No separate operation lock is needed.
 2. **Record the decision:** post the `feature-split` comment on the PBI.
 3. **Park the PBI.** Move it to the first `Proposed` state, so nothing works on it as one piece. Write `{"size":"phase","ado":{"parentId":<feature id>}}` with `item-set`, and run `asdf.ts stage -Id <pbi id> -Stage tracked`. It starts again once the breakdown is approved (section 7).
 4. **Track the Feature:** `asdf.ts item-new -Org <org> -Project <project> -Id <feature id> -Kind feature -Type "<type>" -Title "<title>"`, and write its `item.md` snapshot as `intake` does.

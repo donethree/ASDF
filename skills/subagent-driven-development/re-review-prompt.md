@@ -20,8 +20,8 @@ Subagent (general-purpose):
     ## Execution context (required)
 
     Read [EXECUTION_CONTEXT_FILE] and refresh it with
-    `execution-context -Id <itemId> -Owner <owner>` using its cli.executable and cli.script.
-    Match item/repository/roots/branch/owner to the dispatch; stop on mismatch.
+    `execution-context -Id <itemId>` using its cli.executable and cli.script.
+    Match item/repository/roots/branch to the dispatch; stop on mismatch.
     Load target-repo root and applicable ancestor/scoped instructions, following
     asdf:using-asdf's Code execution context contract. Shell cwd is codeRoot.
     Product code stays read-only; any report belongs under artifactRoot.
@@ -124,7 +124,7 @@ Subagent (general-purpose):
 - `[REPORT_FILE]` — the implementer's report file (fix reports appended)
 - `[FIX_BASE_SHA]` — the head the previous review saw
 - `[HEAD_SHA]` — current commit
-- `[DIFF_FILE]` — the path `asdf.ts review-package -Id <id> -Owner <operation owner> -RepoPath <worktree> -Base FIX_BASE -Head HEAD` printed
+- `[DIFF_FILE]` — the path `asdf.ts review-package -Id <id> -RepoPath <worktree> -Base FIX_BASE -Head HEAD` printed
 
 **Re-reviewer returns:** per-finding verdicts (ADDRESSED / NOT ADDRESSED),
 new breakage in the fix diff, out-of-scope observations, and a round verdict.

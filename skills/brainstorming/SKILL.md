@@ -17,12 +17,12 @@ This skill handles three cases:
 
 Use the CLI (`asdf.ts`) for state and `asdf:ado-work-items` for every ADO read, write and template.
 
-Acquire or reuse the item operation lock from `asdf:using-asdf`, including direct live answer sessions. Carry its owner through handoffs; heartbeat immediately after each user answer, before recording it.
+Use the session authority contract from `asdf:using-asdf`, including direct live answer sessions. Refresh current state and assignment after each user answer before recording it; no operation token is required.
 
 Preserve an explicitly supplied origin live/thread/root context. If returning
-from an external live wait, reacquire through `asdf:live-continuation` first;
-the old operation owner was released while waiting. All live-protected CLI
-mutations carry the current Owner. Unattended/background entry never creates
+from an external live wait, refresh through `asdf:live-continuation` first.
+The same session can continue without lock reacquisition.
+Unattended/background entry never creates
 a live schedule.
 
 Follow [the phase-instructions contract](../using-asdf/phase-instructions.md).
@@ -45,14 +45,14 @@ A driver is an independent item with `hldOwned:true`. Non-owning waiters and leg
 For a newly tracked PBI, check whether a standalone child already has design or implementation work in progress. Preserve that child workflow. Before planning overlapping parent work, post a blocker on the parent and wait for the child to finish or for the scopes to be explicitly separated. On resumption, account for its shipped changes instead of rebuilding them.
 
 **Pending feedback, in every mode.** Before revising, changing design roles or
-publishing, run `asdf.ts design-feedback-info -Id <id> -Owner <owner>`.
+publishing, run `asdf.ts design-feedback-info -Id <id>`.
 It returns the pending marker and, for session feedback, the receipt with its
 author/summary; it also repairs a receipt-only interrupted write. Read that
 content even when ADO has no new non-ASDF comments. If `recordedAt` is absent,
 read complete ADO comments and reuse the comment referencing this interactionId,
 or post `session-feedback` once and confirm its ID. Then run
-`design-feedback-recorded -Id <id> -Owner <owner> -InteractionId <receipt> -CommentId <confirmed id>`.
-These commands work under a fresh background owner after the live watch stops;
+`design-feedback-recorded -Id <id> -InteractionId <receipt> -CommentId <confirmed id>`.
+These commands also work in a resumed session after the live watch stops;
 do not reuse the retired watch key or create a timer. Failed reconciliation
 stops publication, not feedback retention.
 
@@ -62,17 +62,17 @@ by proxy. Record replies and any pending receipt locally with their actual
 provenance. Forward this item's unresolved proposal using `hld-proposal` once,
 reusing a prior matching comment on retry. After confirming that the owner has
 the pending feedback, acknowledge its forwarding with
-`design-feedback-consume -Id <id> -Owner <owner> -FeedbackId <pending.feedbackId> -Summary "<what was forwarded and where>"`.
+`design-feedback-consume -Id <id> -FeedbackId <pending.feedbackId> -Summary "<what was forwarded and where>"`.
 Set the cutoff to the latest consumed human reply, preserving any later existing
 cutoff; initialize it to now only if absent. Then run
-`design-role -Id <id> -Owner <owner> -Mode shared`. This preserves historical
+`design-role -Id <id> -Mode shared`. This preserves historical
 `hldOwned` and the feedback receipt, marks delegation, and binds approval to a
 cutoff no earlier than the recorded feedback. Return to `awaiting-approval`.
 No new version is published; only fresh owner approval through signals can
 continue. In live mode return to live-continuation to monitor the shared task.
 
 For an existing design this item may currently drive, run
-`design-role -Id <id> -Owner <owner> -Mode owned` after the ownership check and
+`design-role -Id <id> -Mode owned` after the ownership check and
 receipt reconciliation. Reassignment back to you requires this fresh check;
 historical `hldOwned` alone is not current authority.
 
@@ -210,7 +210,7 @@ This also covers a session started just to answer an open round.
    - `questions.md` (`Answer: B, Jane Doe, session`);
    - `decisions.md` (`Decided by Jane Doe (session)`).
 3. Post the `session-answers` comment on the HLD task, so ADO keeps the record.
-4. Continue: recheck design ownership, revise the HLD (step 3), then ask the next round or run the checks (step 8). Retain the same operation owner through approval and implementation; the top-level entry releases it when the operation ends.
+4. Continue: recheck design ownership, revise the HLD (step 3), then ask the next round or run the checks (step 8). Preserve the live session context through approval and implementation.
 
 If the person elects to answer later/in ADO, post the question round with its
 cutoff, enter awaiting-answers and return to live-continuation to arm the wait.
@@ -243,7 +243,7 @@ version-bound receipt path rather than directly applying the old chat snapshot.
 6. **A change request after an approval request** counts as answers. Revise and carry on.
 7. **Next step.** Revise `hld.md` (step 3). Once the pending feedback is reflected
    in the draft and questions/decisions, run
-   `design-feedback-consume -Id <id> -Owner <owner> -FeedbackId <pending.feedbackId> -Summary "<changes or explicit open questions recorded>"`.
+   `design-feedback-consume -Id <id> -FeedbackId <pending.feedbackId> -Summary "<changes or explicit open questions recorded>"`.
    A recorded ADO comment alone is not consumption. If anything is still open,
    go to step 4 for the next round; otherwise go to step 8.
 
@@ -275,7 +275,7 @@ Run the builder check before requesting approval. Run the code check with the bu
    Before any upload, description change or approval comment, capture the
    current design target from item state as
    `{"designId":<ado.hldId>,"version":<old version>,"requestedAt":<old approvalRequestedAt or null>,"roundPostedAt":<round cutoff or null>}`.
-   Run `asdf.ts design-request-check -Id <id> -Owner <owner> -File "<old-target.json>" -Version <N> -RequestedAt "<candidate utc cutoff>"`.
+   Run `asdf.ts design-request-check -Id <id> -File "<old-target.json>" -Version <N> -RequestedAt "<candidate utc cutoff>"`.
    A failed preflight means no external publication; resolve its reported cause.
 2. Before requesting approval, move a Completed HLD task back to InProgress.
    Bump the version: copy `hld.md`
@@ -283,13 +283,13 @@ Run the builder check before requesting approval. Run the code check with the bu
    reconcile already completed uploads/comments instead of duplicating them.
 3. Post the `approval-request` comment. It counts human decisions and ASDF
    assumptions, giving the assumptions' D-numbers. Confirm its timestamp.
-4. Publish with `asdf.ts design-request -Id <id> -Owner <owner> -File "<old-target.json>" -Version <N> -RequestedAt "<confirmed approval-request timestamp>"`.
+4. Publish with `asdf.ts design-request -Id <id> -File "<old-target.json>" -Version <N> -RequestedAt "<confirmed approval-request timestamp>"`.
    This rechecks the target, atomically enters awaiting-approval and clears
    only recorded, consumed feedback superseded by this version. Never clear
    pendingFeedback by hand.
 5. In live mode return to `asdf:live-continuation` to arm a check starting at
    five minutes, increasing by five up to sixty while the wait continues,
-   and release the operation lock. Unattended entry returns to its caller as
+   without an operation lock. Unattended entry returns to its caller as
    before, without creating a schedule.
 
 Approval itself is detected by `asdf.ts signals`: a fresh design-task Done
@@ -301,7 +301,7 @@ Pending revision blocks old approval in every mode. Never judge it yourself.
 ## 10. Approval in a live session
 
 Use `asdf:live-continuation` for current-target chat approval and feedback:
-acquire fresh ownership, suspend the old scheduled generation, create a receipt,
+refresh current state, suspend the old scheduled generation, create a receipt,
 record its ADO session template and verified comment ID, then immediately
 continue `asdf:writing-plans` for an HLD. A failed post is not approval.
 Never approve shared/nonowned designs by proxy or apply a chat approval to a

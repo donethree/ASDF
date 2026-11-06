@@ -13,7 +13,7 @@ feedback applies. Unattended questions go in the PR thread, never chat. In
 explicit live mode, the user can give direction in the conversation; record
 its provenance without fabricating a PR thread or approval vote.
 
-**Before feedback work:** reuse the item operation owner and get the PR's current status. A completed PR goes to `merged` and ownership-checked close-out, even after reassignment. Otherwise verify the governing item is still yours before further work; an abandoned PR posts a blocker and goes to `blocked`. Terminal PRs receive no pushes or thread/status edits. Repeat this status check immediately before each push or PR mutation. If completion raced with a local fix, preserve that unmerged work and report it rather than claiming it shipped.
+**Before feedback work:** refresh the item/session context and get the PR's current status. A completed PR goes to `merged` and ownership-checked close-out, even after reassignment. Otherwise verify the governing item is still yours before further work; an abandoned PR posts a blocker and goes to `blocked`. Terminal PRs receive no pushes or thread/status edits. Repeat this status check immediately before each push or PR mutation. If completion raced with a local fix, preserve that unmerged work and report it rather than claiming it shipped.
 
 For active-PR code work, refresh the execution context and follow `asdf:using-asdf`'s Code execution context contract. Validate edit paths, load applicable target-repo instructions, bind each build/Git command to codeRoot, and refresh before commits or pushes. A missing/mismatched checkout blocks rather than choosing another location; the checkout must already be recorded.
 
@@ -36,7 +36,7 @@ and their directions, not a second invocation of the owner's hooks.
    verify/review changed code and recheck active PR/ownership before any push
    or PR mutation; update responses only after confirmed effects. Checkpoint
    this feedback revision, then run `asdf.ts stage -Id <id> -Stage pr-open`
-   with the live Owner when applicable. Return to live-continuation in live
+   without an operation owner token. Return to live-continuation in live
    mode to monitor approval/checks; otherwise return to bg-orch as before.
 7. **No new dependencies.** If a reviewer asks for one the HLD didn't list, that's a blocker: stop and ask, don't add it.
 

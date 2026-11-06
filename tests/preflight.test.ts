@@ -169,13 +169,10 @@ describe('implementation preflight', () => {
     assert.equal(command('execution-context').code, 0);
   });
 
-  it('accepts any fetched remote base and rejects missing refs and wrong owners', () => {
+  it('accepts fetched remote bases without an operation owner and rejects missing refs', () => {
     assert.equal(fallback().json.error, 'ASDF_SOURCE_FALLBACK');
     git('-C', work.workspace, 'update-ref', 'refs/remotes/origin/build/main/latest', work.base);
-    const owner = work.owner;
     work.owner = 'not-the-owner';
-    assert.equal(fallback('origin/build/main/latest').json.error, 'ASDF_LOCK_NOT_OWNER');
-    work.owner = owner;
     git('-C', work.workspace, 'worktree', 'remove', work.repo);
     git('-C', work.workspace, 'branch', '-D', getItem(201).repo.branch);
     const result = fallback('origin/build/main/latest');

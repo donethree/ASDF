@@ -6,8 +6,7 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { it, mock } from 'node:test';
 import { newItem } from '../scripts/lib/items.ts';
-import { lockItem } from '../scripts/lib/lock.ts';
-import { settingsPath } from '../scripts/lib/settings.ts';
+import { settingsPath, withSettingsGuard } from '../scripts/lib/settings.ts';
 import { newContext, REPO } from './helpers.ts';
 
 it('retries an unreadable contender marker without reclaiming its live holder', async () => {
@@ -30,7 +29,7 @@ it('retries an unreadable contender marker without reclaiming its live holder', 
       return Reflect.apply(original, fs, args);
     });
     syncBuiltinESMExports();
-    assert.equal(lockItem(42, 'next').acquired, true);
+    assert.equal(withSettingsGuard(() => 'guarded'), 'guarded');
     assert.equal(fs.existsSync(settingsPath() + '.held'), false);
     await closed;
   } finally {

@@ -203,10 +203,10 @@ describe('applying signals to an item', () => {
     assert.equal(getItem(7).stage, 'new');
   });
 
-  it('leaves an item alone while another pass holds its lock', () => {
+  it('applies signals without consulting a legacy operation lock', () => {
     trackedItem();
     lockItem(7, 'other pass', NOW);
-    assert.deepEqual(invokeSignals(7, { workItem: activeWorkItem }, NOW), { from: 'tracked', to: 'tracked', reason: 'locked by another pass', processed: false });
-    assert.equal(getItem(7).stage, 'tracked');
+    assert.deepEqual(invokeSignals(7, { workItem: activeWorkItem }, NOW), { from: 'tracked', to: 'new', reason: 'picked up', processed: true });
+    assert.equal(getItem(7).stage, 'new');
   });
 });

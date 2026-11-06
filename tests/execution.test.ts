@@ -32,7 +32,6 @@ describe('item execution context', () => {
     const context = JSON.parse(result.stdout);
     assert.deepEqual(context.repository, { org: 'contoso', project: 'Storage', name: 'Storage' });
     assert.equal(context.itemId, 201);
-    assert.equal(context.owner, work.owner);
     assert.deepEqual(context.cli, { executable: process.execPath, script: CLI });
     assert.equal(context.branch, 'user/jdoe/201-orders');
     assert.equal(context.codeRoot, work.repo);
@@ -109,10 +108,18 @@ describe('item execution context', () => {
     assert.equal(packet().code, 0, JSON.stringify(packet().json));
   });
 
-  it('rejects missing and foreign lock ownership', () => {
-    assert.equal(packet('somebody-else').json.error, 'ASDF_LOCK_NOT_OWNER');
+  it('allows ownerless execution after a legacy lock is lost or replaced', () => {
+    writeFileSync(join(ctx.context, '201-orders', '.lock'), JSON.stringify({
+      owner: 'retired-operation', heartbeatAt: '2020-01-01T00:00:00Z',
+    }));
+    assert.equal(packet('somebody-else').code, 0);
     unlockItem(201, work.owner);
-    assert.equal(packet().json.error, 'ASDF_LOCK_NOT_OWNER');
+    const result = runCli('execution-context', '-Id', '201');
+    assert.equal(result.code, 0, JSON.stringify(result.json));
+    assert.equal(result.json.codeRoot, work.repo);
+    assert.equal(runCli('code-path', '-Id', '201', '-Path', 'orders.ts').code, 0);
+    git('-C', work.repo, 'switch', '-qc', 'wrong-branch');
+    assert.equal(runCli('execution-context', '-Id', '201').json.error, 'ASDF_EXECUTION_CONTEXT');
   });
 
   it('rejects the original checkout while it is on another branch', () => {

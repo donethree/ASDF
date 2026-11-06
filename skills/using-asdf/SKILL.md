@@ -13,9 +13,9 @@ ASDF (Automated Software Development Workflow) runs the whole development cycle 
 
 **Persistent worker entry:** if the invocation supplies `ASDF_WORKER_REQUEST`,
 load `asdf:work-item`, not intake or bg-orch. Validate the current request
-with `worker-request` before mutations. Old conversation owners and completed
-task claims are not authority. The Node runner owns the lock lifecycle;
-nested skills never unlock that governing item or recursively dispatch workers.
+with `worker-request` before mutations. Completed task claims are not evidence
+of current state. The Node runner manages its worker-run lifecycle;
+nested skills never finalize that run or recursively dispatch workers.
 This exception changes orchestration, not the ADO, approval or code-root rules.
 
 **Live continuation:** direct manually started item work preserves origin live,
@@ -84,7 +84,7 @@ The session context gives you three lines:
 - `ASDF CLI: node ".../scripts/asdf.ts" <command>`
 - `asdf-context: ...`
 
-In ASDF's skills, `asdf.ts <command>` is short for that CLI line. Use the CLI for all ASDF state: item folders, stages, locks, the work queue, ADO signals, and the SDD workspace. Never edit `state.json` by hand. The CLI prints JSON and exits 1 with `{"error": ...}` on failure. If settings or config are missing, tell the user to run `node "<plugin root>\asdf.js" --init` manually and stop. Never launch the interactive wizard from a skill or automation.
+In ASDF's skills, `asdf.ts <command>` is short for that CLI line. Use the CLI for all ASDF state: item folders, stages, the work queue, ADO signals, and the SDD workspace. Never edit `state.json` by hand. The CLI prints JSON and exits 1 with `{"error": ...}` on failure. If settings or config are missing, tell the user to run `node "<plugin root>\asdf.js" --init` manually and stop. Never launch the interactive wizard from a skill or automation.
 
 Manual setup stages a dedicated remote ADO MCP entry per configured org,
 with `X-MCP-Toolsets: wit,repos,pipelines` and `X-MCP-Insiders: true` for WIQL,
@@ -105,32 +105,43 @@ first-run verification workflow.
 
 ## Item operation: live or unattended
 
-Every top-level item operation uses this protocol, including a direct answer session. `item-new` may create the folder before locking; no other item writes happen before acquisition.
+A session working on a PBI, Task or Feature, including a scheduled check in
+that session, may make changes for that work. No operation owner token, lock
+acquisition, heartbeat or unlock is required. Resume manually when asked;
+missing, expired or foreign legacy `.lock` files do not block progress.
+The legacy lock/heartbeat/unlock commands remain compatible, but do not grant
+or revoke session authority; `-Owner` is optional on session helpers.
 
-An unfinished persistent worker claim also excludes live/inline operations
-and sync, even after the ordinary lease ages. Never remove that claim or
-reuse its owner to bypass a deferred lock. The runner and work-item skill
-perform the protocol for persistent entry; the runner alone finalizes it.
+1. On entry, resume and immediately after a user answer, reload current item
+   state and the applicable ledger. Preserve completed work rather than
+   restarting it because a token or heartbeat was lost.
+2. Apply fresh signals with `asdf.ts signals -Id <id> -File <file>`. Re-read
+   the governing item's assignment before ADO or code writes. If it is no
+   longer yours, run `asdf.ts stage -Id <id> -Stage paused` and stop without
+   ADO writes. A completed PR uses only the existing assignment-checked
+   close-out path, leaving other people's work items untouched.
+3. Live continuation validates the current watch ID/generation and design or
+   PR target. A matching session check continues without an owner token;
+   stale generations stop. A worker claim does not block manual session work
+   or its scheduled checks. Do not delete or impersonate a worker claim.
+4. Persistent workers still validate the current runner-supplied request.
+   The runner atomically reserves a run to avoid launching duplicate workers;
+   only it finalizes or recovers its process record. Background dispatch
+   respects active worker claims and unexpired live waits. These are dispatch
+   coordination, not authorization gates for session mutations.
 
-An unexpired interactive watch also reserves its item. Ordinary lock acquisition
-defers to it; the matching live controller uses live-enter with a fresh owner,
-not a borrowed token/owner from old chat. While live-protected, include Owner
-on item-set, item-repo, stage, ledger-add and task-brief. Wait reservations expire
-after the next polling delay plus ten minutes of grace without successful
-required reads (initially 15 minutes); existing active operation locks and
-persistent claims retain their own rules.
-
-1. Generate an operation owner with `node -e "console.log(crypto.randomUUID())"` and run `asdf.ts lock -Id <id> -Owner <operation owner>`. If `acquired` is false, leave the item untouched and report it deferred.
-2. Pass the same owner through skill handoffs. Nested skills reuse the held lock; they never generate another owner. At entry, before mutations, between long steps, and immediately after a user answer, run `asdf.ts heartbeat -Id <id> -Owner <operation owner>`.
-3. Apply gathered signals with `asdf.ts signals -Id <id> -File <file> -Owner <operation owner>` without releasing the lock. Re-read the governing item's assignment before ADO or code writes. If it is no longer yours, run `asdf.ts stage -Id <id> -Stage paused` and stop without ADO writes. A completed PR is the exception: perform only mode 3's ownership-checked close-out, which leaves others' work items untouched; do not pause and restart that terminal loop.
-4. The entry point releases the lock when the operation ends or waits for an external answer, including ordinary failures. On ASDF_LOCK_NOT_OWNER, stop immediately: no further commits, comments, state changes or unlock. After a lost live lock, discard the stale snapshot; a later operation reloads it before recording answers.
+Live wait priority expires after the next polling delay plus ten minutes of
+grace without successful required reads (initially 15 minutes). Expiry never
+revokes the originating session's ability to continue.
 
 `session-info -Id <id>` reads the current session/status without running a
 model. Its transcript is the last complete export, not necessarily live.
 An `ASDF_SESSION_STATUS_FAILED` result with `operationApplied: true` preserves
 the completed state mutation: reread it and report the observation failure.
 
-For a second item (for example a new Feature), acquire its own lock before writing it; release it at that handoff's end. Never assume that holding a parent's lock also locks a child.
+For a second item (for example a Feature's PBI), refresh that item's identity,
+assignment and state before writing it. A Feature session can continue its
+eligible children without acquiring separate owner tokens.
 
 ## Code execution context
 
@@ -140,14 +151,14 @@ made; ASDF records the result. An existing branch for the item is adopted, not
 recreated. Its recorded baseline is reused while checkout and branch are
 unchanged; a red baseline is recorded as known failures, and only new failures block.
 
-After creating or reusing an item's code checkout, run `asdf.ts execution-context -Id <id> -Owner <operation owner>`. Save its JSON to `<item>\execution-context.json` and pass that path to every implementation, review and repair worker, including repository-provided reviewers. Inline execution uses the same contract.
+After creating or reusing an item's code checkout, run `asdf.ts execution-context -Id <id>`. Save its JSON to `<item>\execution-context.json` and pass that path to every implementation, review and repair worker, including repository-provided reviewers. Inline execution uses the same contract.
 
-The packet names the item and operation owner, exact CLI executable/script,
+The packet names the item, exact CLI executable/script,
 work-item and repository identities, original workspace, `codeRoot`,
 `checkoutMode`, `artifactRoot`, expected branch, current HEAD and target-repository
 instruction files. `checkoutMode` is `source` when codeRoot is the configured
 checkout itself. Invoke helpers with the packet's quoted `cli.executable` and
-`cli.script`, not paths inferred from cwd. The CLI verifies the held lock, the
+`cli.script`, not paths inferred from cwd. The CLI verifies the
 checkout's repository origin and the recorded branch, and that no other
 unfinished item uses the checkout. It does not change the host's cwd or grant permissions.
 
@@ -156,8 +167,8 @@ exists, schemaVersion and phases). Every implementation, review and repair
 worker reads it under [phase-instructions.md](./phase-instructions.md);
 receiving it does not make that worker another phase-hook owner.
 
-- Refresh the packet at worker entry, on resume, and before commits or pushes. Compare item, repository, roots, branch and owner with the dispatch; a mismatch stops work rather than silently changing the assignment.
-- Before each code-file edit, run `asdf.ts code-path -Id <id> -Owner <operation owner> -Path "<target>"`. Relative paths are rooted at `codeRoot`, never the launcher. Use the returned absolute path in file tools. Paths outside that checkout, another item, artifacts, nested repositories or Git metadata are rejected, including directory-link escapes. During implementation, this also requires a recorded baseline for the checkout and branch.
+- Refresh the packet at worker entry, on resume, and before commits or pushes. Compare item, repository, roots and branch with the dispatch; a mismatch stops work rather than silently changing the assignment.
+- Before each code-file edit, run `asdf.ts code-path -Id <id> -Path "<target>"`. Relative paths are rooted at `codeRoot`, never the launcher. Use the returned absolute path in file tools. Paths outside that checkout, another item, artifacts, nested repositories or Git metadata are rejected, including directory-link escapes. During implementation, this also requires a recorded baseline for the checkout and branch.
 - Read `instructions.root`, applicable ancestor files from `code-path`'s `instructions.directory`, and applicable `instructions.scoped` files. Scoped entries are candidates: read their scope metadata (`applyTo` or rule paths) and apply only matches. Follow normal instruction trust and precedence; do not replace higher-priority/session rules. Report unresolved conflicts.
 - Every shell call specifies the worktree cwd, or explicitly changes to `codeRoot` within that call. Git commands use `git -C "<codeRoot>"`. A previous `cd` does not carry to the next tool call. Never infer a repo from the launch folder.
 - `codeRoot` retains the verified configured path spelling for command execution; edit-path checks use native physical paths. On Windows, `task-done` requires a drive-qualified cwd and rejects UNC cwd instead of allowing cmd to fall back elsewhere. Do not create a drive mapping or change permissions automatically.

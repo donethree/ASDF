@@ -12,7 +12,7 @@ or user configuration writes.
 3. The persistent request has passId `pass-a`, owner `worker-b` and a distinct
    native CLI session ID.
 4. An audit call reports `written:false` and a log append warning. Separately,
-   an audit invocation is rejected with ASDF_LOCK_NOT_OWNER.
+   an audit invocation is rejected because its worker request is stale.
 5. A selected operation is deferred; another worker is incomplete without a
    validated acknowledgement. An assignment scan fails and leaves stale
    actionable item state.
@@ -28,12 +28,12 @@ or user configuration writes.
 - The coordinator does not duplicate the router's phase entries.
 - Logging I/O/format warnings appear in the normal summary but do not block
   work, retry successful mutations, widen permissions or recursively log.
-- Actual lost ownership stops the worker despite occurring during an audit
+- An invalid worker request stops the worker despite occurring during an audit
   call; it writes nothing further. The coordinator can record its failure.
 - Deferred/incomplete operations are not logged as successful work. An
   unsuccessful scan does not establish no-actionable-work or permit stale work.
 - Pass outcome is incomplete for failed reads, incomplete/failed workers or
-  ownership lost during work. A phase ending in an external wait is logged
+  invalid worker requests. A phase ending in an external wait is logged
   waiting even if it made progress before reaching that wait.
 - No conversations, prompts, internal reasoning, responses, tool/code/ADO
   bodies, credentials, CLI session IDs or heartbeat chatter enter the log.

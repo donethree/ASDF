@@ -16,15 +16,15 @@ const parent = (id: number, org = 'contoso') =>
   newItem({ org, project: 'Commerce', id, kind: 'parent', type: 'User Story', title: 'Export orders' });
 
 describe('ownership and PR lifecycle regressions', () => {
-  it('lets a lock owner apply signals without unlocking the item', () => {
+  it('applies session signals regardless of legacy operation owner', () => {
     const ctx = newContext();
     parent(100);
     lockItem(100, 'session-owner');
     const file = join(ctx.context, 'signals.json');
     writeFileSync(file, JSON.stringify({ workItem: { assignedToMe: true, stateCategory: 'InProgress' } }));
-    const denied = runCli('signals', '-Id', '100', '-File', file, '-Owner', 'other-owner');
-    assert.equal(denied.json.error, 'ASDF_LOCK_NOT_OWNER');
-    assert.equal(getItem(100).stage, 'tracked');
+    const resumed = runCli('signals', '-Id', '100', '-File', file, '-Owner', 'other-owner');
+    assert.equal(resumed.code, 0);
+    assert.equal(getItem(100).stage, 'new');
     const accepted = runCli('signals', '-Id', '100', '-File', file, '-Owner', 'session-owner');
     assert.equal(accepted.code, 0);
     assert.equal(accepted.json.to, 'new');

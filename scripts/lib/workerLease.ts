@@ -1,7 +1,6 @@
 import { rmSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { artifactPath, atomicJson, check, object, optionalJson, text, time, uuid } from './artifacts.ts';
-import { fail } from './util.ts';
 import { withDirectoryGuard } from './localState.ts';
 
 export type WorkerClaim = {
@@ -38,18 +37,10 @@ export function workerNeedsRecovery(claim: WorkerClaim): boolean {
   }
 }
 
-function requireOwner(id: number, owner: string): void {
-  const value = optionalJson(artifactPath(id, '.lock'));
-  if (!value || object(value).owner !== owner) fail('ASDF_LOCK_NOT_OWNER', `item ${id} is not held by ${owner}`);
-}
-
 export function writeWorkerClaim(id: number, claim: WorkerClaim): void {
   withItemGuard(id, () => {
-    requireOwner(id, claim.owner);
     const existing = readWorkerClaim(id);
-    if (existing && (existing.runId !== claim.runId || existing.owner !== claim.owner)) {
-      fail('ASDF_LOCK_NOT_OWNER', `item ${id} already has a worker`);
-    }
+    check(!existing || (existing.runId === claim.runId && existing.owner === claim.owner), `item ${id} already has a worker`);
     check(claim.itemId === id && uuid(claim.runId) && claim.owner === claim.runId && uuid(claim.sessionId), 'invalid worker claim identity');
     atomicJson(artifactPath(id, 'session', 'active-run.json'), claim);
   });
@@ -57,9 +48,8 @@ export function writeWorkerClaim(id: number, claim: WorkerClaim): void {
 
 export function removeWorkerClaim(id: number, runId: string, owner: string): void {
   withItemGuard(id, () => {
-    requireOwner(id, owner);
     const claim = readWorkerClaim(id);
-    if (!claim || claim.runId !== runId || claim.owner !== owner) fail('ASDF_LOCK_NOT_OWNER', 'worker claim changed');
+    check(claim && claim.runId === runId && claim.owner === owner, 'worker claim changed');
     rmSync(artifactPath(id, 'session', 'active-run.json'));
   });
 }

@@ -10,7 +10,7 @@ Every piece of ASDF work hangs off an Azure DevOps work item. This skill finds t
 ## Session entry
 
 Follow [the phase-instructions contract](../using-asdf/phase-instructions.md).
-After identity/assignment/lock validation below, resolve any unambiguous named
+After identity/assignment validation below, resolve any unambiguous named
 workspace using the existing routing rules. At the first resolved identity,
 read `phase-instructions -Id <id> -Phase intake` and run `intake.before` before
 remaining snapshot/sizing/routing work. If resolution must wait for an existing
@@ -40,7 +40,7 @@ do not repeat intake hooks when resuming later stages.
    - anything else, an Epic for example, is unsupported. Say so and stop.
 5. If it isn't assigned to you, stop and ask for it to be assigned to you before continuing. Never start someone else's item.
 6. Run `asdf.ts item-new -Org <org> -Project <project> -Id <id> -Kind <kind> -Type "<type>" -Title "<title>"`, adding `-ParentId <id>` when it has a parent. If item-new returns ASDF_ID_CLASH, tell the user that ASDF can't track this item, and stop. Another org's item already uses that id.
-7. Acquire the item operation lock from `asdf:using-asdf`, and retain its owner across design, planning and implementation handoffs. Release it when this session stops or waits externally. On ASDF_OWN_TASK, use the governing parent item instead; never create a separate workflow for its child.
+7. Continue under the session authority contract in `asdf:using-asdf`; no operation lock or owner token is needed. On ASDF_OWN_TASK, use the governing parent item instead; never create a separate workflow for its child.
 8. Write `item.md` in the item folder, a snapshot of the work item:
    - title, type, state, assignee, parent;
    - the description, converted to markdown;
@@ -54,7 +54,7 @@ same-conversation check starting at five minutes, increasing by five up to
 sixty, when supported; never leave the session
 dependent on a separate hourly pass without reporting host limitations.
 Direct rejoining of a watched item goes through live-continuation, not a new
-workflow or a new owner borrowed from chat history.
+workflow. Refresh current state, not an old owner token from chat history.
 
 ## A Feature
 

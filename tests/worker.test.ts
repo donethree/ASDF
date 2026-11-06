@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { join } from 'node:path';
@@ -26,11 +26,15 @@ describe('persistent item runner', () => {
 
   it('resumes a stable conversation with new ownership across runs', async () => {
     const first = await runWorker({ id: 42, passId: 'pass-a' }, fakeExecutable('worker'));
-    assert.equal(first.status, 'completed', JSON.stringify(first));
+    const diagnostics = (runId: string | null) => {
+      const file = runId && runPath(42, runId, 'stderr.log');
+      return file && existsSync(file) ? readFileSync(file, 'utf8') : '';
+    };
+    assert.equal(first.status, 'completed', `${JSON.stringify(first)}\n${diagnostics(first.runId)}`);
     assert.equal(first.toStage, 'awaiting-answers');
     setItemStage(42, 'answers-received');
     const second = await runWorker({ id: 42, passId: 'pass-b' }, fakeExecutable('worker'));
-    assert.equal(second.status, 'completed', JSON.stringify(second));
+    assert.equal(second.status, 'completed', `${JSON.stringify(second)}\n${diagnostics(second.runId)}`);
     assert.equal(second.sessionId, first.sessionId);
     assert.notEqual(second.runId, first.runId);
     assert.equal(second.toStage, 'awaiting-approval');
@@ -143,7 +147,7 @@ describe('persistent item runner', () => {
       env: { ...process.env, ASDF_WORKER_REQUEST: runPath(42, first.runId!, 'request.json') },
     }).then(r => ({ code: 0, stdout: r.stdout }), e => ({ code: e.code, stdout: e.stdout }));
     assert.notEqual(result.code, 0);
-    assert.match(JSON.parse(result.stdout).error, /LOCK_NOT_OWNER|SESSION_STATE_INVALID/);
+    assert.equal(JSON.parse(result.stdout).error, 'ASDF_SESSION_STATE_INVALID');
     assert.equal(getItem(42).stage, 'awaiting-answers');
   });
 

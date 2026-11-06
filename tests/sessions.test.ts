@@ -50,9 +50,10 @@ describe('persistent session bindings', () => {
     assert.throws(() => readBinding(42), { code: 'ASDF_SESSION_STATE_INVALID' });
   });
 
-  it('rejects foreign ownership before allocating', () => {
-    assert.throws(() => reserveBinding(42, 'other'), { code: 'ASDF_LOCK_NOT_OWNER' });
-    assert.equal(readBinding(42), null);
+  it('preserves the same binding across changed legacy operation owners', () => {
+    const first = reserveBinding(42, 'other');
+    assert.deepEqual(reserveBinding(42, 'resumed'), first);
+    assert.equal(readBinding(42)?.sessionId, first.sessionId);
   });
 
   it('rejects a session junction escaping the item', () => {

@@ -11,10 +11,10 @@ The Review task is ASDF's own review of its work, before anyone else sees a PR. 
 
 ## 1. Start
 
-- Reuse the operation owner from `asdf:using-asdf`. The item is in stage `self-review`.
+- Use the current item/session context from `asdf:using-asdf`. The item is in stage `self-review`.
 - Refresh and save its execution context. Give the packet to every reviewer, including repo-provided skills/agents; require explicit codeRoot cwd, applicable target-repo instructions, read-only code and item-local reports.
 - Follow [the phase-instructions contract](../using-asdf/phase-instructions.md).
-  After verifying current assignment/lock and context, read/apply
+  After verifying current assignment and context, read/apply
   `selfReview.before` before packaging or dispatch. Supply current packet
   customInstructions and applicable directions to every reviewer/repair worker;
   they do not execute another copy of this phase's hooks.
@@ -22,7 +22,7 @@ The Review task is ASDF's own review of its work, before anyone else sees a PR. 
 - Build the whole-branch package in verified codeRoot (worktree or recorded source mode):
 
   1. `git -C "<codeRoot>" merge-base "origin/<default branch>" HEAD` prints the base commit.
-  2. `asdf.ts review-package -Id <id> -Owner <operation owner> -RepoPath "<codeRoot>" -Base <base commit> -Head HEAD`
+  2. `asdf.ts review-package -Id <id> -RepoPath "<codeRoot>" -Base <base commit> -Head HEAD`
 
 ## 2. Reviewers
 
@@ -69,7 +69,7 @@ If subagents can't be dispatched in this session (the `asdf:executing-plans` fal
   scoped review gates, updating reports/summary before handoff. Hook-added code
   is not covered by an older review HEAD. Ledger the completed review revision;
   no PR while required findings or approval/dependency blockers remain.
-- **Hand off:** run `asdf:finishing-a-development-branch` with the same operation owner to open the PR. That skill completes an existing Review task only while it is still assigned to you.
+- **Hand off:** run `asdf:finishing-a-development-branch` with the same item/session context to open the PR. That skill completes an existing Review task only while it is still assigned to you.
 
 ## Common rationalizations
 

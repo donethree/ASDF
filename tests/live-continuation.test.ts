@@ -9,7 +9,7 @@ import { artifactPath } from '../scripts/lib/artifacts.ts';
 import { newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
 import { lockItem, unlockItem } from '../scripts/lib/lock.ts';
 import { bindLiveSchedule, enterLiveCheck, finishLiveCheck, prepareLiveWait, stopLiveWatch, suspendLiveWatch } from '../scripts/lib/liveContinuation.ts';
-import { readLiveWatch } from '../scripts/lib/liveWatch.ts';
+import { isLiveReserved, readLiveWatch } from '../scripts/lib/liveWatch.ts';
 import { loadSetup, prepareSetupSave, saveSetup } from '../scripts/lib/setupState.ts';
 import { settingsPath } from '../scripts/lib/settings.ts';
 import { newContext, REPO, runCli } from './helpers.ts';
@@ -29,6 +29,35 @@ describe('interactive check lifecycle', () => {
     unlockItem(42, 'initial');
     return watch;
   };
+  it('continues ownerless session mutations and scheduled checks despite a legacy lock', () => {
+    writeFileSync(artifactPath(42, '.lock'), JSON.stringify({
+      owner: 'lost-operation', heartbeatAt: new Date().toISOString(),
+    }));
+    const prepared = runCli('live-prepare', '-Id', '42', '-ThreadId', randomUUID(), '-RootId', '42');
+    assert.equal(prepared.code, 0, JSON.stringify(prepared.json));
+    const watch = prepared.json;
+    const key = ['-WatchId', watch.watchId, '-Generation', String(watch.generation)];
+    assert.equal(runCli('live-bind', '-Id', '42', ...key, '-ScheduleId', '123').code, 0);
+    assert.equal(runCli('live-enter', '-Id', '42', ...key).json.acquired, true);
+    assert.equal(runCli('ledger-add', '-Id', '42', '-Text', 'Session continued').code, 0);
+    const file = artifactPath(42, 'test-signals.json');
+    writeFileSync(file, JSON.stringify({ workItem: { assignedToMe: true, stateCategory: 'InProgress' } }));
+    assert.equal(runCli('signals', '-Id', '42', '-File', file).json.processed, true);
+    const finished = runCli('live-finish', '-Id', '42', ...key, '-ReadsSucceeded', 'true');
+    assert.equal(finished.code, 0, JSON.stringify(finished.json));
+    assert.equal(finished.json.intervalSeconds, 600);
+    assert.equal(runCli('live-enter', '-Id', '42', ...key).json.error, 'ASDF_LIVE_STALE');
+    assert.equal(runCli('stage', '-Id', '42', '-Stage', 'approved').code, 0);
+  });
+  it('lets an active session replace a different thread wait without lock ownership', () => {
+    const previous = arm(start);
+    const threadId = randomUUID();
+    const result = runCli('live-prepare', '-Id', '42', '-ThreadId', threadId, '-RootId', '42');
+    assert.equal(result.code, 0, JSON.stringify(result.json));
+    assert.equal(result.json.threadId, threadId);
+    assert.notEqual(result.json.watchId, previous.watchId);
+    assert.throws(() => enterLiveCheck(42, previous, 'retired-timer'), { code: 'ASDF_LIVE_STALE' });
+  });
   it('increases unchanged waits from five to sixty minutes and reuses the capped timer', () => {
     let watch = arm(start);
     let tick = start;
@@ -43,7 +72,7 @@ describe('interactive check lifecycle', () => {
       assert.equal(finished.expiresAt, new Date(tick.getTime() + (intervalSeconds + 600) * 1000).toISOString());
       if (intervalSeconds !== watch.intervalSeconds) {
         assert.equal(finished.status, 'preparing');
-        assert.equal(finished.operationOwner, 'poll');
+        assert.equal(finished.operationOwner, null);
         assert.equal(finished.generation, watch.generation + 1);
         assert.equal(finished.scheduleId, null);
         assert.throws(() => enterLiveCheck(42, watch, 'queued', tick), { code: 'ASDF_LIVE_STALE' });
@@ -56,7 +85,7 @@ describe('interactive check lifecycle', () => {
         assert.equal(finished.scheduleId, scheduleId);
         watch = finished;
       }
-      assert.equal(lockItem(42, 'background', new Date(tick.getTime() + intervalSeconds * 1000)).acquired, false);
+      assert.equal(isLiveReserved(watch, new Date(tick.getTime() + intervalSeconds * 1000)), true);
     }
     assert.equal(enterLiveCheck(42, watch, 'missing-timer', tick).acquired, true);
     const restored = finishLiveCheck(42, watch, 'missing-timer', true, tick, true);
@@ -79,7 +108,7 @@ describe('interactive check lifecycle', () => {
     bindLiveSchedule(42, 'poll', finished, 124, tick);
     unlockItem(42, 'poll');
     assert.equal(lockItem(42, 'background', new Date(start.getTime() + 16 * 60000)).acquired, true);
-    assert.equal(enterLiveCheck(42, finished, 'late-poll', new Date(start.getTime() + 17 * 60000)).acquired, false);
+    assert.equal(enterLiveCheck(42, finished, 'late-poll', new Date(start.getTime() + 17 * 60000)).acquired, true);
   });
   it('preserves the increased delay when an interrupted timer replacement is restored', () => {
     const watch = arm(start);
@@ -143,7 +172,7 @@ describe('interactive check lifecycle', () => {
       assert.equal(next.status, 'preparing');
     });
   }
-  it('exposes the next interval and retained owner through the CLI for timer replacement', () => {
+  it('exposes the next interval without requiring an owner for timer replacement', () => {
     const watch = arm(start);
     enterLiveCheck(42, watch, 'poll');
     const result = runCli('live-finish', '-Id', '42', '-Owner', 'poll',
@@ -151,11 +180,11 @@ describe('interactive check lifecycle', () => {
     assert.equal(result.code, 0);
     assert.equal(result.json.status, 'preparing');
     assert.equal(result.json.intervalSeconds, 600);
-    assert.equal(result.json.operationOwner, 'poll');
+    assert.equal(result.json.operationOwner, null);
     assert.equal(runCli('live-info', '-Id', '42').json.intervalSeconds, 600);
     assert.equal(runCli('live-bind', '-Id', '42', '-Owner', 'poll', '-WatchId', result.json.watchId,
       '-Generation', String(result.json.generation), '-ScheduleId', '124').code, 0);
-    assert.equal(runCli('unlock', '-Id', '42', '-Owner', 'poll').json.removed, true);
+    assert.equal(runCli('unlock', '-Id', '42', '-Owner', 'poll').code, 0);
     assert.equal(runCli('live-enter', '-Id', '42', '-Owner', 'restored', '-WatchId', result.json.watchId,
       '-Generation', String(result.json.generation)).json.acquired, true);
     const restored = runCli('live-finish', '-Id', '42', '-Owner', 'restored', '-WatchId', result.json.watchId,
@@ -164,26 +193,23 @@ describe('interactive check lifecycle', () => {
     assert.equal(restored.json.intervalSeconds, 600);
     assert.equal(restored.json.status, 'preparing');
   });
-  it('fences a duplicate tick and invalidates queued prompts before continuing', () => {
+  it('allows same-generation session entry but invalidates queued prompts before continuing', () => {
     const watch = arm(start);
     assert.equal(enterLiveCheck(42, watch, 'poll').acquired, true);
-    assert.equal(enterLiveCheck(42, watch, 'duplicate').acquired, false);
+    assert.equal(enterLiveCheck(42, watch, 'duplicate').acquired, true);
     const working = suspendLiveWatch(42, watch, 'poll');
     assert.equal(working.generation, watch.generation + 1);
     assert.equal(working.scheduleId, 123);
     assert.throws(() => enterLiveCheck(42, watch, 'late'), { code: 'ASDF_LIVE_STALE' });
-    assert.equal(lockItem(42, 'background').acquired, false);
     stopLiveWatch(42, working, 'poll');
     assert.equal(lockItem(42, 'background').acquired, true);
   });
-  it('requires current live ownership for CLI mutations and leaves unowned sync untouched', () => {
+  it('allows session mutations and fresh signals while a live watch is armed', () => {
     const watch = arm(start);
-    const before = readFileSync(artifactPath(42, 'state.json'), 'utf8');
-    assert.equal(runCli('stage', '-Id', '42', '-Stage', 'approved').json.error, 'ASDF_LOCK_NOT_OWNER');
+    assert.equal(runCli('stage', '-Id', '42', '-Stage', 'approved').code, 0);
     const file = artifactPath(42, 'test-signals.json');
     writeFileSync(file, JSON.stringify({ workItem: { assignedToMe: false } }));
-    assert.equal(runCli('signals', '-Id', '42', '-File', file).json.processed, false);
-    assert.equal(readFileSync(artifactPath(42, 'state.json'), 'utf8'), before);
+    assert.equal(runCli('signals', '-Id', '42', '-File', file).json.to, 'paused');
     enterLiveCheck(42, watch, 'poll');
     assert.equal(runCli('stage', '-Id', '42', '-Stage', 'approved', '-Owner', 'poll').code, 0);
     assert.equal(runCli('session-info', '-Id', '42').json.liveWatch.watchId, watch.watchId);
@@ -191,7 +217,7 @@ describe('interactive check lifecycle', () => {
   it('does not advertise polling before a host schedule is bound and refuses unattended entry', () => {
     const watch = prepareLiveWait(42, 'initial', randomUUID(), 42);
     assert.equal(watch.status, 'preparing');
-    assert.equal(enterLiveCheck(42, watch, 'tick').acquired, false);
+    assert.equal(enterLiveCheck(42, watch, 'tick').acquired, true);
     const previous = process.env.ASDF_WORKER_REQUEST;
     process.env.ASDF_WORKER_REQUEST = 'background';
     try { assert.throws(() => prepareLiveWait(42, 'initial', watch.threadId, 42), { code: 'ASDF_LIVE_INTERACTIVE_ONLY' }); }
@@ -199,13 +225,13 @@ describe('interactive check lifecycle', () => {
     stopLiveWatch(42, watch, 'initial');
     assert.equal(readLiveWatch(42)?.status, 'stopped');
   });
-  it('admits only one of two independent poll processes', async () => {
+  it('allows session checks without a cross-process operation owner', async () => {
     const watch = arm(start);
     const invoke = (owner: string) => promisify(execFile)(process.execPath,
       [join(REPO, 'tests', 'fixtures', 'enter-live.ts'), watch.watchId, String(watch.generation), owner], { env: process.env });
     const results = (await Promise.all([invoke('one'), invoke('two')])).map(r => JSON.parse(r.stdout));
-    assert.equal(results.filter(r => r.acquired).length, 1);
-    assert.equal(results.filter(r => !r.acquired).length, 1);
+    assert.equal(results.filter(r => r.acquired).length, 2);
+    assert.equal(readLiveWatch(42)?.status, 'checking');
   });
   it('allows setup updates without changing a live reservation or its exclusion rules', () => {
     const watch = arm(start);
@@ -216,7 +242,7 @@ describe('interactive check lifecycle', () => {
     saveSetup(prepareSetupSave(loaded));
     assert.equal(readFileSync(artifactPath(42, 'live-watch.json'), 'utf8'), before);
     assert.equal(readLiveWatch(42)?.watchId, watch.watchId);
-    assert.equal(lockItem(42, 'background').acquired, false);
+    assert.equal(isLiveReserved(readLiveWatch(42)), true);
     assert.equal(enterLiveCheck(42, watch, 'poll').acquired, true);
   });
   it('allows repeating the same successful bind without a second host schedule', () => {
@@ -225,13 +251,13 @@ describe('interactive check lifecycle', () => {
     assert.deepEqual(bindLiveSchedule(42, 'initial', watch, 123), bound);
     assert.throws(() => bindLiveSchedule(42, 'initial', watch, 124), { code: 'ASDF_LIVE_STALE' });
   });
-  it('recovers an interrupted check after its previous operation lock expires', () => {
+  it('resumes an interrupted check immediately without an owner recovery delay', () => {
     const watch = arm(start);
     enterLiveCheck(42, watch, 'interrupted', start);
-    const later = new Date(start.getTime() + 91 * 60000);
+    const later = new Date(start.getTime() + 60000);
     const resumed = enterLiveCheck(42, watch, 'resumed', later);
     assert.equal(resumed.acquired, true);
-    assert.equal(resumed.watch?.operationOwner, 'resumed');
+    assert.equal(resumed.watch?.operationOwner, null);
     const finished = finishLiveCheck(42, watch, 'resumed', false, later);
     assert.equal(finished.status, 'preparing');
     assert.equal(finished.intervalSeconds, 600);

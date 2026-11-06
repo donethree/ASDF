@@ -6,7 +6,7 @@ an extra controller loop.
 
 ## Discover and interpret
 
-After validating identity, current ownership, lock and the phase's gates, read:
+After validating identity, current ADO assignment and the phase's gates, read:
 
 ```text
 asdf.ts phase-instructions -Id <id> -Phase <phase>
@@ -74,7 +74,7 @@ applicable directions, not a second invocation of its hooks.
    text changes; never restart them on worker startup, compaction or polling.
 3. Before a nonempty hook, checkpoint its attempt, side (`before`/`after`),
    exact returned instruction text and intended effects with
-   `asdf.ts ledger-add -Id <id> -Owner <owner> -Text "<hook record>"`.
+   `asdf.ts ledger-add -Id <id> -Text "<hook record>"`.
    The CLI returns no instruction revision/hash or hook-acknowledgement field.
    After executing and incorporating its feedback, append completion with
    artifact paths/versions, task/commit range and confirmed external IDs.
@@ -131,7 +131,7 @@ is available; absence is an explicit failure, never fallback to the default.
 Record the selection and dispatch identity in the ledger. Dispatch it **once**
 for the remaining approved work, with the approved plan and spec (Task spec on
 the small route), current task ledger, verified execution-context packet, known
-failures, item owner, artifact/report paths and the default executor's same TDD,
+failures, item/session context, artifact/report paths and the default executor's same TDD,
 task-completion, test and review requirements. This is a replacement driver,
 not an extra parallel implementer or prelude to the default loop. A replacement
 driver may coordinate the required implementation/review work; leaf implementer

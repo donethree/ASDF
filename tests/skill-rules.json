@@ -80,12 +80,10 @@
     "Never search the disk for code, and never clone a repo."
   ],
   "subagent-driven-development": [
-    "Pause and ask before adding a dependency the HLD did not list.",
-    "If heartbeat fails with ASDF_LOCK_NOT_OWNER, stop at once and write nothing more."
+    "Pause and ask before adding a dependency the HLD did not list."
   ],
   "executing-plans": [
-    "Use this skill only when subagents cannot be dispatched.",
-    "If heartbeat fails with ASDF_LOCK_NOT_OWNER, stop at once and write nothing more."
+    "Use this skill only when subagents cannot be dispatched."
   ],
   "requesting-code-review": [
     "Run every review skill the repo provides.",
@@ -112,7 +110,6 @@
     "If item-new returns ASDF_OWN_TASK, skip that id.",
     "When signals move an item to blocked, post the blocker comment with that reason.",
     "If item-new returns ASDF_ID_CLASH, skip that id and report it in the summary.",
-    "If heartbeat fails with ASDF_LOCK_NOT_OWNER, stop working on that item at once and write nothing more.",
     "Never move a waiting PBI to In Progress; list it as ready to start."
   ]
 }

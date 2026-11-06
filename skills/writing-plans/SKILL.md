@@ -15,7 +15,7 @@ Preserve live origin/thread/root when supplied: continue the
 same conversation, not bg-orch or another CLI worker. The live controller owns
 wait scheduling; planning and its subagents never create their own watches.
 
-Reuse the caller's item operation owner (`asdf:using-asdf`), or acquire one for a direct entry. Carry it into implementation. On the standalone Task path, `item.md` defines the deliverable; the approved parent HLD supplies constraints, not additional work. Scope every task and the spec-coverage self-review to that deliverable.
+Use the caller's session context (`asdf:using-asdf`), or refresh current state for a direct entry. Carry that context into implementation; no operation owner token is needed. On the standalone Task path, `item.md` defines the deliverable; the approved parent HLD supplies constraints, not additional work. Scope every task and the spec-coverage self-review to that deliverable.
 
 For a PBI with an already-started standalone child, do not generate overlapping work. Block the parent until the child finishes or the scopes are explicitly separated, and reuse its completed changes when planning resumes.
 

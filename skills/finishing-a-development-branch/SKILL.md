@@ -9,7 +9,7 @@ ASDF never merges locally. It opens a PR in Azure DevOps, lets reviewers and bra
 
 **Verification first** (`asdf:verification-before-completion`): before any mode changes something, confirm the current state with real output (test results, PR state). Never assume it.
 
-Reuse the operation owner from `asdf:using-asdf`. Before modes 1 or 2 push or mutate a PR, fetch its current status if `ado.prId` is set. Completed means `stage merged` and mode 3, not another push or PR; abandoned means a blocker, not recreation. Repeat before subsequent PR writes.
+Use the current item/session context from `asdf:using-asdf`. Before modes 1 or 2 push or mutate a PR, fetch its current status if `ado.prId` is set. Completed means `stage merged` and mode 3, not another push or PR; abandoned means a blocker, not recreation. Repeat before subsequent PR writes.
 
 Before builds, repairs, commits or pushes, refresh the verified execution context and follow `asdf:using-asdf`'s Code execution context contract. Use codeRoot cwd and validated absolute edit paths; keep reports in artifactRoot. Use only the recorded checkout; do not substitute another when it is missing or wrong.
 

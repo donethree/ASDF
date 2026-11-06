@@ -3,7 +3,6 @@ import { lstatSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getItem, getItems } from './items.ts';
-import { isLocked } from './lock.ts';
 import { fail, git, readJson, same } from './util.ts';
 import { resolveWorkspace } from './workspaces.ts';
 import { artifactPath, inside, physical, stat } from './artifacts.ts';
@@ -19,7 +18,6 @@ export interface InstructionFiles {
 
 export interface ExecutionContext {
   itemId: number;
-  owner: string;
   cli: { executable: string; script: string };
   workItem: { org: string; project: string };
   repository: { org: string; project: string; name: string };
@@ -95,16 +93,9 @@ function instructionFiles(codeRoot: string): InstructionFiles {
   return result;
 }
 
-export function workspaceContext(id: number, owner: string) {
+export function workspaceContext(id: number, _owner = '') {
   const state = getItem(id);
   const artifactRoot = artifactPath(id);
-  let lockOwner: unknown;
-  try {
-    lockOwner = readJson(join(artifactRoot, '.lock')).owner;
-  } catch {
-    fail('ASDF_LOCK_NOT_OWNER', `item ${id} has no readable operation lock`);
-  }
-  if (!same(lockOwner, owner) || !isLocked(id)) fail('ASDF_LOCK_NOT_OWNER', `item ${id} is not held by ${owner}`);
 
   const repo = state.repo;
   if (!repo || !['org', 'project', 'name', 'clonePath', 'branch'].every((key) => typeof repo[key] === 'string' && repo[key])) {
@@ -141,7 +132,7 @@ export function checkoutUser(id: number, codeRoot: string): number | null {
   return other ? other.id : null;
 }
 
-export function executionContext(id: number, owner: string, requestedRepoPath?: string): ExecutionContext {
+export function executionContext(id: number, owner = '', requestedRepoPath?: string): ExecutionContext {
   const { state, repo, artifactRoot, workspaceReadRoot } = workspaceContext(id, owner);
   if (typeof repo.worktreePath !== 'string' || !isAbsolute(repo.worktreePath)) {
     fail('ASDF_EXECUTION_CONTEXT', `item ${id} needs an absolute recorded code checkout`);
@@ -159,7 +150,7 @@ export function executionContext(id: number, owner: string, requestedRepoPath?: 
   const branch = gitOutput(codeRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
   if (branch !== repo.branch) fail('ASDF_EXECUTION_CONTEXT', `expected branch ${repo.branch}, found ${branch}`);
   return {
-    itemId: id, owner, cli: { executable: process.execPath, script: resolve(dirname(fileURLToPath(import.meta.url)), '..', 'asdf.ts') },
+    itemId: id, cli: { executable: process.execPath, script: resolve(dirname(fileURLToPath(import.meta.url)), '..', 'asdf.ts') },
     workItem: { org: state.org, project: state.project },
     repository: { org: repo.org, project: repo.project, name: repo.name },
     workspaceReadRoot, codeRoot: resolve(repo.worktreePath), artifactRoot, branch, checkoutMode,

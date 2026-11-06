@@ -21,8 +21,8 @@ Subagent (general-purpose):
     ## Execution context (required)
 
     Read [EXECUTION_CONTEXT_FILE] and refresh it with
-    `execution-context -Id <itemId> -Owner <owner>` using its cli.executable and cli.script.
-    Match item/repository/roots/branch/owner to the dispatch; stop on mismatch.
+    `execution-context -Id <itemId>` using its cli.executable and cli.script.
+    Match item/repository/roots/branch to the dispatch; stop on mismatch.
     Read the target-repo root instructions, applicable ancestor instructions
     for changed files, and matching scoped rules. Follow asdf:using-asdf's
     Code execution context contract. Set shell cwd explicitly to codeRoot.
@@ -224,7 +224,7 @@ Subagent (general-purpose):
 - `[BASE_SHA]` — commit before this task
 - `[HEAD_SHA]` — current commit
 - `[DIFF_FILE]` — REQUIRED: the path the controller wrote the review
-  package to (`asdf.ts review-package -Id <id> -Owner <operation owner> -RepoPath <worktree> -Base BASE -Head HEAD` prints the unique
+  package to (`asdf.ts review-package -Id <id> -RepoPath <worktree> -Base BASE -Head HEAD` prints the unique
   path it wrote; the package never enters the controller's context)
 
 **Reviewer returns:** Spec Compliance verdict (✅/❌/⚠️), Strengths, Issues

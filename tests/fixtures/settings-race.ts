@@ -1,5 +1,4 @@
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
-import { lockItem } from '../../scripts/lib/lock.ts';
 import { withSettingsGuard, settingsPath } from '../../scripts/lib/settings.ts';
 import { runCli } from '../../scripts/lib/cli.ts';
 const marker = settingsPath() + '.held';
@@ -14,6 +13,5 @@ if (process.argv[2] === 'hold') {
   const result = runCli(['stage', '-Id', '42', '-Stage', 'new']);
   console.log(JSON.stringify({ code: result.exitCode, observedHeld: existsSync(marker) }));
 } else {
-  const result = lockItem(42, 'new-operation');
-  console.log(JSON.stringify({ ...result, observedHeld: existsSync(marker) }));
+  withSettingsGuard(() => console.log(JSON.stringify({ guarded: true, observedHeld: existsSync(marker) })));
 }

@@ -8,7 +8,7 @@ import { heartbeat, lockItem, unlockItem } from './lock.ts';
 import { getQueue, getQueueReport } from './queue.ts';
 import { completeWorker, failWorker, recoverSession, validateRequest, validateWorkerRequest } from './sessions.ts';
 import { getSessions, getSessionStatus, refreshSessionStatus } from './sessionStatus.ts';
-import { readWorkerClaim, withItemGuard } from './workerLease.ts';
+import { withItemGuard } from './workerLease.ts';
 import { findRepoSkills } from './repoSkills.ts';
 import { ledgerAdd, reviewPackage, runBaseline, taskBrief, taskDone, taskStart } from './sdd.ts';
 import { recordCheckout, sourceFallback } from './sourceBranch.ts';
@@ -18,7 +18,7 @@ import { AsdfError, fail, type Json } from './util.ts';
 import { assignmentQuery, discoveryQuery, discoverySources, nextIdPage } from './discovery.ts';
 import { recordAutomationEvent } from './automationLog.ts';
 import { reserveWorktreePath } from './worktreePaths.ts';
-import { assertLiveMutation, readLiveWatch } from './liveWatch.ts';
+import { readLiveWatch } from './liveWatch.ts';
 import { beginLiveInteraction, bindLiveSchedule, checkDesignRequest, consumeDesignFeedback, enterLiveCheck,
   finishLiveCheck, observeDesignDriver, prepareLiveWait, publishDesignRequest, readDesignFeedback,
   recordDesignFeedback, recordLiveInteraction, selectLiveChild, stopLiveWatch, suspendLiveWatch } from './liveContinuation.ts';
@@ -47,36 +47,36 @@ export const COMMANDS: Record<string, Command> = {
   },
   'settings-set': { required: ['ContextPath'], run: (p) => setSettings(p.ContextPath) },
   'live-info': { required: ['Id'], numbers: ['Id'], run: (p) => readLiveWatch(p.Id) },
-  'live-prepare': { required: ['Id', 'Owner', 'ThreadId', 'RootId'], numbers: ['Id', 'RootId'],
+  'live-prepare': { required: ['Id', 'ThreadId', 'RootId'], optional: ['Owner'], numbers: ['Id', 'RootId'],
     run: (p) => prepareLiveWait(p.Id, p.Owner, p.ThreadId, p.RootId) },
-  'live-bind': { required: ['Id', 'Owner', 'WatchId', 'Generation', 'ScheduleId'], numbers: ['Id', 'Generation', 'ScheduleId'],
+  'live-bind': { required: ['Id', 'WatchId', 'Generation', 'ScheduleId'], optional: ['Owner'], numbers: ['Id', 'Generation', 'ScheduleId'],
     run: (p) => bindLiveSchedule(p.Id, p.Owner, { watchId: p.WatchId, generation: p.Generation }, p.ScheduleId) },
-  'live-enter': { required: ['Id', 'Owner', 'WatchId', 'Generation'], numbers: ['Id', 'Generation'],
+  'live-enter': { required: ['Id', 'WatchId', 'Generation'], optional: ['Owner'], numbers: ['Id', 'Generation'],
     run: (p) => enterLiveCheck(p.Id, { watchId: p.WatchId, generation: p.Generation }, p.Owner) },
-  'live-finish': { required: ['Id', 'Owner', 'WatchId', 'Generation', 'ReadsSucceeded'], optional: ['ScheduleMissing'], numbers: ['Id', 'Generation'],
+  'live-finish': { required: ['Id', 'WatchId', 'Generation', 'ReadsSucceeded'], optional: ['ScheduleMissing', 'Owner'], numbers: ['Id', 'Generation'],
     run: (p) => {
       if (!['true', 'false'].includes(p.ReadsSucceeded)) fail('ASDF_BAD_ARGUMENT', 'ReadsSucceeded must be true or false');
       if (p.ScheduleMissing !== undefined && !['true', 'false'].includes(p.ScheduleMissing)) fail('ASDF_BAD_ARGUMENT', 'ScheduleMissing must be true or false');
       return finishLiveCheck(p.Id, { watchId: p.WatchId, generation: p.Generation }, p.Owner, p.ReadsSucceeded === 'true', undefined, p.ScheduleMissing === 'true');
     } },
-  'live-suspend': { required: ['Id', 'Owner', 'WatchId', 'Generation'], numbers: ['Id', 'Generation'],
+  'live-suspend': { required: ['Id', 'WatchId', 'Generation'], optional: ['Owner'], numbers: ['Id', 'Generation'],
     run: (p) => suspendLiveWatch(p.Id, { watchId: p.WatchId, generation: p.Generation }, p.Owner) },
-  'live-stop': { required: ['Id', 'Owner', 'WatchId', 'Generation'], numbers: ['Id', 'Generation'],
+  'live-stop': { required: ['Id', 'WatchId', 'Generation'], optional: ['Owner'], numbers: ['Id', 'Generation'],
     run: (p) => stopLiveWatch(p.Id, { watchId: p.WatchId, generation: p.Generation }, p.Owner) },
-  'live-interaction': { required: ['Id', 'Owner', 'WatchId', 'Generation', 'File'], numbers: ['Id', 'Generation'], file: 'Interaction',
+  'live-interaction': { required: ['Id', 'WatchId', 'Generation', 'File'], optional: ['Owner'], numbers: ['Id', 'Generation'], file: 'Interaction',
     run: (p) => beginLiveInteraction(p.Id, { watchId: p.WatchId, generation: p.Generation }, p.Owner, p.Interaction) },
-  'live-recorded': { required: ['Id', 'Owner', 'WatchId', 'Generation', 'InteractionId', 'CommentId'], numbers: ['Id', 'Generation', 'CommentId'],
+  'live-recorded': { required: ['Id', 'WatchId', 'Generation', 'InteractionId', 'CommentId'], optional: ['Owner'], numbers: ['Id', 'Generation', 'CommentId'],
     run: (p) => recordLiveInteraction(p.Id, { watchId: p.WatchId, generation: p.Generation }, p.Owner, p.InteractionId, p.CommentId) },
-  'design-request': { required: ['Id', 'Owner', 'File', 'Version', 'RequestedAt'], numbers: ['Id', 'Version'], file: 'Expected',
+  'design-request': { required: ['Id', 'File', 'Version', 'RequestedAt'], optional: ['Owner'], numbers: ['Id', 'Version'], file: 'Expected',
     run: (p) => publishDesignRequest(p.Id, p.Owner, p.Expected, p.Version, p.RequestedAt) },
-  'design-request-check': { required: ['Id', 'Owner', 'File', 'Version', 'RequestedAt'], numbers: ['Id', 'Version'], file: 'Expected',
+  'design-request-check': { required: ['Id', 'File', 'Version', 'RequestedAt'], optional: ['Owner'], numbers: ['Id', 'Version'], file: 'Expected',
     run: (p) => checkDesignRequest(p.Id, p.Owner, p.Expected, p.Version, p.RequestedAt) },
-  'design-feedback-info': { required: ['Id', 'Owner'], numbers: ['Id'], run: (p) => readDesignFeedback(p.Id, p.Owner) },
-  'design-feedback-recorded': { required: ['Id', 'Owner', 'InteractionId', 'CommentId'], numbers: ['Id', 'CommentId'],
+  'design-feedback-info': { required: ['Id'], optional: ['Owner'], numbers: ['Id'], run: (p) => readDesignFeedback(p.Id, p.Owner) },
+  'design-feedback-recorded': { required: ['Id', 'InteractionId', 'CommentId'], optional: ['Owner'], numbers: ['Id', 'CommentId'],
     run: (p) => recordDesignFeedback(p.Id, p.Owner, p.InteractionId, p.CommentId) },
-  'design-feedback-consume': { required: ['Id', 'Owner', 'FeedbackId', 'Summary'], numbers: ['Id'],
+  'design-feedback-consume': { required: ['Id', 'FeedbackId', 'Summary'], optional: ['Owner'], numbers: ['Id'],
     run: (p) => consumeDesignFeedback(p.Id, p.Owner, p.FeedbackId, p.Summary) },
-  'design-role': { required: ['Id', 'Owner', 'Mode'], numbers: ['Id'],
+  'design-role': { required: ['Id', 'Mode'], optional: ['Owner'], numbers: ['Id'],
     run: (p) => observeDesignDriver(p.Id, p.Owner, p.Mode) },
   'live-child': { required: ['Id', 'File'], optional: ['Visited'], numbers: ['Id'], file: 'Children',
     run: (p) => selectLiveChild(p.Id, p.Children, p.Visited ? String(p.Visited).split(',').map(Number) : []) },
@@ -121,15 +121,15 @@ export const COMMANDS: Record<string, Command> = {
       return repositoryPhaseInstructions({ org: p.Org, project: p.Project, name: p.Repo }, p.Phase);
     },
   },
-  'worktree-path': { required: ['Id', 'Owner'], numbers: ['Id'], run: (p) => reserveWorktreePath(p.Id, p.Owner) },
-  'source-fallback': { required: ['Id', 'Owner', 'BaseRef', 'Reason'], numbers: ['Id'],
+  'worktree-path': { required: ['Id'], optional: ['Owner'], numbers: ['Id'], run: (p) => reserveWorktreePath(p.Id, p.Owner) },
+  'source-fallback': { required: ['Id', 'BaseRef', 'Reason'], optional: ['Owner'], numbers: ['Id'],
     run: (p) => sourceFallback(p.Id, p.Owner, p.BaseRef, p.Reason) },
-  'checkout-record': { required: ['Id', 'Owner', 'Path', 'Reason'], numbers: ['Id'],
+  'checkout-record': { required: ['Id', 'Path', 'Reason'], optional: ['Owner'], numbers: ['Id'],
     run: (p) => recordCheckout(p.Id, p.Owner, p.Path, p.Reason) },
-  'baseline': { required: ['Id', 'Owner', 'BuildCommand'], optional: ['TestCommand'], numbers: ['Id'],
+  'baseline': { required: ['Id', 'BuildCommand'], optional: ['TestCommand', 'Owner'], numbers: ['Id'],
     run: (p) => runBaseline(p.Id, p.Owner, p.BuildCommand, p.TestCommand) },
-  'execution-context': { required: ['Id', 'Owner'], numbers: ['Id'], run: (p) => executionContext(p.Id, p.Owner) },
-  'code-path': { required: ['Id', 'Owner', 'Path'], numbers: ['Id'], run: (p) => codePath(p.Id, p.Owner, p.Path) },
+  'execution-context': { required: ['Id'], optional: ['Owner'], numbers: ['Id'], run: (p) => executionContext(p.Id, p.Owner) },
+  'code-path': { required: ['Id', 'Path'], optional: ['Owner'], numbers: ['Id'], run: (p) => codePath(p.Id, p.Owner, p.Path) },
   'stage': {
     required: ['Id', 'Stage'], optional: ['Reason', 'WorkItemId', 'Now', 'Owner'], numbers: ['Id', 'WorkItemId'],
     run: (p) => setItemStage(p.Id, p.Stage, p.Reason, p.WorkItemId, p.Now),
@@ -152,25 +152,25 @@ export const COMMANDS: Record<string, Command> = {
       return recoverSession(p.Id, p.RunId, p.Action, p.Reason, p.ProcessesStopped === 'true');
     },
   },
-  'lock': { required: ['Id', 'Owner'], optional: ['Now'], numbers: ['Id'], run: (p) => lockItem(p.Id, p.Owner, p.Now) },
-  'heartbeat': { required: ['Id', 'Owner'], optional: ['Now'], numbers: ['Id'], run: (p) => heartbeat(p.Id, p.Owner, p.Now) },
-  'unlock': { required: ['Id', 'Owner'], numbers: ['Id'], run: (p) => unlockItem(p.Id, p.Owner) },
+  'lock': { required: ['Id'], optional: ['Now', 'Owner'], numbers: ['Id'], run: (p) => lockItem(p.Id, p.Owner, p.Now) },
+  'heartbeat': { required: ['Id'], optional: ['Now', 'Owner'], numbers: ['Id'], run: (p) => heartbeat(p.Id, p.Owner, p.Now) },
+  'unlock': { required: ['Id'], optional: ['Owner'], numbers: ['Id'], run: (p) => unlockItem(p.Id, p.Owner) },
   'repo-skills': { required: ['RepoPath', 'Kind'], run: (p) => findRepoSkills(p.RepoPath, p.Kind) },
   'task-brief': {
     required: ['Id', 'PlanPath', 'TaskNumber'], optional: ['Owner'], numbers: ['Id', 'TaskNumber'],
     run: (p) => ({ path: taskBrief(p.Id, p.PlanPath, p.TaskNumber) }),
   },
   'review-package': {
-    required: ['Id', 'RepoPath', 'Base', 'Head', 'Owner'], numbers: ['Id'],
+    required: ['Id', 'RepoPath', 'Base', 'Head'], optional: ['Owner'], numbers: ['Id'],
     run: (p) => ({ path: reviewPackage(p.Id, p.RepoPath, p.Base, p.Head, p.Owner) }),
   },
   'ledger-add': { required: ['Id', 'Text'], optional: ['Now', 'Owner'], numbers: ['Id'], run: (p) => ({ line: ledgerAdd(p.Id, p.Text, p.Now) }) },
   'task-start': {
-    required: ['Id', 'PlanPath', 'TaskNumber', 'RepoPath', 'Owner'], numbers: ['Id', 'TaskNumber'],
+    required: ['Id', 'PlanPath', 'TaskNumber', 'RepoPath'], optional: ['Owner'], numbers: ['Id', 'TaskNumber'],
     run: (p) => taskStart(p.Id, p.PlanPath, p.TaskNumber, p.RepoPath, p.Owner),
   },
   'task-done': {
-    required: ['Id', 'TaskNumber', 'Base', 'RepoPath', 'TestCommand', 'Owner'], optional: ['KnownFailure'], numbers: ['Id', 'TaskNumber'],
+    required: ['Id', 'TaskNumber', 'Base', 'RepoPath', 'TestCommand'], optional: ['KnownFailure', 'Owner'], numbers: ['Id', 'TaskNumber'],
     run: (p) => taskDone(p.Id, p.TaskNumber, p.Base, p.RepoPath, p.TestCommand, p.Owner, p.KnownFailure),
     exitCode: (result) => (result.recorded ? 0 : result.exitCode),
   },
@@ -232,12 +232,6 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
     const mutates = ['stage', 'item-set', 'item-repo', 'signals', 'ledger-add', 'task-brief'].includes(name);
     let operationApplied = false;
     const invoke = () => {
-      if (mutates && name !== 'signals') {
-        assertLiveMutation(params.Id, workerOwner ?? params.Owner);
-        const claim = readWorkerClaim(params.Id);
-        if (claim && claim.owner !== workerOwner) fail('ASDF_LOCK_NOT_OWNER', 'item has an active worker');
-      }
-      if (name === 'signals' && params.Owner !== undefined) assertLiveMutation(params.Id, params.Owner);
       const value = command.run(params);
       if (['stage', 'item-set', 'item-repo', 'signals'].includes(name) && !(name === 'signals' && (value as Json).processed === false)) {
         operationApplied = true;

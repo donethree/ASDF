@@ -2,51 +2,46 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { beforeEach, describe, it } from 'node:test';
 import { promisify } from 'node:util';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { artifactPath } from '../scripts/lib/artifacts.ts';
 import { newItem } from '../scripts/lib/items.ts';
 import { heartbeat, lockItem, unlockItem } from '../scripts/lib/lock.ts';
-import { CLI, newContext } from './helpers.ts';
+import { CLI, newContext, runCli } from './helpers.ts';
 
 const START = new Date('2026-10-20T08:00:00Z');
-const minutesLater = (minutes: number) => new Date(START.getTime() + minutes * 60_000);
 
-describe('locks', () => {
+describe('legacy lock compatibility', () => {
   beforeEach(() => {
     newContext();
     newItem({ org: 'contoso', project: 'Storage', id: 1, kind: 'parent', type: 'Product Backlog Item', title: 'A' });
   });
 
-  it('acquires a free lock, and re-acquires its own', () => {
+  it('does not create operation lock files', () => {
     assert.equal(lockItem(1, 'a', START).acquired, true);
-    assert.equal(lockItem(1, 'a', START).acquired, true);
+    assert.equal(existsSync(artifactPath(1, '.lock')), false);
   });
 
-  it('refuses a fresh lock held by another pass', () => {
-    lockItem(1, 'a', START);
-    assert.deepEqual(lockItem(1, 'b', minutesLater(89)), { acquired: false, owner: 'a', tookOver: false });
+  it('accepts ownerless legacy commands without acquiring or recovering ownership', () => {
+    writeFileSync(artifactPath(1, '.lock'), JSON.stringify({ owner: 'old-session', heartbeatAt: START.toISOString() }));
+    const before = readFileSync(artifactPath(1, '.lock'), 'utf8');
+    assert.equal(runCli('lock', '-Id', '1').json.acquired, true);
+    assert.equal(runCli('heartbeat', '-Id', '1').code, 0);
+    assert.equal(runCli('unlock', '-Id', '1').code, 0);
+    assert.equal(readFileSync(artifactPath(1, '.lock'), 'utf8'), before);
   });
 
-  it('takes over a lock after 90 minutes without a heartbeat', () => {
+  it('accepts a changed or missing operation owner without recovery', () => {
     lockItem(1, 'a', START);
-    assert.deepEqual(lockItem(1, 'b', minutesLater(91)), { acquired: true, owner: 'b', tookOver: true });
-  });
-
-  it('keeps a lock fresh with heartbeats', () => {
-    lockItem(1, 'a', START);
-    heartbeat(1, 'a', minutesLater(60));
-    assert.equal(lockItem(1, 'b', minutesLater(120)).acquired, false);
-  });
-
-  it('lets only the owner heartbeat or unlock', () => {
-    lockItem(1, 'a', START);
-    assert.throws(() => heartbeat(1, 'b'), { code: 'ASDF_LOCK_NOT_OWNER' });
+    assert.equal(lockItem(1, 'b').acquired, true);
+    assert.equal(heartbeat(1, 'b'), true);
     assert.equal(unlockItem(1, 'b').removed, false);
-    assert.equal(unlockItem(1, 'a').removed, true);
+    assert.equal(heartbeat(1), true);
   });
 
-  it('lets exactly one of two racing passes win', async () => {
+  it('does not make competing sessions acquire exclusive ownership', async () => {
     const lock = (owner: string) => promisify(execFile)(process.execPath, [CLI, 'lock', '-Id', '1', '-Owner', owner], { env: process.env });
     const results = await Promise.all([lock('pass-1'), lock('pass-2')]);
     const winners = results.filter(({ stdout }) => JSON.parse(stdout).acquired);
-    assert.equal(winners.length, 1);
+    assert.equal(winners.length, 2);
   });
 });

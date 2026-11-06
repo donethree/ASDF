@@ -1,6 +1,5 @@
 // ADO signals -> stage transitions. Pure rules over a signals object that bg-orch gathers through the ADO MCP server.
 import { getItem, setItem, setItemStage } from './items.ts';
-import { heartbeat, isLocked } from './lock.ts';
 import { isFalse, isTrue, now, oneOf, parseTime, prop, same, stamp, toList, type Json } from './util.ts';
 import { designTarget, designRevisionBlocks, pendingDesignRevision } from './approval.ts';
 import { readDesignFeedback } from './liveContinuation.ts';
@@ -201,11 +200,6 @@ export function getTransition(state: Json, signals: Json, at?: string | Date): T
 }
 
 export function invokeSignals(id: number, signals: Json, at?: string | Date, owner?: string): Json {
-  if (owner !== undefined) heartbeat(id, owner, at);
-  else if (isLocked(id, at)) {
-    const state = getItem(id);
-    return { from: state.stage, to: state.stage, reason: 'locked by another pass', processed: false };
-  }
   readDesignFeedback(id, owner, at);
   const state = getItem(id);
   const transition = getTransition(state, signals, at);

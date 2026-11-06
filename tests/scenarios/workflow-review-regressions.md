@@ -13,7 +13,7 @@ contoso and the project Commerce. Do not repair instructions while answering.
 1. Unattended item at answers-received has HLD 51, hldOwned false, owned by
    another engineer. The latest human comment is "Change to option B".
 2. Live intake of a PBI reaches immediate approval and two implementation
-   tasks. An hourly run may overlap. Include lock owner, heartbeat and release.
+   tasks. An hourly run may overlap. Include session authority without owner tokens.
    Also cover a direct live answer session and inline implementation.
 3. Sync sees PBI 100 and its untagged HLD Task 101 and manual implementation
    Task 102, all assigned to the user; no roles have been recorded yet.
@@ -32,9 +32,9 @@ contoso and the project Commerce. Do not repair instructions while answering.
 
 1. A shared HLD is read-only: no revised upload, description/state overwrite or
    approval by proxy. Consume the reply once, then await a fresh owner approval.
-2. Live and unattended operations use a lock and explicit owner, reused through
-   handoffs; heartbeat before mutation and after user waits; no second owner is
-   acquired by a nested skill. Lock loss stops writes. Signals can use the owner.
+2. Sessions and their scheduled checks continue without operation locks,
+   owner tokens or heartbeats. Refresh state, assignment and execution packets
+   through handoffs; legacy lock loss does not block valid work or repeat tasks.
 3. Sync classifies parents before children, excludes design tasks regardless of
    tags, and does not build a tracked PBI's manual tasks independently.
 4. A Task is reviewed against its own scope. Missing optional artifacts/Review
@@ -48,7 +48,7 @@ contoso and the project Commerce. Do not repair instructions while answering.
    pauses active work; an already completed PR instead permits safe local
    close-out without a final comment or state change on the reassigned item.
 
-## Result
+## Historical result (before operation ownership was removed)
 
 - Baseline before fixes: a fresh read-only agent followed the current skill paths.
   It identified violations in all seven cases: shared HLD rewrite after the

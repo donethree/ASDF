@@ -9,26 +9,26 @@ This is the shared single-item stage router. Work only the governing item
 in the dispatch. Unattended questions/approval remain in ADO, never chat.
 Conversation history is context, not proof of completion or authority.
 
-## Entry and ownership
+## Entry and session authority
 
 **Live handoff:** only `asdf:live-continuation` or direct interactive intake
-supplies origin live, threadId/rootItemId and a held operation owner. Retain that
+supplies origin live and threadId/rootItemId. Retain that
 mode through stage skills; normal chat questions/feedback/design approval are
 allowed. At an external design or PR wait, return to live-continuation once,
 not worker-complete. Never invoke bg-orch or a separate CLI worker from live
 mode. `ASDF_WORKER_REQUEST` always takes precedence as persistent, never live.
-Include the current Owner on live-protected item-set/item-repo/stage/ledger-add/
-task-brief commands as well as normal owner-required helpers.
+Session operations need no Owner token or lock. A lost legacy heartbeat does
+not prevent manual continuation or this session's scheduled checks.
 
 **Persistent worker:** read the absolute `ASDF_WORKER_REQUEST` file supplied
 by the runner. Call its `cli.executable` and `cli.script` with
 `worker-request -Id <id> -RunId <runId> -Owner <owner>` before any work.
 Use the returned current request, not an owner or stage from old chat.
-The Node runner owns acquisition, periodic renewal and final unlock.
+The Node runner manages the active run and its finalization.
 Never invoke bg-orch, another item runner, or session-recover from a worker.
 
-**Inline handoff:** bg-orch supplies the item ID and held operation owner.
-Heartbeat it before work. The caller acquires and releases it; no binding,
+**Inline handoff:** bg-orch supplies the item ID.
+No operation lock, binding,
 worker request or persistent acknowledgement is needed.
 
 **Decision-log correlation:** live mode sets `auditPassId = threadId`; inline bg-orch supplies `auditPassId`;
@@ -112,9 +112,8 @@ If automation-log cannot append or returns cleanup warnings, retain the result
 for the caller's summary and continue only otherwise authorized work. A logging
 format/I/O error is not a business blocker and never warrants replaying a
 successful action. Do not recursively log logging errors or change permissions.
-An ownership/worker-request validation error is different: stop under the
-existing ownership rule, without further writes. A lost-lock worker does not
-write its own failure event; the coordinator can record the returned failure.
+A worker-request validation error is different: stop without further writes.
+The coordinator can record the returned failure.
 
 | Stage | Skill/action |
 |---|---|
@@ -128,7 +127,7 @@ write its own failure event; the coordinator can record the returned failure.
 | `answers-received` | Feature: `asdf:feature-breakdown`; otherwise `asdf:brainstorming` |
 | `new` | Feature: `asdf:feature-breakdown`; parent: `asdf:brainstorming`; Task: Task routing in `asdf:intake` |
 
-Retain the request owner across skill/subagent handoffs. Refresh execution
+Persistent handoffs retain the validated request identity. Refresh execution
 packets, load target-repo instructions and use explicit verified codeRoot
 paths. No detached helpers or unawaited workers: finish all child work before
 acknowledging the run. The runner does not create a second worktree.
@@ -137,8 +136,8 @@ Every implementation/review/repair worker receives current packet
 customInstructions and its scoped directions; child entry does not replay
 owner hooks. A completed driver or phase is not restarted by a new worker run.
 
-Heartbeat at entry, between long steps, and before mutations. On
-`ASDF_LOCK_NOT_OWNER`, stop immediately without further writes or unlock.
+Refresh current state at entry, between long steps, and before mutations.
+Session work never waits for a legacy operation lock or owner token.
 Ordinary business failures use the existing blocker comment and
 `stage -Id <id> -Stage blocked -Reason "<reason>"`. Infrastructure failures
 do not change the business stage or become ADO blocker comments.
@@ -163,7 +162,7 @@ Run that script through the request's `cli.executable`. The file contains:
 Choose `waiting` for a non-actionable wait; `blocked` only when durable stage
 is blocked; `progressed` when the stage changed (including done); `deferred`
 when no further authorized work is appropriate. The command records actual
-stage from state. Acknowledgement is not unlock and is not permission to make
+stage from state. Acknowledgement ends this worker's work and is not permission to make
 more changes afterward.
 
 For infrastructure failure, write `{"code":"ASDF_WORKER_MCP_UNAVAILABLE","message":"Sign-in needed for the configured ADO server"}` (or another truthful `ASDF_...` code)

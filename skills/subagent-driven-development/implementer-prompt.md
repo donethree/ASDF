@@ -22,11 +22,11 @@ Subagent (general-purpose):
     ## Execution context (required)
 
     Read [EXECUTION_CONTEXT_FILE]. Use its cli.executable and cli.script to refresh:
-    `execution-context -Id <itemId> -Owner <owner>`. Verify item, repository,
-    roots, branch and owner match the dispatch; stop on mismatch or lost access.
+    `execution-context -Id <itemId>`. Verify item, repository,
+    roots and branch match the dispatch; stop on mismatch or lost access.
     Follow asdf:using-asdf's Code execution context contract. Read the packet's
     root instructions, applicable ancestor instructions and matching scoped rules.
-    Before each code edit, run `code-path -Id <itemId> -Owner <owner> -Path <target>`;
+    Before each code edit, run `code-path -Id <itemId> -Path <target>`;
     use its absolute path and applicable directory instructions.
     Set every shell call's cwd to codeRoot; use `git -C "<codeRoot>"` for Git.
     The host's cwd and project instructions do not switch just because this

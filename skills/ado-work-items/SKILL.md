@@ -105,8 +105,8 @@ Configured project/team watches do not authorize background enrollment.
    remain managed children.
 5. Before `item-new`, re-read assignment and verify the current parent/path.
    After enrollment, include the child in the normal tracked-ID assignment
-   check. Acquire its own lock before writing its snapshot/signals; a root's
-   lock never grants ownership of its child.
+   check. Refresh its own state before writing its snapshot/signals; a root's
+   assignment never proves its child's current assignment.
 
 - If an org has no WIQL tool, skip that org and report it; never mark its items unassigned. This means no discovered candidate can run the required query for that org, not that a saved prefix is absent. Report the actual capability/access problem; suggest manual init only for incorrect org/project/team values, not for a missing hint.
 
@@ -209,7 +209,7 @@ A Feature's breakdown goes to its Breakdown task the same way: `breakdown.md` is
 
 ## Approval and answers: never judge them in prose
 
-Build the item's signals file under its held operation lock, then run `asdf.ts signals -Id <id> -File <item>\signals.json -Owner <operation owner>`. The CLI applies the rules:
+Build the item's signals file from fresh required reads, then run `asdf.ts signals -Id <id> -File <item>\signals.json`. No operation lock or owner token is required. The CLI applies the rules:
 
 - `[ASDF]` comments never count.
 - Only comments newer than the latest round or approval request count.

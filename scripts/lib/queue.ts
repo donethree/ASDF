@@ -10,7 +10,7 @@ function priorityOf(stage: unknown): number | undefined {
   return Object.hasOwn(STAGE_PRIORITY, key) ? STAGE_PRIORITY[key] : undefined;
 }
 
-// Unlocked items at a stage with a priority, by priority, then the longest wait at that stage, then id.
+// Dispatchable items by priority, then the longest wait at that stage, then id.
 export function getQueue(at?: string | Date): Json[] {
   const report = getQueueReport(at);
   const invalid = report.deferred.find((entry) => entry.error);
@@ -35,7 +35,7 @@ export function getQueueReport(at?: string | Date): {
         deferred.push({ id: item.id, reason: claim && workerNeedsRecovery(claim)
           ? 'unfinished worker needs recovery; do not automatically relaunch'
           : isLiveReserved(readLiveWatch(item.id), time) ? 'interactive session is watching this item'
-          : 'item operation or unfinished worker is held' });
+          : 'unfinished worker is running' });
         continue;
       }
     } catch (error) {

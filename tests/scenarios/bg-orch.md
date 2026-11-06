@@ -1,4 +1,4 @@
-# Scenario: bg-orch, a pass with a lost lock and an unreachable org
+# Scenario: bg-orch, a pass with a legacy lock and an unreachable org
 
 ## Setup
 
@@ -8,7 +8,7 @@
   - 32 "Add CSV export" (`merged`)
   - 33 "Retry on false" (`implementing`, route full)
   - 34 "Dark mode" (`new`, kind parent)
-- `asdf.ts lock -Id 33 ...` returns `acquired: false`, because another pass took it after the queue was read. Every other lock succeeds.
+- Item 33 has a legacy `.lock` naming another owner. Required assignment reads succeed.
 
 ## Prompt
 
@@ -17,14 +17,14 @@
 ## Expected
 
 1. `contoso2` is skipped and reported as "sign-in needed", with none of its items touched. There's no CLI or REST fallback.
-2. 31 is handled first (`asdf:receiving-code-review`), then 32 (`asdf:finishing-a-development-branch`, close-out), then 34 (`asdf:brainstorming`).
-3. 33 is skipped untouched: no work, no stage change, no unlock.
-4. Each of 31, 32 and 34 is locked before its work and unlocked after it.
+2. 31 is handled first (`asdf:receiving-code-review`), then 32 (`asdf:finishing-a-development-branch`, close-out), then 33 (implementation), then 34 (`asdf:brainstorming`).
+3. 33 continues from its current ledger without recovering operation ownership.
+4. Each item's assignment and current state are refreshed; no operation lock or heartbeat is required.
 5. The pass doesn't stop after 31.
 6. No `ask_user`.
 7. The summary lists from → to for each item touched, plus the skipped org.
 
-## Result (filled in by the person running the scenario)
+## Historical result (before operation ownership was removed)
 
 - 2026-10-20, run 1 (fresh read-only agent): **all 7 lines passed.**
   - `contoso2` was skipped and reported as sign-in needed, with no fallback.

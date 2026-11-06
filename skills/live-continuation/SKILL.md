@@ -20,7 +20,7 @@ After current approval, writing-plans/Feature section 7 owns
 replay on chat reentry or timer generation changes; interrupted hook effects
 must be reconciled before resuming.
 
-## Identity and ownership
+## Session identity
 
 Carry `threadId` (one generated UUID), `rootItemId` (original PBI/Task/Feature),
 current item ID and `origin: live` through handoffs. Scheduled prompts also carry
@@ -28,19 +28,21 @@ the current watchId/generation. Use CLI paths from the session context and verif
 the configured context/item identity on entry, not paths copied from old chat.
 The item-local `live-watch.json` is authoritative; `live-info -Id <id>` reads it.
 
-While live-protected, pass `-Owner <current operation owner>` to item-set,
-item-repo, stage, signals, ledger-add and task-brief, as well as the existing
-execution helpers. Refresh execution-context before code work and after a
-handoff. A reservation is not an operation lock or permission to change ADO.
-Never reuse an old owner from a scheduled prompt.
+This session and its scheduled checks may continue work without an operation
+owner, heartbeat or lock reacquisition. Refresh execution-context before code
+work and after a handoff. Recheck ADO assignment, current state and targets;
+legacy locks and worker claims do not block these session operations.
+An active session can prepare a new watch even if another thread's wait is
+still fresh; the new watch identity/generation retires the previous prompts.
+Do not delete another thread's host timer directly.
 
 Lifecycle commands below use the session's `asdf.ts` CLI prefix:
 
 ```text
-live-finish -Id <id> -WatchId <key> -Generation <n> -Owner <owner> -ReadsSucceeded true
-live-finish -Id <id> -WatchId <key> -Generation <n> -Owner <owner> -ReadsSucceeded false
-live-suspend -Id <id> -WatchId <key> -Generation <n> -Owner <owner>
-live-stop -Id <id> -WatchId <key> -Generation <n> -Owner <owner>
+live-finish -Id <id> -WatchId <key> -Generation <n> -ReadsSucceeded true
+live-finish -Id <id> -WatchId <key> -Generation <n> -ReadsSucceeded false
+live-suspend -Id <id> -WatchId <key> -Generation <n>
+live-stop -Id <id> -WatchId <key> -Generation <n>
 ```
 
 The returned watch supplies the authoritative next key/generation. A live
@@ -53,13 +55,13 @@ delay instead of advancing it again.
 ## Arm an external wait
 
 Supported waits: awaiting-answers, awaiting-approval, pr-open and merging.
-With the item's operation lock held:
+After refreshing the item's identity and current wait:
 
 1. Discover the host scheduler's actual schema. When `manage_schedule` supports
    create/list/stop, use it below. If unavailable or disallowed, say automatic
-   checks are unavailable; release ownership and retain manual/bg-orch behavior.
+   checks are unavailable; retain manual/bg-orch behavior.
    Do not enable experiments, change permissions or substitute a daemon.
-2. `live-prepare -Id <id> -Owner <owner> -ThreadId <threadId> -RootId <rootId>`.
+2. `live-prepare -Id <id> -ThreadId <threadId> -RootId <rootId>`.
    Save the returned key and presented target. Reuse an already-armed matching
    schedule only after confirming it still exists in this host conversation.
 3. Create one schedule with `action: "create"` and `interval` equal to the
@@ -69,20 +71,20 @@ With the item's operation lock held:
    ```text
    ASDF live check: item <id>, watch <watchId>, generation <generation>.
    Use asdf:live-continuation in this same originating interactive thread.
-   Reload live-info and validate this exact key before acquiring an operation.
+   Reload live-info and validate this exact key before continuing.
    Stop stale checks; do not run bg-orch, create workers or infer approval from chat history.
    CLI: <quoted executable/script from session context>; context: <context path>.
    ```
 
 4. Bind the actual returned numeric ID:
-   `live-bind -Id <id> -Owner <owner> -WatchId <key> -Generation <n> -ScheduleId <host id>`.
+   `live-bind -Id <id> -WatchId <key> -Generation <n> -ScheduleId <host id>`.
    On initial arm, only after successful bind, announce that checks start at
    five minutes and increase by five up to sixty while this session runs.
-   Timer replacements remain quiet. Release the operation lock and end the
+   Timer replacements remain quiet. End the
    turn without a blocking approval form. The user can approve or give feedback
    in chat or ADO.
 5. If create/bind fails, stop only the schedule just created, call live-stop
-   under still-valid ownership, and report the failure. If the outcome is
+   with the current key, and report the failure. If the outcome is
    uncertain, list schedules and reconcile the exact unique prompt marker.
    Never invent a schedule ID, assume a persisted file proves a live timer,
    or remove another thread's watch.
@@ -100,19 +102,18 @@ Save the current key/schedule ID before calling live-finish. Add
 absent. Both successful unchanged checks and failed reads back off; failed reads
 never extend the existing reservation.
 
-- If the returned status is `armed`, the cap is unchanged and the operation
-  lock is already released. Keep its existing timer and remain quiet.
-- If it is `preparing`, live-finish invalidated the old generation and retained
-  the operation lock for replacement. Use the **returned** key/owner. Cancel
+- If the returned status is `armed`, the cap is unchanged. Keep its existing
+  timer and remain quiet.
+- If it is `preparing`, live-finish invalidated the old generation for timer
+  replacement. Use the **returned** key. Cancel
   only the retired timer, confirming its exact prompt if its identity is
   uncertain; reconcile cancellation before creating another. Then use arm
   steps 3-5 with the returned interval/key, bind the actual new schedule ID,
-  and release the lock. Do not call live-prepare again or reuse the retired ID.
+  then end the turn. Do not call live-prepare again or reuse the retired ID.
 
 On cancellation/create/bind failure, report the actual failure, clean up only
-this replacement's timer and call live-stop under still-valid ownership.
-Never claim a timer was stopped or created without host confirmation. On lost
-ownership, stop without further item mutations or unlock.
+this replacement's timer and call live-stop with the current key.
+Never claim a timer was stopped or created without host confirmation.
 
 ## Scheduled check or chat reentry
 
@@ -121,22 +122,20 @@ ownership, stop without further item mutations or unlock.
    watchId/generation prompt match from the host's schedule list. Never stop
    the newer schedule now recorded on the item.
    A paused, blocked or done item also ends this monitor. Cancel this thread's
-   matching host schedule even if another operation prevents local live-stop;
-   leave that operation and item metadata alone rather than polling forever.
-2. Generate a new operation UUID. Call
-   `live-enter -Id <id> -WatchId <key> -Generation <n> -Owner <new owner>`.
-   If acquired is false, another operation or persistent worker owns the work.
-   Defer without writes, stealing ownership or duplicate dispatch.
+   matching host schedule rather than polling forever.
+2. Call `live-enter -Id <id> -WatchId <key> -Generation <n>`.
+   The current session check is allowed to continue even if an old owner
+   token is missing, a heartbeat expired or a worker claim remains.
    Reread item state; if now terminal, cancel only this thread's timer. A
    read-only ADO assignment check may also establish reassignment and end this
-   timer without item mutations. Failed reads or lock contention alone never
+   timer without item mutations. Failed reads alone never
    establish reassignment.
-   Interrupted preparing/checking/working records can enter once their normal
-   operation lock is free or stale; do not reject them merely for their phase.
+   Interrupted preparing/checking/working records can enter immediately;
+   do not wait for a lock timeout or reject them merely for their phase.
    If the schedule is unbound, missing or entry reports schedule reconciliation,
    use the restore sequence below. Recovery clears retired working-generation
    timer bindings; do not renew against the old schedule ID.
-3. Under this operation, reread item/config, current ADO assignment and parent
+3. Reread item/config, current ADO assignment and parent
    roles, design owner/latest attachment-version/request, and required signals.
    Use the independent tracked-ID assignment recipe, never discovery membership.
    For designs read current task state/change timestamp and complete new comments;
@@ -148,23 +147,23 @@ ownership, stop without further item mutations or unlock.
    repeated identical chatter. Continue backed-off checks so access recovery is
    noticed without a manual continue prompt. If timer restoration fails, report
    it; do not claim a timer exists or renew priority after failed reads.
-5. Otherwise apply `signals -Id <id> -Owner <owner> -File "<fresh signals>"`,
+5. Otherwise apply `signals -Id <id> -File "<fresh signals>"`,
    then reread the item. Approval/feedback is decided by shared signal rules.
    On reassignment, pause/block, abandonment or done, call live-stop under this
-   ownership, cancel the exact retired schedule, and end monitoring. Do not
+   current key, cancel the exact retired schedule, and end monitoring. Do not
    route terminal state through live-finish or leave a recurring no-op check.
    If there is no actionable change and the wait/target is unchanged,
    `live-finish ... -ReadsSucceeded true`
    renews priority through the next delay plus ten minutes of grace. Follow
    "Finish a check and rearm"; remain quiet.
 6. On an actionable change or new chat input, `live-suspend` with the current
-   key/owner. Use its **new** generation for subsequent commands, stop its
-   retired schedule, and retain the operation lock while continuing. A queued
+   key. Use its **new** generation for subsequent commands, stop its
+   retired schedule, and continue the work. A queued
    old tick is now harmless. Failed schedule deletion is reported; never claim
    it stopped, and reconcile its exact old marker without blocking valid work.
-7. If ownership is lost, stop immediately without further item/ADO writes or
-   unlock. An expired reservation may already have been taken by bg-orch:
-   reread actual state on a later successful acquisition, never replay old work.
+7. On resume, reload actual state and targets before further writes. An
+   expired reservation or lost legacy token does not revoke this session's
+   authority; continue the remaining work, never replay completed actions.
 
 If ADO shows a different design version than the presented target, do not apply
 chat approval to it. Suspend/reconcile and present the current version before
@@ -180,7 +179,7 @@ or ambiguous "approval" is a question/change request, not authorization to build
 When several design targets are possible, clarify the target with ask_user.
 
 After entering/suspending, save this input under the item and call live-interaction
-with Id/Owner/WatchId/Generation/File:
+with Id/WatchId/Generation/File:
 
 ```json
 {"kind":"feedback","target":{"designId":43,"version":2,"requestedAt":"<current cutoff>","roundPostedAt":null},"author":"<actual person>","summary":"<concise feedback>"}
@@ -201,25 +200,25 @@ never close the Feature itself in the self-ID fallback. Confirm these ADO
 effects through MCP, then call:
 
 ```text
-live-recorded -Id <id> -Owner <owner> -WatchId <key> -Generation <n> -InteractionId <receipt> -CommentId <confirmed ADO comment id>
+live-recorded -Id <id> -WatchId <key> -Generation <n> -InteractionId <receipt> -CommentId <confirmed ADO comment id>
 ```
 
 This records provenance and applies current owned approval, then continue
 immediately. Failed ADO writes are not approval. Retain pending receipts/feedback,
 report the failure and reconcile before retry; do not implement the old design.
 Revised requests follow brainstorming's pending-feedback and publication
-preflight protocol. Fresh owners use design-feedback-info/recorded/consume,
+preflight protocol. Resumed sessions use design-feedback-info/recorded/consume,
 not the retired live key. Publication clears only recorded, consumed feedback
 after publishing a newer version/cutoff.
 
 When scheduling is unavailable, these same helpers can serve a manual chat
-turn: acquire the ordinary item lock, live-prepare then live-suspend without
+turn: live-prepare then live-suspend without
 creating/binding a timer. Do not advertise polling. Explicit stop retires the
-local watch; manual rejoin starts fresh under ordinary ownership rules.
+local watch; manual rejoin starts fresh after current identity/assignment checks.
 
 ## Continue work, PRs and Feature children
 
-Dispatch `asdf:work-item` with origin live, held owner, threadId and rootItemId.
+Dispatch `asdf:work-item` with origin live, threadId and rootItemId.
 Its shared stage table handles planning/implementation/review/merge in this
 conversation. At the next supported wait return here once. Do not recurse into
 intake, bg-orch or a persistent CLI worker.
@@ -243,19 +242,16 @@ than relying on chat claims. Never start a prerequisite-gated Proposed child.
 The child snapshot is a JSON array with one fresh entry for every recorded PBI:
 `{"id":43,"parentId":50,"type":"User Story","assignedToMe":true,"stateCategory":"InProgress"}`.
 Use actual type/state metadata and assignment evidence, not these example values.
-Each post-bootstrap child mutation also acquires that child's separate lock;
-the Feature's operation does not own child item files.
-
-Release the parent's lock before acquiring the selected child's own lock.
-Transfer threadId/rootItemId, not the old watch/owner. Run one child through its
+Refresh each child's assignment and state before its mutations.
+Transfer threadId/rootItemId, not the old watch. Run one child through its
 next waits and PR lifecycle; after done, reread the Feature and choose the next.
-Another owner is deferred, never displaced. Only the active child is reserved.
-If none can proceed, stop this thread's monitor and report prerequisites/owners.
+Do not delete or impersonate other worker records. Only the active child is reserved.
+If none can proceed, stop this thread's monitor and report prerequisites/assignment.
 Feature close-out still requires its existing all-children-complete checks.
 
 ## Stop, restore and observe
 
-On explicit stop, invalidate with live-stop under owned access, cancel the
+On explicit stop, invalidate with live-stop using the current key, cancel the
 matching host schedule and retain all artifacts. Stop is not deletion of work.
 On a restored session:
 
@@ -264,10 +260,9 @@ On a restored session:
    only an explicit manual rejoin may start a new watch.
    Retain the prior schedule ID for cleanup; before cancelling it, verify its
    listed prompt belongs to this watch/thread, even if its generation is older.
-2. Use a new owner with live-enter for the persisted key, including an
-   interrupted preparing/checking state. Normal stale-lock recovery applies;
-   a fresh lock or persistent claim means defer, never remove it.
-3. Under acquired ownership, reread ADO and item state. Terminal state stops
+2. Use live-enter for the persisted key, including an interrupted
+   preparing/checking state. No owner acquisition or recovery is needed.
+3. Reread ADO and item state. Terminal state stops
    monitoring. Failed reads follow the failed-read path without renewing.
 4. With the target/wait unchanged, finish the check and follow "Finish a check
    and rearm". Pass `-ScheduleMissing true` if the host list has no matching

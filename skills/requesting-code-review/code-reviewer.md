@@ -15,8 +15,8 @@ Subagent (general-purpose):
     ## Execution context (required)
 
     Read [EXECUTION_CONTEXT_FILE], use its cli.executable and cli.script to run
-    `execution-context -Id <itemId> -Owner <owner>`, and compare the item,
-    repository, roots, branch and owner to the dispatch. Follow
+    `execution-context -Id <itemId>`, and compare the item,
+    repository, roots and branch to the dispatch. Follow
     asdf:using-asdf's Code execution context contract. Load target-repo root
     and applicable ancestor/scoped instructions. Set shell cwd explicitly;
     use codeRoot for all Git reads. Stop on mismatch or missing permissions.

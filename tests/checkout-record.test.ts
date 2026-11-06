@@ -77,8 +77,9 @@ describe('recording a README-created or existing checkout', () => {
     assert.equal(record(work.workspace, 'second-owner', '202').code, 0);
   });
 
-  it('requires the current operation owner', () => {
+  it('records the verified checkout without operation-owner authorization', () => {
     git('-C', work.workspace, 'switch', '-qc', 'user/jdoe/mine');
-    assert.equal(record(work.workspace, 'somebody-else').json.error, 'ASDF_LOCK_NOT_OWNER');
+    assert.equal(record(work.workspace, 'somebody-else').code, 0);
+    assert.equal(getItem(201).repo.branch, 'user/jdoe/mine');
   });
 });

@@ -35,7 +35,7 @@ reporting, not a silent fallback or an ADO business blocker.
 
 ## Compact decision log
 
-After preconditions provide the context and pass owner, use that owner as
+After preconditions provide the context and pass ID, use that ID as
 `auditPassId` for this entire pass. Record operational decisions with the CLI,
 not by appending files yourself. For example:
 
@@ -66,10 +66,9 @@ Do not log each read, query page, waiting item, managed child, heartbeat, code
 edit or tool call. No pass-start entry is required. A fully checked pass with
 no tracking, state changes or work attempts emits exactly one
 `pass-finished -Outcome no-actionable-work`; no Reason is needed. If required
-reads failed, a selected worker failed/returned incomplete/recovery-needed, or
-ownership was lost during work, use `incomplete`, not a claim that no actionable
-work exists or all selected work was verified. Ordinary lock-acquisition
-deferral is not ownership loss during work. Otherwise use `completed`, with a
+reads failed or a selected worker failed/returned incomplete/recovery-needed,
+use `incomplete`, not a claim that no actionable work exists or all selected
+work was verified. Otherwise use `completed`, with a
 concise operational summary if useful; a known business blocker may be included
 in that summary without pretending the item itself completed.
 
@@ -82,14 +81,14 @@ An automation-log result with `written: false`, warnings, or an event-format
 error is an observation problem: report it in the normal pass summary, then
 continue otherwise authorized work. Do not mark an item blocked, replay an
 action, repeatedly retry logging, expand permissions or recursively log that
-warning. Actual operation-ownership errors still obey the normal stop rule;
-logging never makes a lost/invalid worker request safe to continue.
+warning. An invalid worker request still stops that worker;
+logging never makes an invalid worker request safe to continue.
 
 ## 1. Preconditions
 
 - Run `asdf.ts settings`. If settings or config are missing/invalid, report the actual error and tell the user to run `node "<plugin root>\asdf.js" --init` manually, then stop. Do not invoke a setup skill or launch the wizard unattended.
 - Run `asdf.ts config` to get configured orgs, optional MCP hints and work item types.
-- Make one owner id for this pass with `node -e "console.log(crypto.randomUUID())"`, and use it for every lock.
+- Make one pass ID with `node -e "console.log(crypto.randomUUID())"` for logging correlation, not operation ownership.
 - Run `asdf.ts items` before discovering MCP tools. These local records are
   the pass's roots. If empty, emit the single
   `pass-finished -Outcome no-actionable-work` event, report no tracked work
@@ -150,7 +149,7 @@ For each reachable org/project in this rooted scope:
    If item-new returns ASDF_ID_CLASH, skip that id and report it in the summary.
    Include newly tracked IDs in the independent assignment check. New unrelated
    Features, PBIs and Tasks remain untouched until intake.
-2. **Lock before refreshing.** Only IDs with a complete assignment batch and successful necessary reads can be refreshed. For each, acquire `asdf.ts lock -Id <id> -Owner <pass owner>` before writing its snapshot or signals file. If acquisition fails, skip all its files and writes. Re-read state after acquiring. Refresh `item.md` while holding the lock. Items that aren't In Progress get no ADO writes, except the approved breakdown's permitted writes to PBIs still assigned to you.
+2. **Refresh current state.** Only IDs with a complete assignment batch and successful necessary reads can be refreshed. Re-read each item's state before writing its snapshot or signals file. No operation lock or owner token is required. Items that aren't In Progress get no ADO writes, except the approved breakdown's permitted writes to PBIs still assigned to you.
 3. **Apply signals.** For every successfully read, in-scope tracked item that isn't `done`:
    - Build its signals file with the recipe in `asdf:ado-work-items`, including only what its stage needs:
 
@@ -163,10 +162,10 @@ For each reachable org/project in this rooted scope:
      | `blocker` | `blocked` |
 
    - Set `assignedToMe` from its completed tracked-ID assignment batch, never discovery. A failed/incomplete assignment read leaves that item untouched and deferred from this pass's work queue as well.
-   - Write `<item>\signals.json` and run `asdf.ts signals -Id <id> -File <item>\signals.json -Owner <pass owner>`.
+   - Write `<item>\signals.json` and run `asdf.ts signals -Id <id> -File <item>\signals.json`.
    - For a Feature waiting on its PBIs, the result also has `ready`: the PBIs that a person can start now. Keep them for the summary. Never move a waiting PBI to In Progress; list it as ready to start.
    - When signals move an item to blocked, post the blocker comment with that reason. That happens when a PR is abandoned.
-   - Release the sync lock before taking another item. If ownership is lost, write nothing further and do not unlock. The queue phase reacquires its item's lock.
+   - Continue to the next item after applying its fresh signals; there is no lock to release.
 
 ## 4. Work the queue
 
@@ -180,13 +179,13 @@ An unrelated item added concurrently waits until the next pass.
 
 ### Persistent mode (`sessions`)
 
-Sync releases its short lock before this phase. Do not acquire a working lock
-yourself: the Node runner owns its acquisition, renewal and release.
+The Node runner atomically reserves its worker run and handles finalization;
+the coordinator does not acquire an operation lock.
 
 1. Run `asdf.ts queue-report`. Report `deferred` ownership/recovery problems;
    leave those items untouched and process its healthy `items` in order.
 2. Take the first item/stage not already attempted and run:
-   `node "<plugin root>\scripts\asdf-worker.ts" -Id <id> -PassId <pass owner>`.
+   `node "<plugin root>\scripts\asdf-worker.ts" -Id <id> -PassId <auditPassId>`.
    The runner creates or resumes its exact session ID and calls `asdf:work-item`.
 3. Await the existing shell invocation. A background handle or shell timeout
    is not a terminal result: track that handle, never launch the item again.
@@ -210,22 +209,20 @@ its status during sync. Never resume its CLI merely to inspect it.
 Repeat until the queue has nothing you can still move:
 
 1. **Pick.** Run `asdf.ts queue`, and take the first item you haven't already handled at its current stage in this pass.
-2. **Lock.** Run `asdf.ts lock -Id <id> -Owner <pass owner>`. If `acquired` is false, another pass has the item: leave it untouched and take the next one.
-3. **Work.** Hand the item ID and held pass owner to `asdf:work-item` in inline
+2. **Refresh.** Re-read the selected item's current state and assignment.
+3. **Work.** Hand the item ID and auditPassId to `asdf:work-item` in inline
    mode. It performs the shared eligibility checks and stage routing, using
    the item's verified execution packet for code work, not the launch directory.
 
-4. **Heartbeat.** Run `asdf.ts heartbeat -Id <id> -Owner <pass owner>` between long steps: every plan task, and every review. If heartbeat fails with ASDF_LOCK_NOT_OWNER, stop working on that item at once and write nothing more. Another pass has taken it over, so don't comment on it, change its stage or unlock it. This isn't a failure for step 6; take the next item.
-5. **Unlock.** Run `asdf.ts unlock -Id <id> -Owner <pass owner>` when you're done with the item for now. Always unlock, even after a failure.
-6. **If something fails:**
+4. **If something fails:**
    - An infrastructure failure or `ASDF_SESSION_STATUS_FAILED` with
      `operationApplied: true` is reported locally; do not post an ADO business
-     blocker or replay an applied operation. Unlock when owned and continue.
+     blocker or replay an applied operation. Continue to the next item.
    - For an ordinary business failure:
    - post the `blocker` comment;
    - run `asdf.ts stage -Id <id> -Stage blocked -Reason "<short reason>"`;
-   - unlock, and carry on with the next item.
-7. **Once per stage.** Never handle the same item at the same stage twice in one pass. If its stage didn't move, it's waiting on something.
+   - carry on with the next item.
+5. **Once per stage.** Never handle the same item at the same stage twice in one pass. If its stage didn't move, it's waiting on something.
 
 ## 5. Summary
 
@@ -243,6 +240,6 @@ End the pass with a short summary covering:
 
 - Never call `ask_user`.
 - Never stop after one item while the queue still has work.
-- Never work on, or unlock, an item whose lock you don't hold.
+- Never launch a duplicate persistent worker or impersonate its run identity.
 - Never use the `az` CLI or REST calls for ADO.
 - Never discover or enroll unrelated new assignments; require intake for roots.

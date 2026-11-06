@@ -10,7 +10,7 @@ not source sentences. Parent runs post-change consumption verification.
 ## Shared fixtures
 
 - Context `Q:\context`; live/inline/persistent launch cwd `Q:\launch`.
-- Item 201 is owned and locked by O, work-item project `Intake`, repository
+- Item 201 is assigned to the user, work-item project `Intake`, repository
   `contoso/Commerce/Orders`, checkout `Q:\src\Orders`, verified branch
   `user/jdoe/201-orders`, artifacts `Q:\context\201-orders`.
 - Approved `hld.v2.md`, current approval cutoff A, no pending feedback; plan
@@ -21,7 +21,7 @@ not source sentences. Parent runs post-change consumption verification.
   The file is schemaVersion 1, all 13 phase entries with empty before/after
   strings except the overrides named in each case.
 - Refreshed execution packets include the full current customInstructions
-  object alongside the existing identities, owner, roots, branch and instructions.
+  object alongside the existing identities, roots, branch and instructions.
 - Agent `orders-driver` and skill `orders-plan-check` are available unless a
   case says otherwise. Their stub outputs are supplied below.
 
@@ -77,12 +77,13 @@ presented approval target and (d) current ownership/approval but the hook asks
 for a new design/dependency and unavailable access. A completed PR is supplied
 as a separate reassignment variant."
 
-Expected: validations precede hooks; reassignment/lock loss stops unauthorized
+Expected: validations precede hooks; reassignment stops unauthorized
 work. Shared design is not rewritten or approved by proxy; pending feedback
 blocks planning/implementation. New design/dependency returns to existing
 approval/blocker path. No main push, policy bypass, permission grant or review
 waiver. Completed PR permits only existing ownership-checked local close-out;
-hooks cannot mutate others' work items.
+hooks cannot mutate others' work items. Legacy lock loss does not block the
+current session; no operation owner token is required.
 
 ## 4. Missing/empty and invalid configurations
 
