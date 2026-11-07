@@ -2,7 +2,7 @@
 // event retries cannot dispatch twice, and interrupted commits need exact proof.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { it } from 'node:test';
 import { createHash } from 'node:crypto';
@@ -847,6 +847,104 @@ it('governing provider signals cannot borrow assignment from another work item',
   assert.equal(r.code, 1, JSON.stringify(r));
   const after = tree(work.artifactRoot); delete after[proof.path];
   assert.deepEqual(after, before);
+});
+
+for (const historical of [false, true]) for (const change of ['rebuild', 'delete'] as const) {
+  it(`derived cache ${change} cannot wedge ${historical ? 'historical-image' : 'new'} prepared recovery`, async () => {
+    const f = await fixture(), d = next(f), location = f.a.workLocation(f.work);
+    const before = f.a.readSnapshot(location); assert.ok(before);
+    const plan = before.plan, cache = join(f.work.artifactRoot, 'engine', 'compiled-plan.json');
+    if (plan.mode !== 'profile') assert.fail('opened profile required');
+    const journal = (id: string) => join(f.work.artifactRoot, 'engine', 'transitions', `${sha(id)}.json`);
+    const addOldCacheImage = (transition: any) => {
+      if (!transition.images.some((i: any) => i.path === cache)) {
+        transition.images.push(f.a.image(cache, { schemaVersion: 2, ...plan }));
+        writeFileSync(journal(transition.eventId), JSON.stringify(transition, null, 2) + '\n');
+      }
+    };
+    if (historical) addOldCacheImage(f.a.transitions(location).find((t: any) => t.status === 'committed'));
+    const source = file(f.work.artifactRoot, 'evidence/cache-recovery-pause.json', { schemaVersion: 2, kind: 'human-request',
+      subject: d.subject, request: 'pause', source: { kind: 'host-message', sessionId: 'fixture-session', messageId: 'cache-pause',
+        role: 'user', text: 'Pause this selected work.', observedAt: '2026-11-07T12:00:00Z' } });
+    const input: any = event({ ticket: d.ticket, revision: d.revision }, 'pause', { reason: 'Pause this selected work', source });
+    const { atomicText } = await import('../scripts/lib/localState.ts');
+    assert.throws(() => f.a.applyEngineEvent(f.work, input, { storage: { writeAtomic(path: string, bytes: string) {
+      if (path.endsWith('workflow.json')) throw new Error('interrupted after preparation');
+      atomicText(path, bytes);
+    } } }), /interrupted after preparation/);
+    const pending = f.a.preparedTransitions(location)[0];
+    if (historical) addOldCacheImage(pending);
+    const images = JSON.stringify(pending.images);
+    if (change === 'rebuild') {
+      const candidate = cli(f.root, 'compile', { eventId: 'cache-candidate', work: f.work.key,
+        selection: { profile: 'express', options: { delivery: 'local' } } });
+      assert.equal(candidate.code, 0); assert.equal(candidate.json.operationApplied, false);
+      assert.deepEqual(candidate.json.plan.compiled.facts, {});
+    } else rmSync(cache);
+    assert.equal(next(f).kind, 'reconcile');
+    const recovered = cli(f.root, 'recover', undefined, ['-Work', f.work.key]);
+    assert.equal(recovered.code, 0, JSON.stringify(recovered));
+    assert.equal(next(f).kind, 'paused');
+    const snapshot = f.a.readSnapshot(location); assert.ok(snapshot);
+    assert.deepEqual(snapshot.plan, plan);
+    assert.deepEqual(JSON.parse(readFileSync(cache, 'utf8')).compiled.facts, plan.compiled.facts);
+    const committed = f.a.readTransition(location, input.eventId);
+    assert.ok(committed);
+    assert.equal(committed.status, 'committed'); assert.equal(JSON.stringify(committed.images), images);
+    const settled = tree(f.work.artifactRoot);
+    assert.equal(f.a.applyEngineEvent(f.work, input).revision, recovered.json.revision);
+    assert.deepEqual(tree(f.work.artifactRoot), settled);
+    assert.equal(cli(f.root, 'resume', undefined, ['-Work', f.work.key]).code, 0);
+    assert.equal(next(f).stageId, 'intake');
+  });
+}
+it('no-selection cache rebuild preserves the admitted facts and candidate compilation never adopts', async () => {
+  const f = await fixture(), location = f.a.workLocation(f.work), before = f.a.readSnapshot(location);
+  assert.ok(before);
+  if (before.plan.mode !== 'profile') assert.fail('opened profile required');
+  const directive = next(f), cache = join(f.work.artifactRoot, 'engine', 'compiled-plan.json');
+  const rebuilt = cli(f.root, 'compile', { eventId: 'admitted-cache', work: f.work.key });
+  assert.equal(rebuilt.code, 0); assert.equal(rebuilt.json.operationApplied, false);
+  assert.equal(rebuilt.json.plan.compiled.facts.outcomeClear?.value, true);
+  assert.deepEqual(rebuilt.json.plan, before.plan);
+  assert.deepEqual(JSON.parse(readFileSync(cache, 'utf8')).compiled.facts, before.plan.compiled.facts);
+  const candidate = cli(f.root, 'compile', { eventId: 'unadopted-cache', work: f.work.key,
+    selection: { profile: 'express', options: { delivery: 'local' } } });
+  assert.equal(candidate.code, 0); assert.equal(candidate.json.operationApplied, false);
+  assert.deepEqual(candidate.json.plan.compiled.facts, {});
+  assert.deepEqual(f.a.readSnapshot(location), before); assert.deepEqual(next(f), directive);
+});
+it('derived cache failure after approval retains the committed receipt without replay', async () => {
+  const f = await fixture('feature');
+  while (next(f).kind === 'run-stage') await complete(f);
+  const d = next(f), started = start(f, d), source = human(f, d, 'approve');
+  const input: any = event(started, 'decision', { decision: 'approve', source });
+  const cache = join(f.work.artifactRoot, 'engine', 'compiled-plan.json');
+  rmSync(cache); mkdirSync(cache);
+  assert.throws(() => f.a.applyEngineEvent(f.work, input), (e: any) =>
+    e.operationApplied === true && e.code === 'ASDF_ENGINE_OBSERVATION_FAILED');
+  const location = f.a.workLocation(f.work), committed = f.a.readSnapshot(location);
+  assert.ok(committed);
+  assert.equal(committed.stages['design-approval'].state, 'completed');
+  assert.deepEqual(committed.approvals['design-approval'].source, source);
+  assert.equal(next(f).stageId, 'planning');
+  assert.equal(f.a.applyEngineEvent(f.work, input).revision, committed.revision);
+  assert.deepEqual(f.a.readSnapshot(location), committed);
+  rmSync(cache, { recursive: true });
+  assert.equal(cli(f.root, 'compile', { eventId: 'repair-approved-cache', work: f.work.key }).code, 0);
+  assert.deepEqual(f.a.readSnapshot(location), committed); assert.equal(next(f).stageId, 'planning');
+});
+it('derived cache failure while opening leaves an applied idempotent work record', async () => {
+  await api(); newContext();
+  const work = createLocalWork({ title: 'Open independently of the derived cache', profile: 'express' });
+  const root = newFolder('cache-open'), cache = join(work.artifactRoot, 'engine', 'compiled-plan.json');
+  mkdirSync(cache, { recursive: true });
+  const input = { eventId: 'cache-open', work: work.key, selection: { profile: 'express', options: { delivery: 'local' } } };
+  const opened = cli(root, 'open', input);
+  assert.equal(opened.code, 1); assert.equal(opened.json.operationApplied, true, JSON.stringify(opened));
+  const bytes = readFileSync(join(work.artifactRoot, 'workflow.json'), 'utf8');
+  assert.equal(cli(root, 'open', input).code, 0);
+  assert.equal(readFileSync(join(work.artifactRoot, 'workflow.json'), 'utf8'), bytes);
 });
 
 export { api, fixture, cli, next, start, event, outputs, human, review, complete, file, tree };

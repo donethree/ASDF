@@ -851,7 +851,8 @@ The implementation is split into:
   one admitted transition table, explicit plan changes and content-bound gates.
 - [`engineStore.ts`](scripts/lib/engineStore.ts): short shared guards, prepared
   before/after images, atomic version-preserving writes, deduplication/recovery,
-  and explicit third-state/authority conflicts.
+  explicit third-state/authority conflicts, and post-commit derived-plan refresh.
+  Historical cache images remain readable metadata, not recovery participants.
 - [`engineEvidence.ts`](scripts/lib/engineEvidence.ts): physical fingerprints,
   actual execution/baseline checks, source-bound decisions/reviews/provider
   results, real SDD tests and the strict future sensor/transport seams.

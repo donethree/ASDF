@@ -798,7 +798,9 @@ and its source proof. `observe` accepts an `observation` with its source proof.
 Pause input is `{schemaVersion:2,eventId,expectedRevision,reason,source}`.
 Compile input is `{eventId,work|request,expectedRevision?,selection?}`:
 without expectedRevision it materializes only a derived work cache; omitting
-selection preserves its existing explicit profile/compatibility route.
+selection preserves the opened snapshot's admitted plan and facts (or previews
+the existing profile/compatibility route when no snapshot exists). An explicit
+selection without expectedRevision compiles a candidate, never adopts it.
 An explicit selection and expectedRevision adopt a plan through the owner.
 Plan revisions preserve unchanged content approvals and invalidate affected
 dependent results, not all completed work. Concurrency reissuance is not a
@@ -884,6 +886,12 @@ The sole new mutation service prepares version-2 transition records with exact
 before/after images and hashes **before** replacing workflow/projection files.
 `workflow.json`, `engine\transitions\`, `engine\effects\` and the compiled-plan
 cache are additive. Existing v1/v2 projections retain their version.
+The compiled-plan cache is never authoritative: new transactions exclude it,
+and recovery retains historical cache images as journal metadata without
+checking or restoring the current cache file. Commit completes before the
+cache is refreshed from the admitted snapshot. A failed refresh reports
+`operationApplied:true`; rebuilding or deleting the cache cannot undo progress,
+change approval, or wedge recovery.
 Legacy queries/adoption preserve approval/task history; receipt-only legacy
 or local feedback yields pure reconcile and blocks stale approval.
 `inspectDesignFeedback` and `inspectLocalDesignFeedback` expose the pure seam

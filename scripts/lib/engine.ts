@@ -13,7 +13,7 @@ import { designTarget, pendingDesignRevision } from './approval.ts';
 import { inspectDesignFeedback } from './liveContinuation.ts';
 import { admitEvent, fingerprint, inspectLocalDesignFeedback, legacyFeedback, verifyArtifact, verifyFacts, verifyProof } from './engineEvidence.ts';
 import { commitTransition, enginePath, guarded, image, jsonBytes, preparedTransitions, projectionPath, readBytes,
-  readSnapshot, readTransition, recoverPrepared, requestLocation, snapshotPath, projectionConflict, workflowConflict, workLocation, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
+  readSnapshot, readTransition, recoverPrepared, requestLocation, snapshotPath, projectionConflict, workflowConflict, workLocation, writeCompiledPlan, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
 import { emptyAttempt, graphHash, initialSnapshot, nextFromSnapshot, reduceEvent, sameValue, stagesOf } from './engineTransitions.ts';
 import { integer, invalid, parseEvent, parseSelection, parseSubject, record, string, type ActionTicket, type ArtifactProof,
   type Directive, type EngineEvent, type EnginePlan, type MutationResult, type Selection, type Subject, type WorkflowSnapshot } from './engineTypes.ts';
@@ -312,7 +312,6 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     const projected = projection(location, fresh, after, extra);
     const images = [image(snapshotPath(location), after),
       ...(projected ? [image(projectionPath(location)!, projected)] : []), ...gates,
-      image(enginePath(location, 'engine', 'compiled-plan.json'), { schemaVersion: 2, ...after.plan }),
       ...Object.values(after.effects).filter(e => !sameValue(fresh.effects[e.effectId], e)).map(e =>
         image(enginePath(location, 'engine', 'effects', `${hashContent(e.effectId)}.json`), e))];
     const output: Omit<MutationResult, 'transitionId'> = { operationApplied: true, revision: after.revision };
@@ -370,7 +369,7 @@ function openWork(input: unknown): MutationResult {
     for (const [path, hash] of location.readSet!) if (fingerprint(path).sha256 !== hash) fail('ASDF_ENGINE_STALE', 'compiled inputs changed before opening work');
     const projected = projection(location, initialSnapshot(location.subject, p), snapshot);
     return commitTransition(location, v as { eventId: string }, 0, [image(enginePath(location, 'workflow.json'), snapshot),
-      ...(projected ? [image(projectionPath(location)!, projected)] : []), image(enginePath(location, 'engine', 'compiled-plan.json'), { schemaVersion: 2, ...p })],
+      ...(projected ? [image(projectionPath(location)!, projected)] : [])],
     { operationApplied: true, revision: 1 }, capturedAt);
   });
 }
@@ -542,9 +541,9 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
       const snapshot = readSnapshot(selected);
       if (v.expectedRevision === undefined) {
         if (!selected.work) invalid('open the exact request before applying its selected profile');
-        const plan = selection ? compiled(selection, selected.work) : defaultPlan(selected.work);
+        const plan = selection ? compiled(selection, selected.work) : snapshot?.plan ?? defaultPlan(selected.work);
         value = guarded(selected, () => {
-          return materialize(selected, plan);
+          return materialize(selected, selection ? plan : readSnapshot(selected)?.plan ?? plan);
         });
       } else {
         if (!snapshot) invalid('open the exact work before applying a plan revision');
@@ -563,10 +562,7 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
 }
 function materialize(location: EngineLocation, plan: EnginePlan): { plan: EnginePlan; operationApplied: false } {
   // Derived cache only. Deleting it cannot change the authoritative workflow.
-  const path = enginePath(location, 'engine', 'compiled-plan.json');
-  const bytes = jsonBytes({ schemaVersion: 2, ...plan });
-  // Use the shared atomic writer, never a raw CLI-owned state setter.
-  nativeWrite(path, bytes);
+  writeCompiledPlan(location, plan);
   return { plan, operationApplied: false };
 }
 import { atomicText as nativeWrite } from './localState.ts';

@@ -6,8 +6,8 @@ import { contextPath, validateContextPath, withSettingsGuard } from './settings.
 import { internalWorkStore, refreshWork, withLocalWorkGuard, workArtifactPath, type WorkContext } from './work.ts';
 import { withItemGuard } from './workerLease.ts';
 import { readRecordVersion } from './recordVersion.ts';
-import { fail } from './util.ts';
-import { digest, integer, parseSubject, record, string, type MutationResult, type Subject, type WorkflowSnapshot } from './engineTypes.ts';
+import { AsdfError, fail } from './util.ts';
+import { digest, integer, parseSubject, record, string, type EnginePlan, type MutationResult, type Subject, type WorkflowSnapshot } from './engineTypes.ts';
 
 export interface EngineLocation { subject: Subject; root: string; work: WorkContext | null; readSet?: Map<string, string> }
 export interface FileImage { path: string; before: string | null; after: string; beforeHash: string | null; afterHash: string; version: 1 | 2 | null }
@@ -21,6 +21,9 @@ export interface TransitionRecord {
 export interface EngineStorageIO { writeAtomic(path: string, content: string): void }
 const nativeIO: EngineStorageIO = { writeAtomic: atomicText };
 export const jsonBytes = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
+export function writeCompiledPlan(location: EngineLocation, plan: EnginePlan, io: EngineStorageIO = nativeIO): void {
+  io.writeAtomic(enginePath(location, 'engine', 'compiled-plan.json'), jsonBytes({ schemaVersion: 2, ...plan }));
+}
 export function requestLocation(id: string): EngineLocation {
   parseSubject({ kind: 'request', id });
   const context = physical(validateContextPath(contextPath()), 'ASDF_ENGINE_PATH');
@@ -73,10 +76,13 @@ export function guarded<T>(location: EngineLocation, action: () => T): T {
 function transitionFile(location: EngineLocation, eventId: string): string {
   return enginePath(location, 'engine', 'transitions', `${hashContent(eventId)}.json`);
 }
+function derivedPlanImage(location: EngineLocation, path: string): boolean {
+  return path === resolve(location.root, 'engine', 'compiled-plan.json');
+}
 function ownedImage(location: EngineLocation, path: string): boolean {
   const expected = snapshotPath(location);
   return path === expected || path === projectionPath(location)
-    || path === enginePath(location, 'engine', 'compiled-plan.json')
+    || derivedPlanImage(location, path)
     || inside(enginePath(location, 'engine', 'effects'), path)
     || ['design-approval.json', 'breakdown-approval.json', 'pr-review.json', 'delivery.json', 'merge.json'].some(name => path === enginePath(location, name));
 }
@@ -156,13 +162,15 @@ export function image(path: string, after: unknown): FileImage {
   return { path, before, after: bytes, beforeHash: before === null ? null : hashContent(before), afterHash: hashContent(bytes), version };
 }
 function writeImages(location: EngineLocation, transition: TransitionRecord, io: EngineStorageIO): void {
-  // Validate every participant before the first write; a third-state edit of
+  // Historical journals retain their cache image as evidence, not authority.
+  const images = transition.images.filter(i => !derivedPlanImage(location, i.path));
+  // Validate every authoritative participant before the first write; a third-state edit of
   // the projection must not allow the snapshot to be partially overwritten.
-  for (const i of transition.images) {
+  for (const i of images) {
     const current = readBytes(i.path), hash = current === null ? null : hashContent(current);
     if (hash !== i.beforeHash && hash !== i.afterHash) fail('ASDF_ENGINE_CONFLICT', `unexpected third state at ${i.path}; preserve the journal and restore/reconcile this exact file`);
   }
-  for (const i of transition.images) {
+  for (const i of images) {
     if (readBytes(i.path) === i.after) continue;
     if (location.work?.ref.kind === 'local' && i.path === projectionPath(location) && io === nativeIO) {
       internalWorkStore.writeLocal(JSON.parse(i.after));
@@ -173,6 +181,14 @@ export function commitPrepared(location: EngineLocation, transition: TransitionR
   parseTransition(location, transition);
   writeImages(location, transition, io);
   io.writeAtomic(transitionFile(location, transition.eventId), jsonBytes({ ...transition, status: 'committed' }));
+  try {
+    const snapshot = readSnapshot(location);
+    if (!snapshot) fail('ASDF_ENGINE_STATE', 'committed transition has no workflow to project');
+    writeCompiledPlan(location, snapshot.plan, io);
+  } catch (error) {
+    throw Object.assign(new AsdfError('ASDF_ENGINE_OBSERVATION_FAILED', (error as Error).message),
+      { operationApplied: true, result: transition.result });
+  }
   return transition.result;
 }
 export function commitTransition(location: EngineLocation, event: { eventId: string }, beforeRevision: number,
