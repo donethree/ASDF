@@ -3,7 +3,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BUILTIN_STAGES, FACT_NAMES, PROFILE_IDS, canonical, hashContent, keys, object, parseInputs, parseStageDefinition, physicalRoot, readDefinition, resolveFile, resolveHarness, text, texts, version2 } from './harness.ts';
 import { fail } from './util.ts';
-import type { ApplicabilityDecision, ApprovalPolicy, ArtifactInput, Capability, CapabilityRegistry, CompileOptions, CompiledExternalInput, CompiledPlan, CompiledStage, DefinitionProvenance, EligibilityCheck, FactEvidence, FactName, HarnessResolution, Predicate, PredicateFact, ProfileId, ResolvedBinding, ResolvedStageOverride, RuntimeCheckId, StageDefinition } from './workflowTypes.ts';
+import type { ApplicabilityDecision, ApprovalPolicy, ArtifactInput, ArtifactType, Capability, CapabilityRegistry, CompileOptions, CompiledExternalInput, CompiledPlan, CompiledStage, DefinitionProvenance, EligibilityCheck, FactEvidence, FactName, HarnessResolution, Predicate, PredicateFact, ProfileId, ResolvedBinding, ResolvedStageOverride, RuntimeCheckId, StageDefinition } from './workflowTypes.ts';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CHECKS = ['identity', 'artifact-shape', 'claim-sources', 'upstream-coverage', 'traceability', 'approval-boundary', 'independent-design-review', 'checkout-baseline', 'task-review', 'verification-floor', 'whole-change-review', 'pr-policy', 'regression', 'behavior-preservation', 'acceptance'];
@@ -14,9 +14,14 @@ const MANDATORY_CHECKS: Partial<Record<typeof BUILTIN_STAGES[number], string[]>>
   implementation: ['task-review'], verification: ['verification-floor'], 'self-review': ['whole-change-review'],
   delivery: ['verification-floor', 'whole-change-review'], 'pr-review': ['pr-policy'], merge: ['pr-policy'],
 };
-const CUSTOM_COMPLETION: Record<StageDefinition['phase'], string> = {
-  intake: 'investigation', design: 'hld-synthesis', planning: 'checkout',
-  implementation: 'verification', review: 'self-review', delivery: 'close-out', 'close-out': 'close-out',
+const CUSTOM_PHASE_POLICY: Record<StageDefinition['phase'], { after: string[]; before: string; outputs: ArtifactType[] }> = {
+  intake: { after: ['intake'], before: 'breakdown', outputs: ['request', 'scope', 'analysis', 'requirements', 'evidence', 'knowledge', 'rule'] },
+  design: { after: ['requirements'], before: 'hld-synthesis', outputs: ['analysis', 'scope', 'requirements', 'design', 'review', 'breakdown', 'evidence', 'knowledge', 'rule'] },
+  planning: { after: ['design-approval'], before: 'checkout', outputs: ['plan', 'evidence', 'knowledge', 'rule'] },
+  implementation: { after: ['checkout'], before: 'verification', outputs: ['checkout', 'implementation', 'evidence', 'knowledge', 'rule'] },
+  review: { after: ['verification'], before: 'self-review', outputs: ['review', 'verification', 'evidence', 'knowledge', 'rule'] },
+  delivery: { after: ['self-review'], before: 'close-out', outputs: ['delivery', 'review', 'verification', 'evidence', 'knowledge', 'rule'] },
+  'close-out': { after: ['delivery', 'merge'], before: 'close-out', outputs: ['close-out', 'evidence', 'knowledge', 'rule'] },
 };
 const SMALL_CHECKS: EligibilityCheck[] = [
   { fact: 'breakdownRequired', equals: false }, { fact: 'outcomeClear', equals: true },
@@ -178,6 +183,7 @@ function applyOverride(candidate: Candidate, replacement: ResolvedStageOverride)
     for (const output of previous.produces.filter((entry) => PROTECTED_ARTIFACTS.includes(entry.id))) {
       if (!override.produces.some((entry) => canonical(entry) === canonical(output))) invalid(`stage ${previous.id}: replacement cannot weaken mandatory output ${output.id}`);
     }
+    validateCustomOutputs({ ...previous, produces: override.produces.filter((output) => !previous.produces.some((entry) => canonical(entry) === canonical(output))) });
   }
   const sensors = previous.sensors.map((sensor) => ({ ...sensor }));
   for (const sensor of override.sensors ?? []) {
@@ -271,12 +277,35 @@ function approval(stages: CompiledStage[], id: string): ApprovalPolicy['designAp
   return stage ? stage.selection === 'conditional' ? 'conditional' : 'required' : 'not-required';
 }
 
+function validateCustomOutputs(stage: Pick<StageDefinition, 'id' | 'phase' | 'produces'>): void {
+  const policy = CUSTOM_PHASE_POLICY[stage.phase];
+  for (const output of stage.produces) {
+    if (!policy.outputs.includes(output.type)) invalid(`stage ${stage.id}: output ${output.id} (${output.type}) is incompatible with ${stage.phase} phase`);
+    if (stage.id === 'checkout' && output.type === 'implementation') invalid('checkout cannot produce product edits before its baseline is established');
+  }
+}
+
+function customStageBounds(stage: StageDefinition, variant: CompiledPlan['variant']): { after: string[]; before: string } {
+  validateCustomOutputs(stage);
+  const policy = CUSTOM_PHASE_POLICY[stage.phase];
+  // Design-producing stages feed synthesis; review-only design work follows the HLD and precedes its approval.
+  if (stage.phase === 'design' && stage.produces.some((output) => output.type === 'review') &&
+      stage.produces.every((output) => ['review', 'evidence', 'knowledge', 'rule'].includes(output.type))) {
+    return { after: ['hld-synthesis'], before: 'design-approval' };
+  }
+  return {
+    after: [...policy.after, ...(stage.phase === 'implementation' && variant === 'full' ? ['design-approval'] : [])],
+    before: policy.before,
+  };
+}
+
 export function compilePlan(profile: ProfileId, options: CompileOptions): CompiledPlan {
   if (!PROFILE_IDS.includes(profile)) invalid(`unknown profile: ${String(profile)}`);
   const supplied = object(options, 'compile options');
   keys(supplied, ['delivery', 'variant', 'facts', 'externalInputs', 'harness', 'workSelection', 'capabilities', 'definitionRoot'], 'compile options');
   if (options.delivery !== 'local' && options.delivery !== 'pr') invalid('delivery must be local or pr');
   if (options.variant !== undefined && options.variant !== 'full' && options.variant !== 'small') invalid('unknown route variant');
+  if (profile === 'express' && options.variant !== undefined) invalid('Express does not accept an explicit route variant');
   if (options.variant === 'small' && profile !== 'bugfix' && profile !== 'refactor') invalid(`small variant is unavailable for ${profile}`);
   const capabilities = parseCapabilities(options.capabilities);
   const variant = profile === 'express' ? 'express' : options.variant ?? 'full';
@@ -352,12 +381,15 @@ export function compilePlan(profile: ProfileId, options: CompileOptions): Compil
     }
   }
   for (const [id, deps] of dependencies) for (const dep of deps) if (!ids.has(dep)) invalid(`unknown dependency ${dep} in stage ${id}`);
-  // An added stage's declared phase places its completion inside the shared delivery/check floor.
-  for (const candidate of candidates.filter((entry) => entry.stage.id.includes(':'))) {
-    dependencies.get(CUSTOM_COMPLETION[candidate.stage.phase])!.add(candidate.stage.id);
-  }
   ordered(candidates, dependencies);
   const decisions = new Map(candidates.map((entry) => [entry.stage.id, evaluate(entry.stage.applicability, facts)]));
+  // Only active or unresolved added work receives gate edges; a recorded skip must not move a gate.
+  for (const candidate of candidates.filter((entry) => entry.stage.id.includes(':'))) {
+    const bounds = customStageBounds(candidate.stage, variant);
+    if (decisions.get(candidate.stage.id)!.value === 'false') continue;
+    for (const dependency of bounds.after) dependencies.get(candidate.stage.id)!.add(dependency);
+    dependencies.get(bounds.before)!.add(candidate.stage.id);
+  }
   const external = externalInputs(options.externalInputs);
   for (const input of external) {
     const producer = outputs.get(input.id);

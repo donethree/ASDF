@@ -72,6 +72,16 @@ it('Express never acquires a synthetic HLD, planning, or approval input', async 
   assert.ok(plan.stages.find((stage) => stage.id === 'implementation')?.sensors.some((sensor) => sensor.id === 'task-review' && sensor.mode === 'blocking'));
 });
 
+it('Express rejects every explicit route variant instead of dropping the selection', async () => {
+  const compile = await compiler();
+  for (const variant of ['full', 'small'] as const) {
+    assert.throws(() => compile('express', { delivery: 'local', variant, facts: qualified }), /express.*variant|variant.*express/i);
+  }
+  const plan = compile('express', { delivery: 'local', facts: qualified });
+  assert.deepEqual(plan.stages.map((stage) => stage.id), shortRoute);
+  assert.equal(plan.policy.designApproval, 'not-required');
+});
+
 it('full conditional design and parent prelude are selected only from recorded facts', async () => {
   const plan = (await compiler())('feature', {
     delivery: 'pr', facts: facts({ breakdownRequired: true, contractAffected: true, nfrAffected: true }),

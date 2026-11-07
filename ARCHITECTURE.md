@@ -68,7 +68,7 @@ Definitions live in `workflows/profiles/` (exactly `feature`, `bugfix`,
 design review, one design approval and planning. Only explicitly qualifying
 Bugfix/Refactor small work, and eligible Express, omit those stages. Express
 never acquires HLD/plan inputs or another approval ceremony. PR review/merge
-exist only for PR delivery.
+exist only for PR delivery. Express rejects an explicit route variant.
 
 Compile options carry recorded boolean facts with evidence references.
 Applicability uses only the closed `always`, `never`, `fact`, `all`, `any`,
@@ -85,9 +85,22 @@ an optional exact `agent`, ordered `skills`, `instructionsFile`, `sensors`,
 checks and approval contracts cannot be removed. Supplemental output changes
 require replacing all consumers at the same precedence and validating inputs.
 Profile entries may declare `detail`, `stageOverrides` and `addedStages` using
-the full stage schema. Added IDs use the manifest's namespace. Their declared
-phase connects completion to the applicable design, checkout, verification,
-self-review or close-out boundary, so added work cannot trail completed delivery.
+the full stage schema. Added IDs use the manifest's namespace. Output types must
+fit the declared phase, including additional outputs on built-in replacements.
+Product-edit outputs belong only to implementation after checkout/baseline and
+the applicable design approval, and before final verification. Checkout itself
+cannot introduce product-edit outputs.
+
+Added intake work runs between intake and breakdown (or investigation when
+breakdown skips). Design-producing work runs between requirements and HLD
+synthesis; review-only design work runs between HLD and design approval.
+Planning follows design approval and precedes checkout. Added implementation
+follows checkout and precedes verification, with the full route's governing
+approval as an explicit dependency. Review follows verification and precedes
+self-review. Delivery follows self-review and precedes close-out; close-out
+work follows delivery and, for PR routes, merge. Unknown applicability retains
+these bounds. Known-false added work receives no gate edges, so a skipped
+optional stage cannot move a gate or invent an approval.
 
 Precedence is built-in, selected harness, then explicit work-specific selection.
 Multiple replacements at one precedence fail. Custom named agents/skills/checks

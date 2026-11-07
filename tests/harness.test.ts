@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { it } from 'node:test';
-import type { CapabilityRegistry, CompileOptions, StageDefinition } from '../scripts/lib/workflowTypes.ts';
+import type { CapabilityRegistry, CompileOptions, FactName, StageDefinition } from '../scripts/lib/workflowTypes.ts';
 import { copyPlugin, newFolder, REPO } from './helpers.ts';
 
 async function api() {
@@ -332,5 +332,196 @@ it('invalid explicit selection envelopes never silently select the built-in work
     for (const value of [false, null, 0, '']) {
       assert.throws(() => compilePlan('feature', { ...base, [field]: value } as unknown as CompileOptions), /selection.*object/i);
     }
+  }
+});
+
+it('added stages cannot conceal product-edit outputs in a nonimplementation phase', async () => {
+  const { compilePlan } = await api();
+  for (const [profile, delivery, phase, dependsOn] of [
+    ['feature', 'pr', 'delivery', ['merge']],
+    ['express', 'local', 'close-out', ['delivery']],
+    ['feature', 'local', 'intake', []],
+    ['feature', 'local', 'design', []],
+    ['feature', 'local', 'planning', []],
+    ['feature', 'local', 'review', []],
+  ] as const) {
+    const stage = added('team:late-edit', [...dependsOn]);
+    stage.phase = phase;
+    stage.consumes = [];
+    stage.produces = [{ id: 'extra-code', type: 'implementation', path: 'extra-code.json' }];
+    const selected = harness({ profileOverrides: { [profile]: { addedStages: [stage] } } });
+    assert.throws(() => compilePlan(profile, { ...base, delivery, harness: selected, capabilities }), /phase|output/i);
+  }
+  const stage = added('team:early-delivery', []);
+  stage.phase = 'implementation';
+  stage.consumes = [];
+  stage.produces = [{ id: 'early-delivery', type: 'delivery', path: 'early-delivery.json' }];
+  const selected = harness({ profileOverrides: { feature: { addedStages: [stage] } } });
+  assert.throws(() => compilePlan('feature', { ...base, harness: selected, capabilities }), /phase|output/i);
+});
+
+it('added product edits require checkout and the applicable design gate before final verification', async () => {
+  const { compilePlan } = await api();
+  const smallFacts: NonNullable<CompileOptions['facts']> = Object.fromEntries(Object.entries({
+    breakdownRequired: false, outcomeClear: true, acceptanceClear: true, smallIndependent: true,
+    crossRepository: false, contractDesignRequired: false, migrationRequired: false, newDependency: false,
+    nfrDecisionRequired: false, securityDesignRequired: false, repositoryUnderstood: true,
+    verificationUnderstood: true, sourceOfTruthUnderstood: true, governingDesignRequired: false,
+    implementationRequested: true, standaloneTaskOrBug: true, fewLines: true, managedChild: false,
+  } satisfies Partial<Record<FactName, boolean>>).map(([fact, value]) => [fact, { value, evidence: [`scope:${fact}`] }]));
+  for (const [profile, variant] of [
+    ['feature', 'full'], ['bugfix', 'full'], ['refactor', 'full'],
+    ['bugfix', 'small'], ['refactor', 'small'], ['express', undefined],
+  ] as const) {
+    const stage = added('team:product-edit', []);
+    stage.phase = 'implementation';
+    stage.consumes = [];
+    stage.produces = [{ id: 'extra-code', type: 'implementation', path: 'extra-code.json' }];
+    const selected = harness({ profileOverrides: { [profile]: { addedStages: [stage] } } });
+    const plan = compilePlan(profile, { ...base, variant, facts: variant === 'small' ? smallFacts : base.facts, harness: selected, capabilities });
+    const compiled = plan.stages.find((entry) => entry.id === stage.id)!;
+    const ids = plan.stages.map((entry) => entry.id);
+    assert.ok(compiled.dependsOn.includes('checkout'));
+    assert.ok(ids.indexOf('checkout') < ids.indexOf(stage.id));
+    assert.ok(ids.indexOf(stage.id) < ids.indexOf('verification'));
+    assert.ok(plan.stages.find((entry) => entry.id === 'verification')?.dependsOn.includes(stage.id));
+    if (variant === 'full') {
+      assert.ok(compiled.dependsOn.includes('design-approval'));
+      assert.ok(ids.indexOf('design-approval') < ids.indexOf(stage.id));
+    } else {
+      assert.ok(!compiled.dependsOn.some((id) => ['hld-synthesis', 'design-approval', 'planning'].includes(id)));
+      assert.equal(plan.policy.designApproval, 'not-required');
+    }
+    for (const late of ['verification', 'delivery', 'close-out']) {
+      const invalidStage = { ...stage, dependsOn: [late] };
+      const invalid = harness({ profileOverrides: { [profile]: { addedStages: [invalidStage] } } });
+      assert.throws(() => compilePlan(profile, { ...base, variant, facts: variant === 'small' ? smallFacts : base.facts, harness: invalid, capabilities }), /cycle|gate|phase/i);
+    }
+  }
+});
+
+it('legitimate custom design, design-review, review, delivery and close-out stages have both gate bounds', async () => {
+  const { compilePlan } = await api();
+  const design = added('team:design', []);
+  design.phase = 'design';
+  design.consumes = [];
+  design.produces = [{ id: 'team-design', type: 'design', path: 'team-design.md' }];
+  const designReview = added('team:design-review', ['hld-synthesis']);
+  designReview.phase = 'design';
+  designReview.consumes = [{ id: 'hld', type: 'design', requirement: 'required' }];
+  designReview.produces = [{ id: 'team-design-review', type: 'review', path: 'team-design-review.md' }];
+  const review = added('team:review', []);
+  review.consumes = [];
+  review.produces = [{ id: 'team-review', type: 'review', path: 'team-review.md' }];
+  const delivery = added('team:delivery', ['merge']);
+  delivery.phase = 'delivery';
+  delivery.consumes = [];
+  delivery.produces = [{ id: 'team-delivery', type: 'delivery', path: 'team-delivery.json' }];
+  const close = added('team:close', []);
+  close.phase = 'close-out';
+  close.consumes = [];
+  close.produces = [{ id: 'team-close', type: 'close-out', path: 'team-close.json' }];
+  const selected = harness({ profileOverrides: { feature: { addedStages: [design, designReview, review, delivery, close] } } });
+  const plan = compilePlan('feature', { ...base, delivery: 'pr', harness: selected, capabilities });
+  for (const [id, lower, upper] of [
+    [design.id, 'requirements', 'hld-synthesis'],
+    [designReview.id, 'hld-synthesis', 'design-approval'],
+    [review.id, 'verification', 'self-review'],
+    [delivery.id, 'self-review', 'close-out'],
+    [close.id, 'merge', 'close-out'],
+  ]) {
+    const ids = plan.stages.map((stage) => stage.id);
+    assert.ok(ids.indexOf(lower) < ids.indexOf(id), `${id} must follow ${lower}`);
+    assert.ok(ids.indexOf(id) < ids.indexOf(upper), `${id} must precede ${upper}`);
+    assert.ok(plan.stages.find((stage) => stage.id === id)?.dependsOn.includes(lower));
+    assert.ok(plan.stages.find((stage) => stage.id === upper)?.dependsOn.includes(id));
+  }
+});
+
+it('conditional added product edits retain checkout and approval bounds while facts are unknown', async () => {
+  const { compilePlan } = await api();
+  const stage = added('team:conditional-edit', []);
+  stage.phase = 'implementation';
+  stage.consumes = [];
+  stage.produces = [{ id: 'conditional-code', type: 'implementation', path: 'conditional-code.json' }];
+  stage.applicability = { op: 'fact', fact: 'contractAffected', equals: true };
+  const selected = harness({ profileOverrides: { feature: { addedStages: [stage] } } });
+  const pending = compilePlan('feature', { delivery: 'local', harness: selected, capabilities });
+  const conditional = pending.stages.find((entry) => entry.id === stage.id)!;
+  assert.equal(conditional.selection, 'conditional');
+  assert.ok(conditional.dependsOn.includes('checkout'));
+  assert.ok(conditional.dependsOn.includes('design-approval'));
+  assert.ok(pending.stages.find((entry) => entry.id === 'verification')?.dependsOn.includes(stage.id));
+});
+
+it('skipped added stages do not drag in late work but unknown or selected late edits fail', async () => {
+  const { compilePlan } = await api();
+  const stage = added('team:conditional-edit', []);
+  stage.phase = 'implementation';
+  stage.consumes = [];
+  stage.produces = [{ id: 'conditional-code', type: 'implementation', path: 'conditional-code.json' }];
+  stage.applicability = { op: 'fact', fact: 'contractAffected', equals: true };
+  const late = harness({ profileOverrides: { feature: { addedStages: [{ ...stage, dependsOn: ['delivery'] }] } } });
+  const skipped = compilePlan('feature', { ...base, harness: late, capabilities });
+  assert.ok(skipped.skippedStages.some((entry) => entry.id === stage.id));
+  assert.ok(!skipped.stages.some((entry) => entry.id === stage.id));
+  assert.ok(!skipped.stages.find((entry) => entry.id === 'verification')?.dependsOn.includes(stage.id));
+  assert.throws(() => compilePlan('feature', { delivery: 'local', harness: late, capabilities }), /cycle|gate|phase/i);
+  assert.throws(() => compilePlan('feature', { ...base, facts: { ...base.facts, contractAffected: { value: true, evidence: ['boundary'] } }, harness: late, capabilities }), /cycle|gate|phase/i);
+  const incoherent = { ...stage, phase: 'close-out' };
+  const invalid = harness({ profileOverrides: { feature: { addedStages: [incoherent] } } });
+  assert.throws(() => compilePlan('feature', { ...base, harness: invalid, capabilities }), /phase|output/i);
+});
+
+it('intake and conditional PR-only delivery additions retain bounds when built-in stages skip', async () => {
+  const { compilePlan } = await api();
+  const intake = added('team:intake', []);
+  intake.phase = 'intake';
+  intake.consumes = [];
+  intake.produces = [{ id: 'team-request', type: 'request', path: 'team-request.json' }];
+  const selected = harness({ profileOverrides: { feature: { addedStages: [intake] } } });
+  for (const breakdown of [true, false, undefined]) {
+    const plan = compilePlan('feature', { delivery: 'local', harness: selected, capabilities, facts: breakdown === undefined ? {} : { breakdownRequired: { value: breakdown, evidence: ['intake'] } } });
+    const ids = plan.stages.map((stage) => stage.id);
+    assert.ok(ids.indexOf('intake') < ids.indexOf(intake.id));
+    assert.ok(ids.indexOf(intake.id) < ids.indexOf(breakdown === false ? 'investigation' : 'breakdown'));
+    assert.ok(plan.stages.find((stage) => stage.id === intake.id)?.dependsOn.includes('intake'));
+  }
+  const delivery = added('team:pr-notes', ['merge']);
+  delivery.phase = 'delivery';
+  delivery.consumes = [];
+  delivery.produces = [{ id: 'pr-notes', type: 'delivery', path: 'pr-notes.json' }];
+  delivery.applicability = { op: 'fact', fact: 'prDelivery', equals: true };
+  const close = added('team:local-notes', []);
+  close.phase = 'close-out';
+  close.consumes = [];
+  close.produces = [{ id: 'local-notes', type: 'close-out', path: 'local-notes.json' }];
+  const custom = harness({ profileOverrides: { express: { addedStages: [delivery, close] } } });
+  for (const mode of ['local', 'pr'] as const) {
+    const plan = compilePlan('express', { delivery: mode, harness: custom, capabilities });
+    const ids = plan.stages.map((stage) => stage.id);
+    assert.ok(ids.indexOf('delivery') < ids.indexOf(close.id));
+    assert.ok(ids.indexOf(close.id) < ids.indexOf('close-out'));
+    assert.equal(plan.policy.designApproval, 'not-required');
+    if (mode === 'pr') {
+      assert.ok(ids.indexOf('merge') < ids.indexOf(delivery.id));
+      assert.ok(plan.stages.find((stage) => stage.id === delivery.id)?.dependsOn.includes('self-review'));
+      assert.ok(plan.stages.find((stage) => stage.id === close.id)?.dependsOn.includes('merge'));
+    } else {
+      assert.ok(plan.skippedStages.some((stage) => stage.id === delivery.id));
+      assert.ok(!ids.includes('merge') && !ids.includes('pr-review'));
+      assert.ok(plan.stages.find((stage) => stage.id === close.id)?.dependsOn.includes('delivery'));
+    }
+  }
+});
+
+it('built-in replacements cannot smuggle product-edit outputs before checkout or after verification', async () => {
+  const { compilePlan } = await api();
+  for (const id of ['intake', 'checkout', 'self-review', 'delivery', 'close-out']) {
+    const produces = JSON.parse(readFileSync(join(REPO, 'workflows', 'stages', `${id}.json`), 'utf8')).produces;
+    const selected = harness({ stageOverrides: {
+      [id]: { ...replacement, produces: [...produces, { id: 'extra-code', type: 'implementation', path: 'extra-code.json' }] },
+    } });
+    assert.throws(() => compilePlan('feature', { ...base, harness: selected, capabilities }), /phase|output|checkout/i);
   }
 });
