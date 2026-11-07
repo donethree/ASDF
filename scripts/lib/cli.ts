@@ -1,7 +1,7 @@
 // The ASDF CLI: node scripts/asdf.ts <command> [-Name value ...]. Parameter names are case-insensitive.
 // Success prints JSON and exits 0. Failure prints {"error":"<CODE>","message":"..."} and exits 1.
 import { readFileSync } from 'node:fs';
-import { codePath, executionContext } from './execution.ts';
+import { codePath, executionContext, workCodePath, workExecutionContext } from './execution.ts';
 import { phaseInstructions, repositoryPhaseInstructions } from './customInstructions.ts';
 import { getItem, getItems, itemPath, newItem, setItem, setItemRepo, setItemStage } from './items.ts';
 import { heartbeat, lockItem, unlockItem } from './lock.ts';
@@ -11,13 +11,15 @@ import { getSessions, getSessionStatus, refreshSessionStatus } from './sessionSt
 import { withItemGuard } from './workerLease.ts';
 import { findRepoSkills } from './repoSkills.ts';
 import { ledgerAdd, reviewPackage, runBaseline, taskBrief, taskDone, taskStart } from './sdd.ts';
-import { recordCheckout, sourceFallback } from './sourceBranch.ts';
+import { recordCheckout, sourceFallback, recordWorkCheckout, workSourceFallback } from './sourceBranch.ts';
 import { getConfig, getSettings, memoryPath, setConfig, setSettings, settingsPath, withSettingsGuard } from './settings.ts';
 import { invokeSignals } from './signals.ts';
 import { AsdfError, fail, type Json } from './util.ts';
 import { assignmentQuery, discoveryQuery, discoverySources, nextIdPage } from './discovery.ts';
 import { recordAutomationEvent } from './automationLog.ts';
-import { reserveWorktreePath } from './worktreePaths.ts';
+import { reserveWorktreePath, reserveWorkWorktreePath } from './worktreePaths.ts';
+import { createLocalWork, resolveWork, withLocalWorkGuard, type WorkTarget } from './work.ts';
+import { getLocalConfig, setLocalConfig } from './localConfig.ts';
 import { readLiveWatch } from './liveWatch.ts';
 import { beginLiveInteraction, bindLiveSchedule, checkDesignRequest, consumeDesignFeedback, enterLiveCheck,
   finishLiveCheck, observeDesignDriver, prepareLiveWait, publishDesignRequest, readDesignFeedback,
@@ -30,6 +32,7 @@ interface Command {
   optional?: string[];
   // Parameters that take a whole number.
   numbers?: string[];
+  work?: boolean;
   // The parameter that the JSON document named by -File becomes.
   file?: string;
   run: (p: Params) => unknown;
@@ -37,6 +40,7 @@ interface Command {
 }
 
 const withPath = (item: Json): Json => ({ ...item, path: itemPath(item.id) });
+const selectedWork = (p: Params): WorkTarget => p.Work === undefined ? p.Id : resolveWork(p.Work);
 
 export const COMMANDS: Record<string, Command> = {
   'settings': {
@@ -82,6 +86,10 @@ export const COMMANDS: Record<string, Command> = {
     run: (p) => selectLiveChild(p.Id, p.Children, p.Visited ? String(p.Visited).split(',').map(Number) : []) },
   'config': { run: () => getConfig() },
   'config-set': { required: ['File'], file: 'Config', run: (p) => setConfig(p.Config) },
+  'local-config': { run: () => getLocalConfig() },
+  'local-config-set': { required: ['File'], file: 'Config', run: (p) => setLocalConfig(p.Config) },
+  'work-new': { required: ['File'], file: 'WorkInput', run: (p) => createLocalWork(p.WorkInput) },
+  'work': { required: ['Work'], run: (p) => resolveWork(p.Work) },
   'automation-log': {
     required: ['PassId', 'Action'],
     optional: ['Id', 'Org', 'Project', 'Team', 'Stage', 'From', 'To', 'Outcome', 'Reason', 'ErrorCode'],
@@ -121,15 +129,15 @@ export const COMMANDS: Record<string, Command> = {
       return repositoryPhaseInstructions({ org: p.Org, project: p.Project, name: p.Repo }, p.Phase);
     },
   },
-  'worktree-path': { required: ['Id'], optional: ['Owner'], numbers: ['Id'], run: (p) => reserveWorktreePath(p.Id, p.Owner) },
-  'source-fallback': { required: ['Id', 'BaseRef', 'Reason'], optional: ['Owner'], numbers: ['Id'],
-    run: (p) => sourceFallback(p.Id, p.Owner, p.BaseRef, p.Reason) },
-  'checkout-record': { required: ['Id', 'Path', 'Reason'], optional: ['Owner'], numbers: ['Id'],
-    run: (p) => recordCheckout(p.Id, p.Owner, p.Path, p.Reason) },
-  'baseline': { required: ['Id', 'BuildCommand'], optional: ['TestCommand', 'Owner'], numbers: ['Id'],
-    run: (p) => runBaseline(p.Id, p.Owner, p.BuildCommand, p.TestCommand) },
-  'execution-context': { required: ['Id'], optional: ['Owner'], numbers: ['Id'], run: (p) => executionContext(p.Id, p.Owner) },
-  'code-path': { required: ['Id', 'Path'], optional: ['Owner'], numbers: ['Id'], run: (p) => codePath(p.Id, p.Owner, p.Path) },
+  'worktree-path': { work: true, optional: ['Owner'], run: (p) => p.Work === undefined ? reserveWorktreePath(p.Id, p.Owner) : reserveWorkWorktreePath(resolveWork(p.Work)) },
+  'source-fallback': { work: true, required: ['BaseRef', 'Reason'], optional: ['Owner'],
+    run: (p) => p.Work === undefined ? sourceFallback(p.Id, p.Owner, p.BaseRef, p.Reason) : workSourceFallback(resolveWork(p.Work), p.BaseRef, p.Reason) },
+  'checkout-record': { work: true, required: ['Path', 'Reason'], optional: ['Owner'],
+    run: (p) => p.Work === undefined ? recordCheckout(p.Id, p.Owner, p.Path, p.Reason) : recordWorkCheckout(resolveWork(p.Work), p.Path, p.Reason) },
+  'baseline': { work: true, required: ['BuildCommand'], optional: ['TestCommand', 'Owner'],
+    run: (p) => runBaseline(selectedWork(p), p.Owner, p.BuildCommand, p.TestCommand) },
+  'execution-context': { work: true, optional: ['Owner'], run: (p) => p.Work === undefined ? executionContext(p.Id, p.Owner) : workExecutionContext(resolveWork(p.Work)) },
+  'code-path': { work: true, required: ['Path'], optional: ['Owner'], run: (p) => p.Work === undefined ? codePath(p.Id, p.Owner, p.Path) : workCodePath(resolveWork(p.Work), p.Path) },
   'stage': {
     required: ['Id', 'Stage'], optional: ['Reason', 'WorkItemId', 'Now', 'Owner'], numbers: ['Id', 'WorkItemId'],
     run: (p) => setItemStage(p.Id, p.Stage, p.Reason, p.WorkItemId, p.Now),
@@ -157,21 +165,21 @@ export const COMMANDS: Record<string, Command> = {
   'unlock': { required: ['Id'], optional: ['Owner'], numbers: ['Id'], run: (p) => unlockItem(p.Id, p.Owner) },
   'repo-skills': { required: ['RepoPath', 'Kind'], run: (p) => findRepoSkills(p.RepoPath, p.Kind) },
   'task-brief': {
-    required: ['Id', 'PlanPath', 'TaskNumber'], optional: ['Owner'], numbers: ['Id', 'TaskNumber'],
-    run: (p) => ({ path: taskBrief(p.Id, p.PlanPath, p.TaskNumber) }),
+    work: true, required: ['PlanPath', 'TaskNumber'], optional: ['Owner'], numbers: ['TaskNumber'],
+    run: (p) => ({ path: taskBrief(selectedWork(p), p.PlanPath, p.TaskNumber) }),
   },
   'review-package': {
-    required: ['Id', 'RepoPath', 'Base', 'Head'], optional: ['Owner'], numbers: ['Id'],
-    run: (p) => ({ path: reviewPackage(p.Id, p.RepoPath, p.Base, p.Head, p.Owner) }),
+    work: true, required: ['RepoPath', 'Base', 'Head'], optional: ['Owner'],
+    run: (p) => ({ path: reviewPackage(selectedWork(p), p.RepoPath, p.Base, p.Head, p.Owner) }),
   },
-  'ledger-add': { required: ['Id', 'Text'], optional: ['Now', 'Owner'], numbers: ['Id'], run: (p) => ({ line: ledgerAdd(p.Id, p.Text, p.Now) }) },
+  'ledger-add': { work: true, required: ['Text'], optional: ['Now', 'Owner'], run: (p) => ({ line: ledgerAdd(selectedWork(p), p.Text, p.Now) }) },
   'task-start': {
-    required: ['Id', 'PlanPath', 'TaskNumber', 'RepoPath'], optional: ['Owner'], numbers: ['Id', 'TaskNumber'],
-    run: (p) => taskStart(p.Id, p.PlanPath, p.TaskNumber, p.RepoPath, p.Owner),
+    work: true, required: ['PlanPath', 'TaskNumber', 'RepoPath'], optional: ['Owner'], numbers: ['TaskNumber'],
+    run: (p) => taskStart(selectedWork(p), p.PlanPath, p.TaskNumber, p.RepoPath, p.Owner),
   },
   'task-done': {
-    required: ['Id', 'TaskNumber', 'Base', 'RepoPath', 'TestCommand'], optional: ['KnownFailure', 'Owner'], numbers: ['Id', 'TaskNumber'],
-    run: (p) => taskDone(p.Id, p.TaskNumber, p.Base, p.RepoPath, p.TestCommand, p.Owner, p.KnownFailure),
+    work: true, required: ['TaskNumber', 'Base', 'RepoPath', 'TestCommand'], optional: ['KnownFailure', 'Owner'], numbers: ['TaskNumber'],
+    run: (p) => taskDone(selectedWork(p), p.TaskNumber, p.Base, p.RepoPath, p.TestCommand, p.Owner, p.KnownFailure),
     exitCode: (result) => (result.recorded ? 0 : result.exitCode),
   },
 };
@@ -192,7 +200,7 @@ function readJsonFile(path: string): Json {
 
 // The command's parameters from "-Name value" pairs, with names in the command's own spelling.
 export function parseArgs(name: string, command: Command, tokens: string[]): Params {
-  const known = [...(command.required ?? []), ...(command.optional ?? [])];
+  const known = [...(command.required ?? []), ...(command.optional ?? []), ...(command.work ? ['Id', 'Work'] : [])];
   const params: Params = {};
   for (let i = 0; i < tokens.length; i += 2) {
     const flag = /^-([A-Za-z]\w*)$/.exec(tokens[i]);
@@ -200,15 +208,18 @@ export function parseArgs(name: string, command: Command, tokens: string[]): Par
     if (i + 1 >= tokens.length) fail('ASDF_MISSING_ARGUMENT', `no value for -${flag[1]}`);
     const param = known.find((k) => k.toLowerCase() === flag[1].toLowerCase());
     if (!param) fail('ASDF_BAD_ARGUMENT', flag[1].toLowerCase() === 'file' ? `${name} does not take -File` : `${name} has no parameter -${flag[1]}`);
+    if (command.work && param in params) fail('ASDF_BAD_ARGUMENT', `duplicate -${param}`);
     params[param] = tokens[i + 1];
   }
   for (const param of command.required ?? []) {
     if (!(param in params)) fail('ASDF_MISSING_ARGUMENT', `-${param}`);
   }
-  for (const param of command.numbers ?? []) {
+  if (command.work && (('Id' in params) === ('Work' in params))) fail('ASDF_BAD_ARGUMENT', 'use exactly one -Id <number> or -Work <key>');
+  for (const param of [...(command.numbers ?? []), ...(command.work ? ['Id'] : [])]) {
     if (!(param in params)) continue;
     if (!/^\s*-?\d+\s*$/.test(params[param])) fail('ASDF_BAD_ARGUMENT', `-${param} must be a whole number, not '${params[param]}'`);
     params[param] = Number(params[param]);
+    if (command.work && param === 'Id' && (!Number.isSafeInteger(params.Id) || params.Id <= 0)) fail('ASDF_BAD_ARGUMENT', '-Id must be a positive safe integer');
   }
   if (command.file) params[command.file] = readJsonFile(params.File);
   return params;
@@ -240,7 +251,13 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
       return value;
     };
     let result: unknown;
-    try { result = mutates ? withSettingsGuard(() => withItemGuard(params.Id, invoke)) : invoke(); }
+    try {
+      result = mutates ? withSettingsGuard(() => {
+        const work = command.work ? selectedWork(params) : params.Id;
+        if (typeof work === 'number') return withItemGuard(work, invoke);
+        return work.ref.kind === 'ado' ? withItemGuard(work.legacyId!, invoke) : withLocalWorkGuard(work, invoke);
+      }) : invoke();
+    }
     catch (error) {
       if (!operationApplied) throw error;
       return { exitCode: 1, output: JSON.stringify({ error: 'ASDF_SESSION_STATUS_FAILED',

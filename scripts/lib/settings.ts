@@ -4,9 +4,10 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AsdfError, fail, isObject, prop, readJson, same, toList, writeJson, type Json } from './util.ts';
-import { normalizeWorktreeRoot, resolveWorkspace } from './workspaces.ts';
+import { normalizeWorktreeRoot, resolveWorkspace, type Workspace } from './workspaces.ts';
 import { DEFAULT_TYPES, normalizeConfig, type AsdfConfig } from './watchScopes.ts';
 import { withDirectoryGuard, physical } from './localState.ts';
+import { getLocalConfig } from './localConfig.ts';
 
 const TYPE_LISTS = ['parent', 'task', 'feature'];
 
@@ -83,10 +84,51 @@ export function getConfig(): Json {
   return normalizeConfig(readJson(path));
 }
 
-// ASDF's branches are user/<userName>/<id>-<slug>. Null until init has saved a user name.
+export function validateBranchUserName(value: unknown, code = 'ASDF_BRANCH_POLICY'): asserts value is string {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) || /\.\.|\.lock$|\.$/i.test(value)) {
+    fail(code, 'userName must be a safe branch name: letters, digits, dots, dashes and underscores');
+  }
+}
+
+// Policy does not require an ADO backlog, MCP access or a workspace lookup.
+function adoPolicyConfig(): Json {
+  if (!getSettings()) return null;
+  const file = join(validateContextPath(contextPath()), 'asdf.config.json');
+  if (!existsSync(file)) return null;
+  let config: Json;
+  try { config = readJson(file); }
+  catch { fail('ASDF_BRANCH_POLICY', 'cannot read configured ADO branch policy'); }
+  if (config?.schemaVersion !== 2) fail('ASDF_BRANCH_POLICY', 'ADO branch policy requires config version 2');
+  return config;
+}
+
+export function adoBranchUserName(): string | null {
+  const config = adoPolicyConfig();
+  if (config === null) return null;
+  validateBranchUserName(config.userName);
+  return config.userName;
+}
+
+// Only the recorded repository subset is needed for local selection/nonoverlap.
+// This does not validate or authorize any ADO tracking operation.
+export function adoWorkspaceRecords(): Workspace[] {
+  const config = adoPolicyConfig();
+  if (config === null || config.workspaces === undefined) return [];
+  if (!Array.isArray(config.workspaces)) fail('ASDF_CONFIG_INVALID', 'configured workspaces must be an array');
+  return config.workspaces.map((entry: Json) => {
+    if (!isObject(entry) || !['path', 'org', 'project', 'repo', 'name'].every(k => typeof entry[k] === 'string' && entry[k].trim())
+      || !isAbsolute(entry.path)) fail('ASDF_CONFIG_INVALID', 'invalid configured workspace record');
+    return entry as unknown as Workspace;
+  });
+}
+
+// Null means no configuration, not a broken configured policy.
 export function branchPrefix(): string | null {
   if (!getSettings()) return null;
-  const name = prop(getConfig(), 'userName');
+  const ado = adoBranchUserName();
+  const local = getLocalConfig()?.userName ?? null;
+  if (ado !== null && local !== null && ado !== local) fail('ASDF_BRANCH_POLICY', 'ADO and local userName must agree');
+  const name = ado ?? local;
   return name ? `user/${name}` : null;
 }
 
@@ -98,8 +140,8 @@ function isPositiveNumber(value: unknown): boolean {
 export function checkConfig(config: Json): string[] {
   const errors: string[] = [];
   if (prop(config, 'schemaVersion') !== 2) errors.push('schemaVersion must be 2');
-  const user = String(prop(config, 'userName') ?? '');
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(user) || /\.\.|\.lock$|\.$/i.test(user)) {
+  try { validateBranchUserName(prop(config, 'userName')); }
+  catch {
     errors.push('userName must be set to a name that is safe in a branch name: letters, digits, dots, dashes and underscores');
   }
   const orgs = toList(prop(config, 'orgs'));
@@ -187,6 +229,8 @@ export function prepareConfig(input: unknown): AsdfConfig {
 export function setConfig(input: Json): Json {
   return withSettingsGuard(() => {
     const config = prepareConfig(input);
+    const local = getLocalConfig();
+    if (local && local.userName !== config.userName) fail('ASDF_BRANCH_POLICY', 'ADO and local userName must agree');
     writeJson(join(contextPath(), 'asdf.config.json'), config);
     return getConfig();
   });

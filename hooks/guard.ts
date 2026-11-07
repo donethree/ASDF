@@ -20,14 +20,14 @@ try {
   const { guardDecision } = await lib('guard.ts');
   const { prop } = await lib('util.ts');
   const request = JSON.parse(await readInput());
-  // No user name yet (or unreadable settings): the branch-prefix rule is off, the other rules still apply.
   let prefix: string | null = null;
+  let policyError: string | undefined;
   try {
     prefix = (await lib('settings.ts')).branchPrefix();
-  } catch {
-    prefix = null;
+  } catch (error) {
+    policyError = (error as Error).message;
   }
-  const reason = guardDecision(String(prop(request, 'toolName') ?? ''), prop(request, 'toolArgs'), prefix);
+  const reason = guardDecision(String(prop(request, 'toolName') ?? ''), prop(request, 'toolArgs'), prefix, policyError);
   if (reason) process.stdout.write(JSON.stringify({ permissionDecision: 'deny', permissionDecisionReason: reason }) + '\n');
 } catch (error) {
   try {

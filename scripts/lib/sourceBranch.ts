@@ -1,17 +1,18 @@
 import { isAbsolute, relative, resolve } from 'node:path';
-import { checkoutUser, executionContext, workspaceContext } from './execution.ts';
-import { getItems, setItem } from './items.ts';
+import { executionContext, workspaceContext, verifyWorkRepository, verifyCheckoutSeparation, workCheckoutUser, workExecutionContext } from './execution.ts';
+import { setItem } from './items.ts';
 import { physical, stat } from './localState.ts';
 import { branchPrefix, withSettingsGuard } from './settings.ts';
 import { AsdfError, fail, git, now, same, stamp } from './util.ts';
 import { withItemGuard } from './workerLease.ts';
 import { resolveWorkspace } from './workspaces.ts';
+import { internalWorkStore, refreshWork, resolveWork, withLocalWorkGuard, type WorkContext } from './work.ts';
 
 // Records the checkout the repository's own README procedure created, or an existing branch to adopt.
 // Nothing is switched, reset or moved: ASDF records what is there after checking it can be pushed.
 export function recordCheckout(id: number, owner: string, path: string, reason: string) {
   return withSettingsGuard(() => withItemGuard(id, () => {
-    const { repo, workspaceReadRoot } = workspaceContext(id, owner);
+    const { state, repo, workspaceReadRoot } = workspaceContext(id, owner);
     if (typeof reason !== 'string' || !reason.trim()) fail('ASDF_CHECKOUT_RECORD', 'say how this checkout was created');
     if (typeof path !== 'string' || !isAbsolute(path)) fail('ASDF_CHECKOUT_RECORD', 'use the absolute checkout folder');
     let actual;
@@ -29,8 +30,8 @@ export function recordCheckout(id: number, owner: string, path: string, reason: 
     if (!prefix || !branch.toLowerCase().startsWith(`${prefix.toLowerCase()}/`)) {
       fail('ASDF_CHECKOUT_RECORD', `branch ${branch} must be under ${prefix ?? 'user/<userName>'}/ so the guard lets ASDF push it`);
     }
-    const other = checkoutUser(id, root);
-    if (other !== null) fail('ASDF_CHECKOUT_IN_USE', `unfinished item ${other} also uses ${path}; finish it before another item works there`);
+    const shared = workCheckoutUser(resolveWork(`ado:${state.org}:${id}`), root);
+    if (shared !== null) fail('ASDF_CHECKOUT_IN_USE', `unfinished work ${shared} also uses ${path}`);
     const commit = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
     setItem(id, { repo: { worktreePath: resolve(path), branch,
       checkoutMode: relative(workspaceReadRoot, root) === '' ? 'source' : 'worktree', sourceFallback: null,
@@ -39,10 +40,55 @@ export function recordCheckout(id: number, owner: string, path: string, reason: 
   }));
 }
 
+export function recordWorkCheckout(work: WorkContext, path: string, reason: string) {
+  const current = refreshWork(work);
+  if (current.ref.kind === 'ado') {
+    recordCheckout(current.legacyId!, '', path, reason);
+    return workExecutionContext(resolveWork(current.key));
+  }
+  return withLocalWorkGuard(current, () => {
+    const record = internalWorkStore.readLocal(current.key);
+    if (!record.repository) fail('ASDF_CHECKOUT_RECORD', 'select an explicit configured Git workspace before recording a checkout');
+    if (typeof path !== 'string' || !isAbsolute(path) || typeof reason !== 'string' || !reason.trim()) {
+      fail('ASDF_CHECKOUT_RECORD', 'use an absolute checkout and say how it was created');
+    }
+    verifyWorkRepository(record.repository, record.repository.workspacePath, record.repository.workspacePhysicalPath);
+    const root = verifyWorkRepository(record.repository, path);
+    verifyCheckoutSeparation(root);
+    const branchResult = git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    const branch = branchResult.out.trim();
+    const prefix = branchPrefix();
+    if (branchResult.code !== 0 || !prefix || !branch.startsWith(`${prefix}/`)
+      || git(root, ['check-ref-format', '--branch', branch]).code !== 0) fail('ASDF_CHECKOUT_RECORD', 'adopt a real branch under the configured user prefix');
+    const other = workCheckoutUser(current, root);
+    if (other !== null) fail('ASDF_CHECKOUT_IN_USE', `unfinished work ${other} also uses ${path}`);
+    const head = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+    if (head.code !== 0) fail('ASDF_CHECKOUT_RECORD', 'the checkout needs a committed baseline before execution');
+    record.repository.checkout = { codeRoot: resolve(path), physicalPath: root, branch, reason: reason.trim(),
+      recordedAt: stamp(now()), head: head.out.trim() };
+    internalWorkStore.writeLocal(record);
+    return workExecutionContext(resolveWork(current.key));
+  });
+}
+
+// Local work adopts a repository-created checkout. A missing origin is not a
+// fetched remote base and never authorizes an implicit source switch.
+export function workSourceFallback(work: WorkContext, baseRef: string, reason: string) {
+  const current = refreshWork(work);
+  if (current.ref.kind === 'ado') {
+    sourceFallback(current.legacyId!, '', baseRef, reason);
+    return workExecutionContext(resolveWork(current.key));
+  }
+  const repo = current.repository;
+  if (!repo) fail('ASDF_SOURCE_FALLBACK', 'establish the Git checkout through the repository procedure first');
+  if (repo.checkout && repo.checkout.physicalPath === repo.workspacePhysicalPath) return workExecutionContext(current);
+  fail('ASDF_SOURCE_FALLBACK', 'create/adopt the local branch using the repository procedure, then run checkout-record -Work; no automatic remote/source switch');
+}
+
 // Moves the configured source checkout onto the item branch when a separate worktree cannot be initialized.
 export function sourceFallback(id: number, owner: string, baseRef: string, reason: string) {
   return withSettingsGuard(() => withItemGuard(id, () => {
-    const { repo, workspaceReadRoot } = workspaceContext(id, owner);
+    const { state, repo, workspaceReadRoot } = workspaceContext(id, owner);
     if (repo.checkoutMode === 'source') return executionContext(id, owner);
     if (typeof baseRef !== 'string' || !/^[A-Za-z0-9][\w./-]*$/.test(baseRef) || baseRef.includes('..') || !reason.trim()) {
       fail('ASDF_SOURCE_FALLBACK', 'fallback requires a failure reason and a fetched remote base such as origin/main');
@@ -53,10 +99,8 @@ export function sourceFallback(id: number, owner: string, baseRef: string, reaso
       fail('ASDF_SOURCE_FALLBACK', `fallback needs the item branch under ${prefix ?? 'user/<userName>'}/`);
     }
     const sameRoot = (path: string) => relative(workspaceReadRoot, physical(path, 'ASDF_SOURCE_FALLBACK')) === '';
-    if (getItems().some((item) => item.id !== id && item.stage !== 'done' && item.repo?.checkoutMode === 'source'
-      && typeof item.repo.clonePath === 'string' && sameRoot(item.repo.clonePath))) {
-      fail('ASDF_SOURCE_FALLBACK', 'another unfinished item reserves the source checkout');
-    }
+    const shared = workCheckoutUser(resolveWork(`ado:${state.org}:${id}`), workspaceReadRoot);
+    if (shared !== null) fail('ASDF_SOURCE_FALLBACK', `another unfinished work ${shared} reserves the source checkout`);
     const checked = (root: string, args: string[]) => {
       const result = git(root, args);
       if (result.code !== 0) fail('ASDF_SOURCE_FALLBACK', `git ${args[0]} in ${root}: ${result.error.trim()}`);

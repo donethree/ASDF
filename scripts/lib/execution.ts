@@ -2,12 +2,15 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getItem, getItems } from './items.ts';
+import { getItem } from './items.ts';
 import { fail, git, readJson, same } from './util.ts';
 import { resolveWorkspace } from './workspaces.ts';
 import { artifactPath, inside, physical, stat } from './artifacts.ts';
 import { readCustomInstructions, type RepositoryInstructions } from './customInstructions.ts';
 import { contextPath } from './settings.ts';
+import { branchPrefix } from './settings.ts';
+import { refreshWork, resolveWork, workArtifactPath, workCheckouts, type WorkContext, type WorkDelivery, type WorkRef, type WorkRepository } from './work.ts';
+import { resolveGitWorkspace, sameGitIdentity, type GitIdentity } from './workspaces.ts';
 export { artifactPath } from './artifacts.ts';
 
 export interface InstructionFiles {
@@ -29,6 +32,22 @@ export interface ExecutionContext {
   checkoutMode: 'worktree' | 'source';
   instructions: InstructionFiles;
   customInstructions: RepositoryInstructions;
+}
+
+export interface WorkExecutionContext {
+  workKey: string;
+  ref: WorkRef;
+  legacyId?: number;
+  cli: { executable: string; script: string };
+  repository: GitIdentity;
+  delivery: WorkDelivery;
+  workspaceReadRoot: string;
+  codeRoot: string;
+  artifactRoot: string;
+  branch: string;
+  head: string;
+  checkoutMode: 'worktree' | 'source';
+  instructions: InstructionFiles;
 }
 
 const samePath = (a: string, b: string) =>
@@ -126,10 +145,16 @@ function checkoutKey(path: string): string {
 
 // Another unfinished item already working in this checkout, if any. Two items in one checkout would mix their commits.
 export function checkoutUser(id: number, codeRoot: string): number | null {
+  const item = getItem(id);
+  const key = workCheckoutUser(resolveWork(`ado:${item.org}:${id}`), codeRoot);
+  return key?.startsWith('ado:') ? Number(key.slice(key.lastIndexOf(':') + 1)) : null;
+}
+
+export function workCheckoutUser(work: WorkContext, codeRoot: string): string | null {
   const key = checkoutKey(codeRoot);
-  const other = getItems().find((item) => item.id !== id && item.stage !== 'done'
-    && typeof item.repo?.worktreePath === 'string' && item.repo.worktreePath && samePath(checkoutKey(item.repo.worktreePath), key));
-  return other ? other.id : null;
+  const other = workCheckouts().find(w => w.key !== work.key && w.stage !== 'done'
+    && (inside(checkoutKey(w.codeRoot), key) || inside(key, checkoutKey(w.codeRoot))));
+  return other?.key ?? null;
 }
 
 export function executionContext(id: number, owner = '', requestedRepoPath?: string): ExecutionContext {
@@ -145,8 +170,8 @@ export function executionContext(id: number, owner = '', requestedRepoPath?: str
     fail('ASDF_EXECUTION_CONTEXT', `use item ${id}'s checkout, not ${requestedRepoPath}`);
   }
   sameRepository(repo, codeRoot);
-  const other = checkoutUser(id, codeRoot);
-  if (other !== null) fail('ASDF_EXECUTION_CONTEXT', `unfinished item ${other} also uses ${repo.worktreePath}`);
+  const shared = workCheckoutUser(resolveWork(`ado:${state.org}:${id}`), codeRoot);
+  if (shared !== null) fail('ASDF_EXECUTION_CONTEXT', `unfinished work ${shared} also uses ${repo.worktreePath}`);
   const branch = gitOutput(codeRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
   if (branch !== repo.branch) fail('ASDF_EXECUTION_CONTEXT', `expected branch ${repo.branch}, found ${branch}`);
   return {
@@ -160,17 +185,69 @@ export function executionContext(id: number, owner = '', requestedRepoPath?: str
   };
 }
 
+export function verifyWorkRepository(repo: WorkRepository, path: string, expectedPhysicalPath?: string): string {
+  let actual;
+  try { actual = resolveGitWorkspace(path); }
+  catch (error) { fail('ASDF_EXECUTION_CONTEXT', (error as Error).message); }
+  if ((expectedPhysicalPath !== undefined && actual.physicalPath !== expectedPhysicalPath) || !sameGitIdentity(repo.identity, actual)) {
+    fail('ASDF_EXECUTION_CONTEXT', `repository path/origin identity changed at ${path}`);
+  }
+
+  return actual.physicalPath;
+}
+
+export function verifyCheckoutSeparation(codeRoot: string): void {
+  const context = physical(contextPath(), 'ASDF_EXECUTION_CONTEXT');
+  if (inside(codeRoot, context)) fail('ASDF_EXECUTION_CONTEXT', 'checkout cannot contain the context folder');
+  for (const entry of readdirSync(context, { withFileTypes: true })) {
+    if ((/^\d+-/.test(entry.name) || entry.name === 'local') && inside(physical(join(context, entry.name), 'ASDF_EXECUTION_CONTEXT'), codeRoot)) {
+      fail('ASDF_EXECUTION_CONTEXT', 'code checkout must not overlap work artifacts');
+    }
+  }
+}
+
+export function workExecutionContext(work: WorkContext, requestedRepoPath?: string): WorkExecutionContext {
+  const current = refreshWork(work);
+  if (current.ref.kind === 'ado') {
+    const packet = executionContext(current.legacyId!, '', requestedRepoPath);
+    const actual = resolveGitWorkspace(packet.codeRoot);
+    return { workKey: current.key, ref: current.ref, legacyId: current.legacyId, cli: packet.cli,
+      repository: actual.identity, delivery: current.delivery, workspaceReadRoot: packet.workspaceReadRoot,
+      codeRoot: packet.codeRoot, artifactRoot: packet.artifactRoot, branch: packet.branch, head: packet.head,
+      checkoutMode: packet.checkoutMode, instructions: packet.instructions };
+  }
+  const repo = current.repository;
+  if (!repo?.checkout) fail('ASDF_EXECUTION_CONTEXT', 'record a real Git checkout and branch before execution');
+  const workspaceReadRoot = verifyWorkRepository(repo, repo.workspacePath, repo.workspacePhysicalPath);
+  const codeRoot = verifyWorkRepository(repo, repo.checkout.codeRoot, repo.checkout.physicalPath);
+  verifyCheckoutSeparation(codeRoot);
+  if (requestedRepoPath !== undefined && (!isAbsolute(requestedRepoPath)
+    || !samePath(physical(requestedRepoPath, 'ASDF_EXECUTION_CONTEXT'), codeRoot))) fail('ASDF_EXECUTION_CONTEXT', 'use the recorded work checkout');
+  const branch = gitOutput(codeRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const prefix = branchPrefix();
+  if (!prefix || !branch.startsWith(`${prefix}/`) || branch !== repo.checkout.branch) {
+    fail('ASDF_EXECUTION_CONTEXT', `expected recorded branch ${repo.checkout.branch} under ${prefix ?? 'user/<userName>'}/`);
+  }
+  const other = workCheckoutUser(current, codeRoot);
+  if (other !== null) fail('ASDF_EXECUTION_CONTEXT', `unfinished work ${other} also uses this checkout`);
+  return { workKey: current.key, ref: current.ref, cli: { executable: process.execPath, script: resolve(dirname(fileURLToPath(import.meta.url)), '..', 'asdf.ts') },
+    repository: repo.identity, delivery: current.delivery, workspaceReadRoot, codeRoot: resolve(repo.checkout.codeRoot),
+    artifactRoot: current.artifactRoot, branch, head: gitOutput(codeRoot, ['rev-parse', '--verify', 'HEAD']),
+    checkoutMode: samePath(codeRoot, workspaceReadRoot) ? 'source' : 'worktree', instructions: instructionFiles(codeRoot) };
+}
+
 // A recorded baseline run (passing or with known failures) for this checkout and branch, at an ancestor of HEAD.
-export function requireBaseline(context: ExecutionContext): { passed: boolean } & Record<string, unknown> {
-  const file = artifactPath(context.itemId, 'baseline.json');
+export function requireBaseline(context: ExecutionContext | WorkExecutionContext): { passed: boolean } & Record<string, unknown> {
+  const file = 'workKey' in context ? workArtifactPath(resolveWork(context.workKey), 'baseline.json') : artifactPath(context.itemId, 'baseline.json');
   if (!stat(file)) fail('ASDF_BASELINE_REQUIRED', 'run baseline in the verified codeRoot before implementation');
   let baseline;
   try { baseline = readJson(file); }
   catch (error) { fail('ASDF_BASELINE_REQUIRED', `cannot read baseline evidence: ${(error as Error).message}`); }
-  if (!Number.isInteger(baseline?.exitCode) || typeof baseline.passed !== 'boolean'
+  if (!Number.isInteger(baseline?.exitCode) || typeof baseline.passed !== 'boolean' || baseline.passed !== (baseline.exitCode === 0)
     || baseline.branch !== context.branch || baseline.codeRoot !== context.codeRoot
     || typeof baseline.buildCommand !== 'string' || !baseline.buildCommand.trim()
     || typeof baseline.head !== 'string' || !/^[0-9a-f]{40,64}$/.test(baseline.head)
+    || ('workKey' in context && context.ref.kind === 'local' && baseline.workKey !== context.workKey)
     || git(context.codeRoot, ['merge-base', '--is-ancestor', baseline.head, context.head]).code !== 0) {
     fail('ASDF_BASELINE_REQUIRED', 'record a completed baseline run for the current checkout and branch');
   }
@@ -180,14 +257,26 @@ export function requireBaseline(context: ExecutionContext): { passed: boolean } 
 export function codePath(id: number, owner: string, path: string): { path: string; instructions: InstructionFiles } {
   const context = executionContext(id, owner);
   if (getItem(id).stage === 'implementing') requireBaseline(context);
+  return checkedCodePath(context, path);
+}
+
+export function workCodePath(work: WorkContext, path: string): { path: string; instructions: InstructionFiles } {
+  if (work.ref.kind === 'ado') return codePath(refreshWork(work).legacyId!, '', path);
+  const context = workExecutionContext(work);
+  requireBaseline(context);
+  return checkedCodePath(context, path);
+}
+
+function checkedCodePath(context: ExecutionContext | WorkExecutionContext, path: string): { path: string; instructions: InstructionFiles } {
+  const label = 'workKey' in context ? context.workKey : String(context.itemId);
   const codeRoot = physical(context.codeRoot, 'ASDF_EXECUTION_CONTEXT');
   const absolute = resolve(codeRoot, path);
   if (!inside(codeRoot, absolute) && !inside(context.codeRoot, absolute)) {
-    fail('ASDF_CODE_PATH', `${path} is outside item ${id}'s worktree`);
+    fail('ASDF_CODE_PATH', `${path} is outside work ${label}'s checkout`);
   }
   const actual = physical(absolute, 'ASDF_CODE_PATH');
   if (!inside(codeRoot, actual) || relative(codeRoot, actual).split(sep).some((part) => part.toLowerCase() === '.git')) {
-    fail('ASDF_CODE_PATH', `${path} is not a code path in item ${id}'s worktree`);
+    fail('ASDF_CODE_PATH', `${path} is not a code path in work ${label}'s checkout`);
   }
   let existing = actual;
   while (!stat(existing)) existing = dirname(existing);

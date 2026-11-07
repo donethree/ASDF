@@ -18,7 +18,7 @@ function isForceFlag(token: string): boolean {
 }
 
 // Why a `git push` in one command segment is denied, or null when it is fine (or isn't a push).
-function gitPushReason(segment: string, prefix: string | null): string | null {
+function gitPushReason(segment: string, prefix: string | null, policyError?: string): string | null {
   const tokens = tokensOf(segment);
   let i = tokens.findIndex((token) => /^(.*[\\/])?git(\.exe)?$/i.test(token));
   if (i < 0) return null;
@@ -38,6 +38,7 @@ function gitPushReason(segment: string, prefix: string | null): string | null {
     }
   }
   if (i >= tokens.length || !same(tokens[i], 'push')) return null;
+  if (policyError) return `ASDF guard: branch policy is invalid; correct local.config.json/asdf.config.json before pushing (${policyError}).`;
   const positional: string[] = [];
   let explicitRepo = false;
   for (let j = i + 1; j < tokens.length; j++) {
@@ -82,7 +83,7 @@ function isNo(value: unknown): boolean {
 }
 
 // Why a tool call is denied, or null to let it run. toolArgs may be an object or a JSON string.
-export function guardDecision(toolName: string, toolArgs: unknown, prefix: string | null = null): string | null {
+export function guardDecision(toolName: string, toolArgs: unknown, prefix: string | null = null, policyError?: string): string | null {
   let args = toolArgs;
   if (typeof args === 'string') {
     try {
@@ -102,7 +103,7 @@ export function guardDecision(toolName: string, toolArgs: unknown, prefix: strin
       return 'ASDF guard: Azure DevOps is reached only through the Azure DevOps MCP server, never REST calls.';
     }
     for (const segment of command.split(/&&|\|\||[;|\r\n]/)) {
-      const reason = gitPushReason(segment, prefix);
+      const reason = gitPushReason(segment, prefix, policyError);
       if (reason) return reason;
     }
     return null;

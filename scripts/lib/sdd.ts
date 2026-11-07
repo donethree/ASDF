@@ -2,7 +2,8 @@
 // Ports of Superpowers' sdd-workspace, task-brief, review-package, task-start and task-done.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, mkdirSync, openSync, writeFileSync, writeSync } from 'node:fs';
-import { artifactPath, executionContext, requireBaseline, shellWorkingDirectory } from './execution.ts';
+import { executionContext, workExecutionContext, requireBaseline, shellWorkingDirectory } from './execution.ts';
+import { workArtifactPath, type WorkTarget } from './work.ts';
 import { fail, git, now, readLines, stamp, writeJson, type Json } from './util.ts';
 
 function resolveRef(repoPath: string, ref: string): string {
@@ -12,7 +13,11 @@ function resolveRef(repoPath: string, ref: string): string {
   return sha;
 }
 
-export function sddPath(id: number): string {
+const artifactPath = workArtifactPath;
+const execution = (work: WorkTarget, owner = '', path?: string) =>
+  typeof work === 'number' ? executionContext(work, owner, path) : workExecutionContext(work, path);
+
+export function sddPath(id: WorkTarget): string {
   const path = artifactPath(id, 'sdd');
   mkdirSync(path, { recursive: true });
   return path;
@@ -20,7 +25,7 @@ export function sddPath(id: number): string {
 
 // A task runs from its "Task N" heading to the next Task heading, the next "## " heading, or the end.
 // Headings inside ``` fences don't count, so templates in code blocks never cut a brief short.
-export function taskBrief(id: number, planPath: string, taskNumber: number): string {
+export function taskBrief(id: WorkTarget, planPath: string, taskNumber: number): string {
   planPath = artifactPath(id, planPath);
   const thisTask = new RegExp(`^#+\\s+Task\\s+${taskNumber}(\\D|$)`, 'i');
   const brief: string[] = [];
@@ -42,10 +47,16 @@ export function taskBrief(id: number, planPath: string, taskNumber: number): str
 }
 
 // The commits, file stats and diff (10 lines of context) between two refs, for a reviewer.
-export function reviewPackage(id: number, repoPath: string, base: string, head: string, owner: string): string {
-  repoPath = executionContext(id, owner, repoPath).codeRoot;
+export function reviewPackage(id: WorkTarget, repoPath: string, base: string, head: string, owner = ''): string {
+  const context = execution(id, owner, repoPath);
+  if (typeof id !== 'number') requireBaseline(context);
+  repoPath = context.codeRoot;
   const b = resolveRef(repoPath, base);
   const h = resolveRef(repoPath, head);
+  if (typeof id !== 'number' && id.ref.kind === 'local'
+    && (h !== context.head || git(repoPath, ['merge-base', '--is-ancestor', b, h]).code !== 0)) {
+    fail('ASDF_EXECUTION_CONTEXT', 'review the current local checkout HEAD from an ancestor commit');
+  }
   const range = `${b}..${h}`;
   const checked = (args: string[]) => {
     const result = git(repoPath, args);
@@ -57,49 +68,53 @@ export function reviewPackage(id: number, repoPath: string, base: string, head: 
     checked(['diff', '--no-color', '--stat', range]),
     checked(['diff', '--no-color', '-U10', range]),
   ];
+  if (typeof id !== 'number' && id.ref.kind === 'local' && execution(id, owner, repoPath).head !== h) {
+    fail('ASDF_EXECUTION_CONTEXT', 'checkout HEAD changed during review preparation');
+  }
   sddPath(id);
   const out = artifactPath(id, 'sdd', `review-${b.substring(0, 7)}..${h.substring(0, 7)}.diff`);
   writeFileSync(out, sections.map((s) => s.replace(/\n$/, '')).join('\n\n') + '\n', 'utf8');
   return out;
 }
 
-export function ledgerAdd(id: number, text: string, at?: string | Date): string {
+export function ledgerAdd(id: WorkTarget, text: string, at?: string | Date): string {
   const line = `- ${stamp(now(at))} ${text}`;
   sddPath(id);
   appendFileSync(artifactPath(id, 'sdd', 'ledger.md'), line + '\n', 'utf8');
   return line;
 }
 
-export function taskStart(id: number, planPath: string, taskNumber: number, repoPath: string, owner: string): Json {
-  const context = executionContext(id, owner, repoPath);
+export function taskStart(id: WorkTarget, planPath: string, taskNumber: number, repoPath: string, owner = ''): Json {
+  const context = execution(id, owner, repoPath);
   requireBaseline(context);
   const brief = taskBrief(id, planPath, taskNumber);
   return { brief, base: context.head, context };
 }
 
-export function runBaseline(id: number, owner: string, buildCommand: string, testCommand?: string): Json {
-  const context = executionContext(id, owner);
+export function runBaseline(id: WorkTarget, owner: string, buildCommand: string, testCommand?: string): Json {
+  const context = execution(id, owner);
   const cwd = shellWorkingDirectory(context.codeRoot);
   if (!buildCommand.trim() || (testCommand !== undefined && !testCommand.trim())) fail('ASDF_BAD_ARGUMENT', 'baseline commands must not be empty');
   const file = artifactPath(id, 'baseline.json');
   const log = artifactPath(id, 'baseline.log');
   // exitCode stays null until the run finishes, so an interrupted run is never mistaken for evidence.
-  const record = { owner, codeRoot: context.codeRoot, branch: context.branch, head: context.head,
+  const record = { owner, ...(typeof id === 'number' ? {} : { workKey: id.key }), codeRoot: context.codeRoot, branch: context.branch, head: context.head,
     buildCommand, testCommand, log, exitCode: null as number | null, passed: false, at: stamp(now()) };
   writeJson(file, record);
   const fd = openSync(log, 'w');
   let exitCode = 0;
   try {
     for (const command of [buildCommand, ...(testCommand === undefined ? [] : [testCommand])]) {
-      executionContext(id, owner, cwd);
+      execution(id, owner, cwd);
       writeSync(fd, `$ ${command}\n`);
       const result = spawnSync(command, { cwd, shell: true, stdio: ['ignore', fd, fd], windowsHide: true });
       if (result.error) writeSync(fd, `${result.error.message}\n`);
       exitCode = result.error ? 1 : (result.status ?? 1);
+      writeSync(fd, `\nExit code: ${exitCode}\n`);
       if (exitCode !== 0) break;
     }
   } finally { closeSync(fd); }
-  const after = executionContext(id, owner, cwd);
+  const after = execution(id, owner, cwd);
   if (after.head !== context.head) fail('ASDF_EXECUTION_CONTEXT', 'baseline command changed HEAD; review repository initialization before continuing');
   record.exitCode = exitCode;
   record.passed = exitCode === 0;
@@ -110,9 +125,10 @@ export function runBaseline(id: number, owner: string, buildCommand: string, tes
 
 // Runs the task's test command through the system shell. A pass is written to the ledger; so is a failure the caller
 // matches to the recorded baseline's known failures. A clean baseline leaves no known failures to match.
-export function taskDone(id: number, taskNumber: number, base: string, repoPath: string, testCommand: string, owner: string,
+export function taskDone(id: WorkTarget, taskNumber: number, base: string, repoPath: string, testCommand: string, owner: string,
   knownFailure?: string): Json {
-  const context = executionContext(id, owner, repoPath);
+  if (typeof testCommand !== 'string' || !testCommand.trim()) fail('ASDF_BAD_ARGUMENT', 'task test command must not be empty');
+  const context = execution(id, owner, repoPath);
   const baseline = requireBaseline(context);
   if (knownFailure !== undefined) {
     if (!knownFailure.trim()) fail('ASDF_BAD_ARGUMENT', '-KnownFailure must name the matching baseline failures');
@@ -120,20 +136,26 @@ export function taskDone(id: number, taskNumber: number, base: string, repoPath:
   }
   repoPath = shellWorkingDirectory(context.codeRoot);
   const b = resolveRef(repoPath, base);
+  if (typeof id !== 'number' && id.ref.kind === 'local'
+    && git(repoPath, ['merge-base', '--is-ancestor', b, context.head]).code !== 0) {
+    fail('ASDF_EXECUTION_CONTEXT', 'task completion base must be an ancestor of the current local checkout HEAD');
+  }
   sddPath(id);
   const log = artifactPath(id, 'sdd', `task-${taskNumber}-test.log`);
   const fd = openSync(log, 'w');
   let exitCode: number;
   try {
+    writeSync(fd, `$ ${testCommand}\n`);
     const result = spawnSync(testCommand, { cwd: repoPath, shell: true, stdio: ['ignore', fd, fd], windowsHide: true });
     if (result.error) writeSync(fd, `${result.error.message}\n`);
     exitCode = result.error ? 1 : (result.status ?? 1);
+    writeSync(fd, `\nExit code: ${exitCode}\n`);
   } finally {
     closeSync(fd);
   }
   let recorded = false;
   if (exitCode === 0 || knownFailure !== undefined) {
-    executionContext(id, owner, repoPath);
+    execution(id, owner, repoPath);
     const h = resolveRef(repoPath, 'HEAD');
     const outcome = exitCode === 0 ? 'pass' : `known baseline failure: ${knownFailure!.trim()}`;
     // The line format both asdf:subagent-driven-development and asdf:executing-plans resume from.

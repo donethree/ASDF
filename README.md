@@ -534,6 +534,78 @@ This is execution routing and validation, not a shell sandbox. Copilot must stil
 
 On Windows, use a drive-qualified context/worktree path for shell builds. `task-done` rejects a UNC working directory instead of letting the command shell fall back elsewhere.
 
+### Local work foundation
+
+The CLI also supports local work without an ADO work item, MCP access or
+`asdf.config.json`. This is the storage/execution foundation, not yet a
+conversational workflow controller or approval engine. The existing setup
+wizard and skills remain ADO-oriented.
+
+Use the existing context pointer (`settings-set -ContextPath "<context>"`)
+and a separate local config input:
+
+```json
+{
+  "schemaVersion": 2,
+  "userName": "jdoe",
+  "workspaces": ["C:\\src\\Payments"]
+}
+```
+
+Save it with `node "<plugin root>\scripts\asdf.ts" local-config-set -File
+"<input.json>"`; `local-config` reads the saved configuration. Every listed
+workspace must already be a Git checkout. ADO, GitHub, other Git remotes and
+originless Git checkouts are supported; ASDF does not initialize, clone or
+change remotes. Optional `worktreeRoot` uses the same short-path limit as ADO
+setup. Reading the shared branch policy does not require a configured backlog.
+ADO and local explicit `userName` values must agree; malformed/conflicting
+policy blocks pushes rather than disabling their branch restriction.
+
+Create a record with `work-new -File "<request.json>"`, where the input is:
+
+```json
+{
+  "title": "Repair payment export",
+  "profile": "bugfix",
+  "workspacePath": "C:\\src\\Payments",
+  "delivery": "local"
+}
+```
+
+The result has a stable `local:<uuid>` key and artifact folder
+`<context>\local\<uuid>\`. `work -Work "<key>"` reads it without changing it.
+Omit `workspacePath` to record a design-only idea; implementation still requires
+an explicitly selected real Git checkout. `profile` and `delivery` are optional
+(no selected profile and local delivery by default). Choosing a profile does
+not execute it or authorize bypassing its eventual approval/evidence checks.
+Local config/work files are version-2-only.
+
+After following the repository's branch/checkout procedure, use
+`checkout-record -Work "<key>" -Path "<checkout>" -Reason "<procedure>"`.
+The branch must be under `user/<userName>/`. Run `baseline -Work "<key>"
+-BuildCommand "<build>" [-TestCommand "<tests>"]` before product edits.
+`execution-context`, `code-path`, `worktree-path`, `source-fallback`, `baseline`,
+`task-brief`, `task-start`, `task-done`, `review-package` and `ledger-add` accept
+exactly one legacy `-Id <number>` or new `-Work "<key>"`; their other arguments
+are unchanged. ADO keys use `ado:<org>:<positive-number>` and retain the existing
+cross-organization ID-collision limitation. New work-aware packets carry
+`workKey`/`ref`, and `legacyId` only for actual ADO work.
+
+Commands verify the recorded Git identity, physical path and branch, reject
+shared unfinished checkouts/path escapes, and run builds/tests in that checkout,
+not the launcher. A failed recorded baseline is truthful known-failure evidence;
+`task-done -KnownFailure` must explicitly name a matching baseline failure.
+Local `source-fallback` never switches a remote branch automatically: adopt the
+source using the repository procedure and `checkout-record`. A reserved
+`worktree-path` is not a created checkout.
+
+Local delivery retains the verified/reviewed branch; it does not push, delete
+the delivered checkout or claim a PR merge. The future engine owns completion
+and review/verification evidence admission. An ADO repository may separately
+select `delivery: "pr"` without a work item; its PR metadata contains no invented
+work-item link. Actual PR operations still require real ADO MCP results,
+reviewer votes and policies. GitHub PR delivery is not implemented.
+
 ## The guard
 
 ASDF installs a `preToolUse` hook. While the plugin is enabled, it blocks these actions in every Copilot session. It checks the shell tools, and MCP tools that run processes, such as Desktop Commander's:
@@ -545,12 +617,15 @@ ASDF installs a `preToolUse` hook. While the plugin is enabled, it blocks these 
 - voting on a pull request, and bypassing branch policies.
 
 To check that it works, ask Copilot to run `echo ASDF-GUARD-SELFTEST`. It should be blocked with an `ASDF guard` reason. Git global options with separate values are parsed before checking push destinations. The guard remains a command-pattern check, not a shell sandbox; retain branch policies and tool permissions. If the guard itself fails, it lets the command through rather than block every shell command.
+An invalid configured branch policy is handled separately: pushes are denied
+with the configuration correction, while non-push tools continue normally.
 
 ## Where files go
 
 ```
 <context>\
   asdf.config.json        orgs, projects, optional MCP hints, work item types, workspaces, user name
+  local.config.json       independent local Git workspaces and branch user name (version 2)
   custom-instructions\org-<org>\project-<project>\repo-<repo>\instructions.json
                          editable before/after instructions for each workflow phase
   memory\org-<org>\project-<project>\repo-<repo>.md
@@ -569,6 +644,9 @@ To check that it works, ask Copilot to run `echo ASDF-GUARD-SELFTEST`. It should
     sdd\ledger.md         implementation progress, so a later run can resume
     session\             persistent CLI binding, current status, last complete transcript and per-run evidence
     state.json            stage, Azure DevOps ids, PR, branch and timestamps
+  local\<uuid>\
+    work.json             local identity, repository, lifecycle and separate delivery metadata (version 2)
+    item.md, hld.md, plan.md, reviews\, sdd\, ...  familiar artifacts as work produces them
 ```
 
 Nothing goes into your repos except the code changes on ASDF's branches.

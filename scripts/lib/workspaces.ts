@@ -3,6 +3,7 @@
 import { statSync } from 'node:fs';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { fail, git } from './util.ts';
+import { physical } from './localState.ts';
 
 export interface RemoteRepo {
   org: string;
@@ -72,4 +73,66 @@ export function resolveWorkspace(path: string): Workspace {
   if (!repo) fail('ASDF_WORKSPACE_INVALID', `the origin remote of workspace ${path} is not an Azure DevOps repo`);
   const full = resolve(root.trim());
   return { path: full, name: basename(full), ...repo };
+}
+
+export type GitIdentity =
+  | { provider: 'ado'; origin: string | null; org: string; project: string; name: string }
+  | { provider: 'github'; origin: string; owner: string; name: string }
+  | { provider: 'git'; origin: string }
+  | { provider: 'originless'; commonDir: string; anchorCommit: string | null };
+
+export interface GitWorkspace {
+  path: string;
+  physicalPath: string;
+  name: string;
+  identity: GitIdentity;
+}
+
+export function gitIdentityForOrigin(origin: string): Exclude<GitIdentity, { provider: 'originless' }> {
+  const ado = convertRemoteUrl(origin);
+  const github = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/]+)\/([^/?#]+?)(?:\.git)?\/?$/i.exec(origin);
+  return ado ? { provider: 'ado', origin, org: ado.org, project: ado.project, name: ado.repo }
+    : github ? { provider: 'github', origin, owner: github[1], name: github[2] }
+    : { provider: 'git', origin };
+}
+
+// Local tracking is independent of the remote provider. Missing origin is a
+// recorded identity, never permission to initialize, clone or change a remote.
+export function resolveGitWorkspace(path: string): GitWorkspace {
+  if (typeof path !== 'string' || !isAbsolute(path) || !isFolder(path)) fail('ASDF_WORKSPACE_INVALID', 'use an absolute existing Git checkout');
+  const actual = physical(path, 'ASDF_WORKSPACE_INVALID');
+  const top = git(actual, ['rev-parse', '--show-toplevel']);
+  if (top.code !== 0 || physical(top.out.trim(), 'ASDF_WORKSPACE_INVALID') !== actual) {
+    fail('ASDF_WORKSPACE_INVALID', `use the Git checkout root, not ${path}`);
+  }
+  const remotes = git(actual, ['remote']);
+  if (remotes.code !== 0) fail('ASDF_WORKSPACE_INVALID', remotes.error);
+  let identity: GitIdentity;
+  if (remotes.out.trim().split(/\r?\n/).includes('origin')) {
+    const remote = git(actual, ['remote', 'get-url', 'origin']);
+    if (remote.code !== 0 || !remote.out.trim()) fail('ASDF_WORKSPACE_INVALID', 'cannot read configured origin');
+    const origin = remote.out.trim();
+    identity = gitIdentityForOrigin(origin);
+  } else {
+    const common = git(actual, ['rev-parse', '--git-common-dir']);
+    if (common.code !== 0) fail('ASDF_WORKSPACE_INVALID', common.error);
+    const head = git(actual, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+    identity = { provider: 'originless', commonDir: physical(resolve(actual, common.out.trim()), 'ASDF_WORKSPACE_INVALID'),
+      anchorCommit: head.code === 0 ? head.out.trim() : null };
+  }
+  return { path: resolve(path), physicalPath: actual, name: basename(actual), identity };
+}
+
+export function sameGitIdentity(expected: GitIdentity, actual: GitWorkspace): boolean {
+  const observed = actual.identity;
+  if (expected.provider !== observed.provider) return false;
+  if (expected.provider === 'ado') return observed.provider === 'ado'
+    && (expected.origin === null || expected.origin === observed.origin)
+    && expected.org.toLowerCase() === observed.org.toLowerCase() && expected.project.toLowerCase() === observed.project.toLowerCase()
+    && expected.name.toLowerCase() === observed.name.toLowerCase();
+  if (expected.provider === 'github') return observed.provider === 'github' && expected.origin === observed.origin
+    && expected.owner.toLowerCase() === observed.owner.toLowerCase() && expected.name.toLowerCase() === observed.name.toLowerCase();
+  if (expected.provider === 'git') return observed.provider === 'git' && expected.origin === observed.origin;
+  return observed.provider === 'originless' && expected.commonDir === observed.commonDir
+    && (expected.anchorCommit === null || git(actual.path, ['cat-file', '-e', `${expected.anchorCommit}^{commit}`]).code === 0);
 }

@@ -119,6 +119,78 @@ paths; changes to either change `graphHash`. The compiler never reads legacy
 phase customization. Existing conversational skills remain unchanged until the
 controller/worker integration is implemented.
 
+### Provider-neutral work and local execution
+
+[`work.ts`](scripts/lib/work.ts) exports `WorkRef`, `WorkContext`,
+`LocalWorkInput`, `resolveWork(key)` and `createLocalWork(input)`. Exact keys are
+`ado:<org>:<positive-number>` and `local:<uuid>` (org/UUID canonicalized to
+lowercase). ADO resolution uses the existing numeric record and collision
+checks; local records never enter `itemPath`, numeric child arrays or ADO RPCs.
+`WorkContext` contains the reference/key, artifact root, version, title, optional
+profile, current lifecycle, repository and independent delivery. Only ADO work
+has a genuine `legacyId`. Reads do not create sidecars or rewrite legacy records.
+`resolveWorkRepository(workspacePath)` resolves an explicitly registered
+repository without assigning it or creating a checkout, so the future engine
+can bind a design-only local record using the same selection check as creation.
+
+Local identity resides in `<context>\local\<uuid>\work.json`. Record paths reject
+links; artifact paths use the shared physical-containment helpers. Creation
+reserves a unique UUID directory without overwriting another work. New-only
+local formats reject version 1. `internalWorkStore.readLocal/writeLocal` is an
+explicitly internal storage seam for the future transition owner, not another
+public lifecycle setter. The engine must admit current approvals, task/review
+evidence and journal/revision-bound updates; storage alone proves none of them.
+
+[`localConfig.ts`](scripts/lib/localConfig.ts) exports `getLocalConfig()` and
+`setLocalConfig(input)` for independent version-2 `local.config.json`, using
+the existing personal settings pointer. It validates `userName`, explicit
+existing Git workspaces (including duplicate physical aliases), and optional
+short `worktreeRoot`. It never creates a dummy ADO config or relaxes `getConfig`.
+`branchPrefix()` is the single resolver for guard, checkout and reservation
+policy. It reads the ADO username/repository subset without validating business
+backlogs; both explicit names must agree. A configured policy error denies
+pushes, including tags, while unrelated tools and unconfigured legacy behavior
+retain their prior handling. Both config-save directions reject conflicts.
+
+[`workspaces.ts`](scripts/lib/workspaces.ts) keeps strict ADO `resolveWorkspace`
+and adds `resolveGitWorkspace`, `GitIdentity` and `GitWorkspace`. Local repository
+identities record the actual origin (ADO, GitHub or another Git remote); originless
+identity pins the physical common Git directory and an existing anchor commit.
+Execution rechecks both source/checkout physical roots and identity, the recorded
+branch and all unfinished ADO/local checkout overlaps. An ADO legacy record
+whose origin was never stored reports `origin: null`; actual execution still
+verifies its recorded organization/project/repository through the legacy owner.
+
+`workExecutionContext(work, requestedRepoPath?)` returns `workKey`, `ref`,
+optional genuine `legacyId`, CLI entry, repository identity, delivery, source/
+code/artifact roots, branch, HEAD, checkout mode and normal repository instruction
+files. It has no numeric `itemId`, ADO work-item identity or retired
+`customInstructions`. Legacy numeric packets remain unchanged in this task.
+`workCodePath(work, path)` shares the existing code-path interpreter; local
+product paths always require a current baseline. Both forms of `requireBaseline`
+use the same branch/root/ancestor/exit-result check. Local baselines also bind
+`workKey`. An interrupted or HEAD-changing command is never completed evidence.
+
+SDD exports accept `WorkTarget = number | WorkContext`: `sddPath`, `taskBrief`,
+`taskStart`, `taskDone`, `reviewPackage`, `ledgerAdd`, `runBaseline`. Builds/tests
+run in verified, absolute shell cwd (drive-qualified on Windows); logs retain the
+exact command/exit code. Review packages are real Git diffs, not proof a reviewer
+ran. `recordWorkCheckout`, `reserveWorkWorktreePath`,
+`validateWorkWorktreeLocation` and `workSourceFallback` cover checkout adoption
+and location checks without fabricated IDs. Local fallback adopts the
+repository-created source with `checkout-record`; it does not infer permission
+to fetch/clone/switch from missing origin. Local worktree reservation does not
+create the checkout.
+
+Local delivery metadata distinguishes a pending result from
+`deliveryOutcome: "reviewed-local-branch"` with retained branch/commit/evidence.
+A local-format completed record needs that shape and cannot claim a PR/merge
+lifecycle. Evidence authenticity remains the engine's responsibility. A local
+work tracking record can independently contain `{mode: "pr", provider: "ado",
+repository, prId}` for genuine ADO PR delivery without work-item links.
+No GitHub PR adapter, approval/observation transport, close-out transition,
+worker/controller integration or setup menus are implemented by these foundations.
+
 ### Live interactive continuation
 
 [`live-continuation`](skills/live-continuation/SKILL.md) drives the originating
@@ -602,6 +674,23 @@ node "<plugin root>/scripts/asdf.ts" <command> -Name value ...
 - **JSON input** goes in a file. `-File <path>` is the JSON input of `config-set`, `item-set` and `signals`.
 - **It never prompts.** A missing parameter is `ASDF_MISSING_ARGUMENT`, because an unattended run has nobody to answer a prompt. Parameter names are case-insensitive. An unknown parameter, or a value that should be a whole number and isn't, is `ASDF_BAD_ARGUMENT`.
 - **One table.** The command table in [`cli.ts`](scripts/lib/cli.ts) gives each command's parameters and the library function it calls, so a new command or parameter is one entry there.
+
+`execution-context`, `code-path`, `baseline`, `checkout-record`, `worktree-path`,
+`source-fallback`, `task-brief`, `task-start`, `task-done`, `review-package` and
+`ledger-add` accept exactly one `-Id <positive-number>` or `-Work <key>`.
+Duplicate/mixed/missing selectors fail before any command executes. Tables
+below retain the legacy `-Id` spelling; all other flags retain their meaning.
+`work -Work <key>` reads a provider-neutral record; `work-new -File <input>`
+creates local identity only. `local-config` reads the independent config and
+`local-config-set -File <input>` saves it. See the
+[local work foundation](README.md#local-work-foundation) for their input forms.
+
+| Command | Parameters | Result |
+|---|---|---|
+| `work` | `-Work <key>` | Read-only provider-neutral work context. |
+| `work-new` | `-File <input>` | A new local work record; no lifecycle advancement. |
+| `local-config` | None | Read-only independent local config. |
+| `local-config-set` | `-File <input>` | Validated version-2 local configuration. |
 
 | Command | Function | What it does |
 |---|---|---|
