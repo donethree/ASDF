@@ -1,9 +1,10 @@
 // Real local Git execution keeps identity, paths, branch policy and truthful baseline/review evidence.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join, parse } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, parse } from 'node:path';
 import { it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { getItem, newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
 import { setSettings } from '../scripts/lib/settings.ts';
 import { CLI, git, newContext, newFolder, newItemWorktree, newRepoWithTwoCommits, REPO } from './helpers.ts';
@@ -39,6 +40,163 @@ function cli(...args: string[]) {
   });
   return { code: result.status, json: JSON.parse(result.stdout) };
 }
+
+// Native debugger boundaries let the child fail or stop with real filesystem
+// operations, without mocking storage or adding fault hooks to production.
+function createAtStorageBoundary(mode: 'failure' | 'interruption' | 'collision' | 'empty-collision') {
+  const url = (name: string) => JSON.stringify(pathToFileURL(join(REPO, 'scripts', 'lib', `${name}.ts`)).href);
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { Session } from 'node:inspector';
+    import { mkdirSync, writeFileSync, writeSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { atomicJson } from ${url('localState')};
+    import { createLocalWork } from ${url('work')};
+    import { contextPath } from ${url('settings')};
+    const emit = value => writeSync(1, JSON.stringify(value) + '\\n');
+    const session = new Session();
+    session.connect();
+    const post = (method, params = {}) => new Promise((resolve, reject) =>
+      session.post(method, params, (error, result) => error ? reject(error) : resolve(result)));
+    await post('Debugger.enable');
+    globalThis.storageBoundary = atomicJson;
+    const { result: { objectId } } = await post('Runtime.evaluate', { expression: 'globalThis.storageBoundary' });
+    await post('Debugger.setBreakpointOnFunctionCall', { objectId });
+    let injected = false;
+    session.on('Debugger.paused', ({ params }) => {
+      session.post('Debugger.evaluateOnCallFrame', {
+        callFrameId: params.callFrames[0].callFrameId, expression: 'JSON.stringify({ path, value })',
+      }, (error, result) => {
+        if (error) throw error;
+        const { path, value } = JSON.parse(result.result.value);
+        if (injected || !path.endsWith('work.json')) return;
+        injected = true;
+        const canonical = join(contextPath(), 'local', value.ref.uuid);
+        const prior = { ...value, title: 'Existing user record' };
+        emit({ boundary: path, canonical, key: value.key, prior });
+        if (${JSON.stringify(mode)} === 'interruption') process.exit(86);
+        if (${JSON.stringify(mode)} === 'failure') mkdirSync(path);
+        else {
+          mkdirSync(canonical, { recursive: true });
+          if (${JSON.stringify(mode)} === 'collision')
+            writeFileSync(join(canonical, 'work.json'), JSON.stringify(prior) + '\\n');
+        }
+      });
+      session.post('Debugger.resume');
+    });
+    try { emit({ work: createLocalWork({ title: 'New local request' }) }); }
+    catch (error) { emit({ error: error.code, message: error.message }); process.exitCode = 1; }
+    finally { session.disconnect(); }
+  `], { cwd: REPO, env: process.env, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(result.error, undefined, result.stderr);
+  const messages = result.stdout.trim().split('\n').map(line => JSON.parse(line));
+  const boundary = messages.find(message => message.boundary);
+  assert.ok(boundary, result.stderr);
+  return { code: result.status, boundary, outcome: messages.at(-1) };
+}
+
+for (const mode of ['failure', 'interruption'] as const) {
+  it(`keeps numeric ADO execution usable after local creation ${mode}`, async () => {
+    const a = await api();
+    const ctx = newContext();
+    newItem({ org: 'contoso', project: 'Storage', id: 303, kind: 'parent', type: 'User Story', title: 'Ordinary execution' });
+    const old = newItemWorktree(ctx, 303);
+    assert.equal(cli('execution-context', '-Id', '303').code, 0);
+    const child = createAtStorageBoundary(mode);
+    assert.equal(child.code, mode === 'interruption' ? 86 : 1);
+    if (mode === 'failure') assert.match(child.outcome.error, /^(EPERM|EACCES|EISDIR|ENOTEMPTY|EEXIST)$/);
+    const packet = cli('execution-context', '-Id', '303');
+    assert.equal(packet.code, 0, JSON.stringify(packet.json));
+    assert.equal(packet.json.codeRoot, old.repo);
+    assert.deepEqual(a.localWorks(), []);
+    assert.deepEqual(readdirSync(join(ctx.context, 'local')), []);
+    if (mode === 'interruption') assert.ok(existsSync(dirname(child.boundary.boundary)), 'interrupted staging remains outside inventory');
+    assert.equal(cli('baseline', '-Id', '303', '-BuildCommand', 'echo still usable').code, 0);
+    assert.equal(cli('code-path', '-Id', '303', '-Path', 'a.txt').code, 0);
+  });
+}
+
+it('publishes complete local records without overwriting a colliding existing record', async () => {
+  const a = await api();
+  newContext();
+  const child = createAtStorageBoundary('collision');
+  assert.equal(child.code, 0, JSON.stringify(child.outcome));
+  assert.notEqual(child.outcome.work.key, child.boundary.key);
+  const file = join(child.boundary.canonical, 'work.json');
+  assert.equal(readFileSync(file, 'utf8'), JSON.stringify(child.boundary.prior) + '\n');
+  assert.equal(a.resolveWork(child.boundary.key).title, 'Existing user record');
+  assert.equal(a.resolveWork(child.outcome.work.key).title, 'New local request');
+  assert.equal(a.localWorks().length, 2);
+  assert.equal(JSON.parse(readFileSync(join(child.outcome.work.artifactRoot, 'work.json'), 'utf8')).schemaVersion, 2);
+});
+
+it('preserves an empty canonical UUID collision and diagnoses its unfinished reservation', async () => {
+  const a = await api();
+  newContext();
+  const child = createAtStorageBoundary('empty-collision');
+  assert.equal(child.code, 0, JSON.stringify(child.outcome));
+  assert.notEqual(child.outcome.work.key, child.boundary.key);
+  assert.deepEqual(readdirSync(child.boundary.canonical), []);
+  assert.throws(() => a.workCheckouts(), (error: any) => {
+    assert.equal(error.code, 'ASDF_WORK_NOT_FOUND');
+    assert.ok(error.message.includes(join(child.boundary.canonical, 'work.json')));
+    assert.match(error.message, /restore|backup/i);
+    assert.match(error.message, /reservation|checkout/i);
+    return true;
+  });
+  assert.ok(existsSync(child.boundary.canonical));
+});
+
+it('diagnoses missing and corrupt canonical local records without hiding them from numeric execution', async () => {
+  const a = await api();
+  const ctx = newContext();
+  newItem({ org: 'contoso', project: 'Storage', id: 304, kind: 'parent', type: 'User Story', title: 'Corruption check' });
+  newItemWorktree(ctx, 304);
+  const work = a.createLocalWork({ title: 'Canonical reservation' });
+  const file = join(work.artifactRoot, 'work.json');
+  const original = readFileSync(file, 'utf8');
+  for (const [content, code] of [
+    [null, 'ASDF_WORK_NOT_FOUND'], ['{', 'ASDF_WORK_INVALID'],
+    [JSON.stringify({ ...JSON.parse(original), schemaVersion: 1 }), 'ASDF_WORK_INVALID'],
+  ] as const) {
+    if (content === null) rmSync(file);
+    else writeFileSync(file, content);
+    const packet = cli('execution-context', '-Id', '304');
+    assert.equal(packet.code, 1);
+    assert.equal(packet.json.error, code);
+    assert.ok(packet.json.message.includes(file), packet.json.message);
+    assert.match(packet.json.message, /restore|backup/i);
+    assert.match(packet.json.message, /reservation|checkout/i);
+    assert.ok(existsSync(work.artifactRoot));
+    if (content !== null) assert.equal(readFileSync(file, 'utf8'), content);
+    writeFileSync(file, original);
+    assert.equal(cli('execution-context', '-Id', '304').code, 0);
+  }
+  const malformed = join(ctx.context, 'local', 'unfinished-user-entry');
+  mkdirSync(malformed);
+  writeFileSync(join(malformed, 'notes.txt'), 'User data');
+  const packet = cli('execution-context', '-Id', '304');
+  assert.equal(packet.json.error, 'ASDF_WORK_REFERENCE');
+  assert.ok(packet.json.message.includes(malformed), packet.json.message);
+  assert.match(packet.json.message, /move|restore/i);
+  assert.equal(readFileSync(join(malformed, 'notes.txt'), 'utf8'), 'User data');
+});
+
+it('diagnoses escaped canonical records before numeric execution without modifying the linked target', async () => {
+  const a = await api();
+  const ctx = newContext();
+  newItem({ org: 'contoso', project: 'Storage', id: 305, kind: 'parent', type: 'User Story', title: 'Escape check' });
+  newItemWorktree(ctx, 305);
+  const work = a.createLocalWork({ title: 'Escaped reservation' });
+  const moved = join(newFolder('escaped-canonical'), 'record');
+  renameSync(work.artifactRoot, moved);
+  const before = readFileSync(join(moved, 'work.json'), 'utf8');
+  symlinkSync(moved, work.artifactRoot, process.platform === 'win32' ? 'junction' : 'dir');
+  const packet = cli('execution-context', '-Id', '305');
+  assert.equal(packet.json.error, 'ASDF_ARTIFACT_PATH');
+  assert.ok(packet.json.message.includes(work.artifactRoot), packet.json.message);
+  assert.match(packet.json.message, /restore|link/i);
+  assert.equal(readFileSync(join(moved, 'work.json'), 'utf8'), before);
+});
 
 it('creates and resolves v2 local work without numeric IDs or ADO configuration', async () => {
   const { a, work, context } = await fixture();

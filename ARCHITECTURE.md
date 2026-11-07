@@ -135,7 +135,12 @@ can bind a design-only local record using the same selection check as creation.
 
 Local identity resides in `<context>\local\<uuid>\work.json`. Record paths reject
 links; artifact paths use the shared physical-containment helpers. Creation
-reserves a unique UUID directory without overwriting another work. New-only
+stages a complete record under the checked sibling `<context>\.local-work-pending`
+and atomically renames its directory into the canonical UUID inventory under
+the settings guard, without overwriting an existing collision. Interrupted
+staging stays outside that inventory. Missing, malformed or linked canonical
+entries still fail closed with the affected path and manual recovery guidance;
+existing entries and linked targets are never removed. New-only
 local formats reject version 1. `internalWorkStore.readLocal/writeLocal` is an
 explicitly internal storage seam for the future transition owner, not another
 public lifecycle setter. The engine must admit current approvals, task/review

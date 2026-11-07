@@ -1,15 +1,15 @@
 // Work identity/storage only. The engine owns lifecycle transitions; this
 // module creates/resolves records and exposes an internal persistence seam.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { artifactPath } from './artifacts.ts';
 import { getItem, getItems, STAGES } from './items.ts';
 import { getLocalConfig, validateGitIdentity } from './localConfig.ts';
 import { atomicJson, inside, physical, stat, withDirectoryGuard } from './localState.ts';
 import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
 import { adoWorkspaceRecords, branchPrefix, contextPath, validateContextPath, withSettingsGuard } from './settings.ts';
-import { fail, isObject, same } from './util.ts';
+import { AsdfError, fail, isObject, same } from './util.ts';
 import { resolveGitWorkspace, sameGitIdentity, type GitIdentity } from './workspaces.ts';
 import type { ProfileId } from './workflowTypes.ts';
 
@@ -79,6 +79,16 @@ export function parseWorkRef(key: string): WorkRef {
   fail('ASDF_WORK_REFERENCE', 'use ado:<org>:<positive-number> or local:<uuid>');
 }
 
+function checkLocalPath(path: string, context: string): void {
+  if (stat(path)?.isSymbolicLink() || !inside(context, physical(path, 'ASDF_ARTIFACT_PATH'))) {
+    fail('ASDF_ARTIFACT_PATH', `local work path ${path} must be inside ${context} without links; restore the original unlinked path without modifying the linked target`);
+  }
+}
+
+function localRecordRecovery(file: string): string {
+  return `Restore the complete record at ${file} from a backup. If abandoning this entry, first confirm it has no checkout reservation or retained work, then manually move ${dirname(file)} outside ${dirname(dirname(file))}; ASDF has not removed it`;
+}
+
 function localRoot(key: string): string {
   const ref = parseWorkRef(key);
   if (ref.kind !== 'local') fail('ASDF_WORK_REFERENCE', 'a local record needs a local key');
@@ -86,9 +96,7 @@ function localRoot(key: string): string {
   const root = join(context, 'local', ref.uuid);
   // Record paths are not aliases: a link to another work must never route writes.
   for (const path of [join(context, 'local'), root, join(root, 'work.json')]) {
-    if (stat(path)?.isSymbolicLink() || !inside(context, physical(path, 'ASDF_ARTIFACT_PATH'))) {
-      fail('ASDF_ARTIFACT_PATH', 'local work records must be inside the context without directory/file links');
-    }
+    checkLocalPath(path, context);
   }
   return root;
 }
@@ -156,11 +164,15 @@ function validateLocal(input: unknown, key: string): LocalWorkRecord {
 
 function readLocal(key: string): LocalWorkRecord {
   const file = join(localRoot(key), 'work.json');
-  if (!stat(file)) fail('ASDF_WORK_NOT_FOUND', key);
+  if (!stat(file)) fail('ASDF_WORK_NOT_FOUND', `missing canonical local record ${file}. ${localRecordRecovery(file)}`);
   let input: unknown;
   try { input = JSON.parse(readFileSync(file, 'utf8')); }
-  catch { fail('ASDF_WORK_INVALID', `cannot read ${file}`); }
-  return validateLocal(input, key);
+  catch (error) { fail('ASDF_WORK_INVALID', `cannot read canonical local record ${file}: ${(error as Error).message}. ${localRecordRecovery(file)}`); }
+  try { return validateLocal(input, key); }
+  catch (error) {
+    if (!(error instanceof AsdfError)) throw error;
+    fail(error.code, `invalid canonical local record ${file}: ${error.message}. ${localRecordRecovery(file)}`);
+  }
 }
 
 function localContext(record: LocalWorkRecord): WorkContext {
@@ -226,13 +238,31 @@ export function createLocalWork(input: LocalWorkInput): WorkContext {
       const uuid = randomUUID();
       const key = `local:${uuid}`;
       const root = localRoot(key);
-      mkdirSync(join(root, '..'), { recursive: true });
-      try { mkdirSync(root); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue; throw error; }
+      if (stat(root)) continue;
       const record: LocalWorkRecord = { schemaVersion: 2, key, ref: { kind: 'local', uuid }, title: input.title.trim(),
         profile: input.profile ?? null, repository, delivery, lifecycle: { stage: 'tracked', resumeStage: null }, createdAt: new Date().toISOString() };
-      atomicJson(join(root, 'work.json'), record);
-      return localContext(record);
+      validateLocal(record, key);
+      mkdirSync(dirname(root), { recursive: true });
+      // A stopped process may leave staging behind, but never a canonical
+      // reservation. Sibling directories keep publication on one filesystem.
+      const context = dirname(dirname(root));
+      const pending = join(context, '.local-work-pending');
+      checkLocalPath(pending, context);
+      mkdirSync(pending, { recursive: true });
+      const staged = mkdtempSync(join(pending, 'work-'));
+      try {
+        atomicJson(join(staged, 'work.json'), record);
+        // The settings guard serializes creators; also preserve entries
+        // introduced externally, including empty directories rename can replace.
+        if (stat(localRoot(key))) continue;
+        try { renameSync(staged, root); }
+        catch (error) {
+          if (['EEXIST', 'ENOTEMPTY', 'EACCES', 'EPERM'].includes(String((error as NodeJS.ErrnoException).code))
+            && stat(localRoot(key))) continue;
+          throw error;
+        }
+        return localContext(record);
+      } finally { rmSync(staged, { recursive: true, force: true }); }
     }
     fail('ASDF_WORK_COLLISION', 'could not reserve a unique local work folder');
   });
@@ -247,11 +277,21 @@ export function refreshWork(work: WorkContext): WorkContext {
 }
 
 export function localWorks(): WorkContext[] {
-  const folder = join(physical(validateContextPath(contextPath()), 'ASDF_ARTIFACT_PATH'), 'local');
+  const context = physical(validateContextPath(contextPath()), 'ASDF_ARTIFACT_PATH');
+  const folder = join(context, 'local');
   if (!stat(folder)) return [];
-  if (stat(folder)?.isSymbolicLink()) fail('ASDF_ARTIFACT_PATH', 'local work folder is a link');
+  checkLocalPath(folder, context);
   return readdirSync(folder, { withFileTypes: true }).filter(e => e.isDirectory() || e.isSymbolicLink())
-    .map(e => resolveWork(`local:${e.name}`));
+    .map(e => {
+      const key = `local:${e.name}`;
+      try { parseWorkRef(key); }
+      catch (error) {
+        if (!(error instanceof AsdfError) || error.code !== 'ASDF_WORK_REFERENCE') throw error;
+        const file = join(folder, e.name, 'work.json');
+        fail(error.code, `malformed canonical local directory ${join(folder, e.name)}; its name must be the work UUID. ${localRecordRecovery(file)}`);
+      }
+      return resolveWork(key);
+    });
 }
 
 // Shared checkout inventory keeps local keys out of every numeric item API.

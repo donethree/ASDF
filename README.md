@@ -541,6 +541,15 @@ The CLI also supports local work without an ADO work item, MCP access or
 conversational workflow controller or approval engine. The existing setup
 wizard and skills remain ADO-oriented.
 
+Local identity is stored at `<context>\local\<uuid>\work.json`. Creation writes
+a complete version-2 record under `<context>\.local-work-pending` before
+atomically publishing its UUID directory. Interrupted staging is not a work
+record and does not block existing ADO or local execution. Broken canonical
+records still block checkout inventory: the diagnostic names the path to
+restore from backup. Only after confirming an entry has no checkout reservation
+or retained work should you manually move an abandoned entry outside
+`<context>\local`. ASDF never removes existing entries or repairs link targets.
+
 Use the existing context pointer (`settings-set -ContextPath "<context>"`)
 and a separate local config input:
 
