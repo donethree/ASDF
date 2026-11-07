@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "nfr-requirements", "phase": "design", "dependsOn": ["contract-requirements"],
+  "consumes": [{ "id": "scope", "type": "scope", "requirement": "required" }, { "id": "analysis", "type": "analysis", "requirement": "required" }],
+  "produces": [{ "id": "nfr-requirements", "type": "requirements", "path": "nfr-requirements.md" }],
+  "worker": { "agent": "asdf:brainstorming", "skills": ["asdf:brainstorming"], "instructionsFiles": ["skills/brainstorming/SKILL.md"], "behavior": "feature", "boundaries": ["Record affected quality properties and source-backed targets; never invent performance or security targets."] },
+  "sensors": [{ "id": "artifact-shape", "mode": "advisory" }, { "id": "claim-sources", "mode": "advisory" }],
+  "applicability": { "op": "all", "predicates": [{ "op": "fact", "fact": "fullDesign", "equals": true }, { "op": "fact", "fact": "nfrAffected", "equals": true }] }, "approval": "none"
+}

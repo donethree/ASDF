@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "planning", "phase": "planning", "dependsOn": ["design-approval"],
+  "consumes": [{ "id": "hld", "type": "design", "requirement": "required" }, { "id": "design-approval", "type": "approval", "requirement": "required" }, { "id": "scope", "type": "scope", "requirement": "required" }],
+  "produces": [{ "id": "plan", "type": "plan", "path": "plan.md" }],
+  "worker": { "agent": "asdf:writing-plans", "skills": ["asdf:writing-plans"], "instructionsFiles": ["skills/writing-plans/SKILL.md"], "behavior": "feature", "boundaries": ["Create implementation tasks from the approved design automatically; do not add a separate plan approval."] },
+  "sensors": [{ "id": "approval-boundary", "mode": "blocking" }, { "id": "traceability", "mode": "advisory" }],
+  "applicability": { "op": "fact", "fact": "fullDesign", "equals": true }, "approval": "none"
+}

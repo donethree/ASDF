@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "id": "refactor",
+  "detail": "focused",
+  "stages": ["intake", "breakdown", "investigation", "requirements", "contract-requirements", "nfr-requirements", "contract-design", "nfr-design", "hld-synthesis", "design-review", "design-approval", "planning", "checkout", "implementation", "verification", "self-review", "delivery", "pr-review", "merge", "close-out"],
+  "stageBoundaries": {
+    "investigation": ["Inspect callers and characterize observable behavior and invariants before changes."],
+    "requirements": ["Record the behavior-preservation contract and compatibility obligations."],
+    "hld-synthesis": ["Design incremental structural changes that preserve the agreed behavior."],
+    "implementation": ["Preserve characterized behavior; use TDD for introduced or corrected behavior, never manufacture a failing test."]
+  },
+  "domainChecks": { "investigation": ["behavior-preservation"], "implementation": ["behavior-preservation"], "verification": ["behavior-preservation"] }
+}

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "id": "bugfix",
+  "detail": "focused",
+  "stages": ["intake", "breakdown", "investigation", "requirements", "contract-requirements", "nfr-requirements", "contract-design", "nfr-design", "hld-synthesis", "design-review", "design-approval", "planning", "checkout", "implementation", "verification", "self-review", "delivery", "pr-review", "merge", "close-out"],
+  "stageBoundaries": {
+    "investigation": ["Reproduce and isolate the defect; record alternative evidence if reproduction is unavailable."],
+    "requirements": ["Record expected behavior, unchanged behavior and recurrence criteria."],
+    "hld-synthesis": ["Design the focused repair from root-cause evidence, not unrelated feature scope."],
+    "implementation": ["Use regression-first repair and review adjacent affected paths."]
+  },
+  "domainChecks": { "investigation": ["regression"], "implementation": ["regression"], "verification": ["regression"] }
+}

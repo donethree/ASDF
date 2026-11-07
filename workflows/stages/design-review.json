@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "design-review", "phase": "design", "dependsOn": ["hld-synthesis"],
+  "consumes": [{ "id": "hld", "type": "design", "requirement": "required" }, { "id": "scope", "type": "scope", "requirement": "required" }, { "id": "analysis", "type": "analysis", "requirement": "required" }],
+  "produces": [{ "id": "design-review", "type": "review", "path": "design-review.md" }],
+  "worker": { "agent": "asdf:brainstorming", "skills": ["asdf:brainstorming"], "instructionsFiles": ["skills/brainstorming/builder-check-prompt.md", "skills/brainstorming/code-check-prompt.md"], "behavior": "feature", "boundaries": ["Perform independent builder and code-grounding review only; never impersonate the design approver."] },
+  "sensors": [{ "id": "independent-design-review", "mode": "blocking" }, { "id": "claim-sources", "mode": "advisory" }, { "id": "upstream-coverage", "mode": "advisory" }],
+  "applicability": { "op": "fact", "fact": "fullDesign", "equals": true }, "approval": "none"
+}

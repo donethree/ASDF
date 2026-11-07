@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "delivery", "phase": "delivery", "dependsOn": ["self-review"],
+  "consumes": [{ "id": "implementation", "type": "implementation", "requirement": "required" }, { "id": "verification", "type": "verification", "requirement": "required" }, { "id": "self-review", "type": "review", "requirement": "required" }],
+  "produces": [{ "id": "delivery", "type": "delivery", "path": "delivery.json" }],
+  "worker": { "agent": "asdf:finishing-a-development-branch", "skills": ["asdf:finishing-a-development-branch"], "instructionsFiles": ["skills/finishing-a-development-branch/SKILL.md"], "behavior": "feature", "boundaries": ["Prepare only the selected PR or reviewed local-branch delivery; local delivery never claims a PR, push or merge."] },
+  "sensors": [{ "id": "verification-floor", "mode": "blocking" }, { "id": "whole-change-review", "mode": "blocking" }],
+  "applicability": { "op": "always" }, "approval": "none"
+}

@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "verification", "phase": "review", "dependsOn": ["implementation"],
+  "consumes": [{ "id": "scope", "type": "scope", "requirement": "required" }, { "id": "implementation", "type": "implementation", "requirement": "required" }, { "id": "checkout", "type": "checkout", "requirement": "required" }],
+  "produces": [{ "id": "verification", "type": "verification", "path": "verification.json" }],
+  "worker": { "agent": "asdf:verification-before-completion", "skills": ["asdf:verification-before-completion"], "instructionsFiles": ["skills/verification-before-completion/SKILL.md"], "behavior": "feature", "boundaries": ["Run final build, full suite and required repository checks; a focused test does not satisfy the final verification floor."] },
+  "sensors": [{ "id": "verification-floor", "mode": "blocking" }, { "id": "traceability", "mode": "advisory" }],
+  "applicability": { "op": "always" }, "approval": "none"
+}

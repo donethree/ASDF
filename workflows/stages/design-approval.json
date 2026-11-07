@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "design-approval", "phase": "design", "dependsOn": ["design-review"],
+  "consumes": [{ "id": "hld", "type": "design", "requirement": "required" }, { "id": "design-review", "type": "review", "requirement": "required" }],
+  "produces": [{ "id": "design-approval", "type": "approval", "path": "design-approval.json" }],
+  "worker": { "agent": "asdf:brainstorming", "skills": ["asdf:brainstorming"], "instructionsFiles": ["skills/brainstorming/SKILL.md"], "behavior": "feature", "boundaries": ["Present the complete current design for the person's decision; the worker cannot approve on their behalf."] },
+  "sensors": [{ "id": "approval-boundary", "mode": "blocking" }],
+  "applicability": { "op": "fact", "fact": "fullDesign", "equals": true }, "approval": "design"
+}

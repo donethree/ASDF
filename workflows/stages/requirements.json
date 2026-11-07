@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "requirements", "phase": "design", "dependsOn": ["investigation"],
+  "consumes": [{ "id": "request", "type": "request", "requirement": "required" }, { "id": "analysis", "type": "analysis", "requirement": "required" }],
+  "produces": [{ "id": "scope", "type": "scope", "path": "item.md" }],
+  "worker": { "agent": "asdf:brainstorming", "skills": ["asdf:brainstorming"], "instructionsFiles": ["skills/brainstorming/SKILL.md"], "behavior": "feature", "boundaries": ["Record requirements, acceptance criteria and applicability reasons; do not synthesize or approve a design here."] },
+  "sensors": [{ "id": "artifact-shape", "mode": "advisory" }, { "id": "upstream-coverage", "mode": "advisory" }],
+  "applicability": { "op": "always" }, "approval": "none"
+}

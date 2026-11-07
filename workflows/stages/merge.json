@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "merge", "phase": "delivery", "dependsOn": ["pr-review"],
+  "consumes": [{ "id": "delivery", "type": "delivery", "requirement": "required" }, { "id": "pr-review", "type": "review", "requirement": "required" }],
+  "produces": [{ "id": "merge", "type": "delivery", "path": "merge.json" }],
+  "worker": { "agent": "asdf:finishing-a-development-branch", "skills": ["asdf:finishing-a-development-branch"], "instructionsFiles": ["skills/finishing-a-development-branch/SKILL.md"], "behavior": "feature", "boundaries": ["Merge only when the actual selected PR meets reviewer, build and repository policy; record the real result."] },
+  "sensors": [{ "id": "pr-policy", "mode": "blocking" }],
+  "applicability": { "op": "fact", "fact": "prDelivery", "equals": true }, "approval": "none"
+}

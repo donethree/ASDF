@@ -626,6 +626,17 @@ Use `asdf.ts memory-path -Org <org> -Project <project> -Repo <repo>` for the enc
 
 MIT, the same license as Superpowers. See [LICENSE](LICENSE), which also keeps Superpowers' copyright notice.
 
+## Declarative workflow definitions
+
+The library compiler in `scripts/lib/profiles.ts` prepares deterministic plans
+from `workflows/profiles/` and `workflows/stages/`. It supports exactly Feature,
+Bugfix, Refactor and Express, with explicit version-2 custom harness replacements.
+This is not yet connected to conversational execution: compiling a plan does
+not run skills, approve a design, prove eligibility, perform checks or deliver
+code. Existing commands and skills retain their current behavior. See
+[Declarative workflow compiler](ARCHITECTURE.md#declarative-workflow-compiler)
+for the library contract and customization boundaries.
+
 ## Credits
 
 ASDF is heavily based on two projects, and we're grateful to both.

@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "pr-review", "phase": "delivery", "dependsOn": ["delivery"],
+  "consumes": [{ "id": "delivery", "type": "delivery", "requirement": "required" }],
+  "produces": [{ "id": "pr-review", "type": "review", "path": "pr-review.json" }],
+  "worker": { "agent": "asdf:receiving-code-review", "skills": ["asdf:receiving-code-review"], "instructionsFiles": ["skills/receiving-code-review/SKILL.md"], "behavior": "feature", "boundaries": ["Observe real PR votes and policies, repair feedback and await actual human PR review; never vote for the person."] },
+  "sensors": [{ "id": "pr-policy", "mode": "blocking" }],
+  "applicability": { "op": "fact", "fact": "prDelivery", "equals": true }, "approval": "pr"
+}

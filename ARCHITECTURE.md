@@ -51,6 +51,61 @@ Five constraints shape the design:
 
 ## The flow
 
+### Declarative workflow compiler
+
+The compiler library is preparation for the new workflow engine, not a second
+execution loop. It does not load host skills, run checks, create approvals,
+write runtime state or perform delivery.
+
+| Module | Role |
+|---|---|
+| [workflowTypes.ts](scripts/lib/workflowTypes.ts) | Strict version-2 profile, stage, predicate, binding and compiled-plan contracts. |
+| [profiles.ts](scripts/lib/profiles.ts) | `compilePlan(profile, options)` selects the approved route, validates artifact dependencies and produces a deterministic content-bound snapshot. |
+| [harness.ts](scripts/lib/harness.ts) | `resolveHarness(selection, root)` validates explicit manifests, replacements, authorized physical file paths and source provenance. |
+
+Definitions live in `workflows/profiles/` (exactly `feature`, `bugfix`,
+`refactor`, `express`) and `workflows/stages/`. The default full routes require
+design review, one design approval and planning. Only explicitly qualifying
+Bugfix/Refactor small work, and eligible Express, omit those stages. Express
+never acquires HLD/plan inputs or another approval ceremony. PR review/merge
+exist only for PR delivery.
+
+Compile options carry recorded boolean facts with evidence references.
+Applicability uses only the closed `always`, `never`, `fact`, `all`, `any`,
+`not` predicates: absent facts remain conditional, not a fabricated skip.
+The compiled eligibility policy always requires runtime evidence before
+product edits; compilation is not implementation authorization or proof that
+any check ran.
+
+A selected version-2 manifest extends `asdf`, with `stageOverrides` and four
+allowed `profileOverrides` keys. Each replacement uses `mode: "replace"`,
+an optional exact `agent`, ordered `skills`, `instructionsFile`, `sensors`,
+`dependsOn`, `consumes` and `produces`. Sensor names default to advisory;
+`{ "id": "...", "mode": "blocking" }` explicitly strengthens a check. Mandatory
+checks and approval contracts cannot be removed. Supplemental output changes
+require replacing all consumers at the same precedence and validating inputs.
+Profile entries may declare `detail`, `stageOverrides` and `addedStages` using
+the full stage schema. Added IDs use the manifest's namespace. Their declared
+phase connects completion to the applicable design, checkout, verification,
+self-review or close-out boundary, so added work cannot trail completed delivery.
+
+Precedence is built-in, selected harness, then explicit work-specific selection.
+Multiple replacements at one precedence fail. Custom named agents/skills/checks
+need an explicit capability registry; readable registry files must name their
+own authorized absolute root. Shipped `asdf:<skill>` references resolve to
+instruction files in the plugin, not to an assumed installed host agent.
+All bindings record `execution: "not-executed"`.
+
+Manifest/instruction/capability/external paths are relative to their declared
+absolute root and checked physically, including links. Output paths are safe
+relative artifact paths; the future engine must enforce containment at actual
+write time. Required inputs need a selected producer or a readable explicitly
+supplied external artifact. Optional and unresolved conditional inputs retain
+their distinct contracts. Plans pin definition/instruction hashes and resolved
+paths; changes to either change `graphHash`. The compiler never reads legacy
+phase customization. Existing conversational skills remain unchanged until the
+controller/worker integration is implemented.
+
 ### Live interactive continuation
 
 [`live-continuation`](skills/live-continuation/SKILL.md) drives the originating

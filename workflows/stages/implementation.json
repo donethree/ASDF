@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2, "id": "implementation", "phase": "implementation", "dependsOn": ["checkout"],
+  "consumes": [
+    { "id": "scope", "type": "scope", "requirement": "required" }, { "id": "analysis", "type": "analysis", "requirement": "required" }, { "id": "checkout", "type": "checkout", "requirement": "required" },
+    { "id": "hld", "type": "design", "requirement": "conditional", "when": { "op": "fact", "fact": "fullDesign", "equals": true } },
+    { "id": "plan", "type": "plan", "requirement": "conditional", "when": { "op": "fact", "fact": "fullDesign", "equals": true } },
+    { "id": "design-approval", "type": "approval", "requirement": "conditional", "when": { "op": "fact", "fact": "fullDesign", "equals": true } }
+  ],
+  "produces": [{ "id": "implementation", "type": "implementation", "path": "implementation.json" }],
+  "worker": { "agent": "asdf:executing-plans", "skills": ["asdf:executing-plans", "asdf:test-driven-development"], "instructionsFiles": ["skills/executing-plans/SKILL.md"], "behavior": "feature", "boundaries": ["Implement only the selected stage's scope with focused tests and per-task review; do not deliver or advance lifecycle state."] },
+  "sensors": [{ "id": "task-review", "mode": "blocking" }, { "id": "traceability", "mode": "advisory" }],
+  "applicability": { "op": "always" }, "approval": "none"
+}

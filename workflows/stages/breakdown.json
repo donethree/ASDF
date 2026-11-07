@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "breakdown", "phase": "design", "dependsOn": ["intake"],
+  "consumes": [{ "id": "request", "type": "request", "requirement": "required" }],
+  "produces": [{ "id": "breakdown", "type": "breakdown", "path": "breakdown.md" }, { "id": "breakdown-approval", "type": "approval", "path": "breakdown-approval.json" }],
+  "worker": { "agent": "asdf:feature-breakdown", "skills": ["asdf:feature-breakdown"], "instructionsFiles": ["skills/feature-breakdown/SKILL.md"], "behavior": "feature", "boundaries": ["Record separate child deliveries, dependencies and one content-bound breakdown decision; never implement children in this stage."] },
+  "sensors": [{ "id": "approval-boundary", "mode": "blocking" }, { "id": "artifact-shape", "mode": "advisory" }],
+  "applicability": { "op": "all", "predicates": [{ "op": "fact", "fact": "fullDesign", "equals": true }, { "op": "fact", "fact": "breakdownRequired", "equals": true }] }, "approval": "breakdown"
+}

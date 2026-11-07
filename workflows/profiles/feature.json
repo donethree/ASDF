@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 2,
+  "id": "feature",
+  "detail": "comprehensive",
+  "stages": ["intake", "breakdown", "investigation", "requirements", "contract-requirements", "nfr-requirements", "contract-design", "nfr-design", "hld-synthesis", "design-review", "design-approval", "planning", "checkout", "implementation", "verification", "self-review", "delivery", "pr-review", "merge", "close-out"],
+  "stageBoundaries": {
+    "investigation": ["Inspect the affected system, direct dependencies and opportunities for reuse."],
+    "requirements": ["Record acceptance criteria, boundaries and exclusions."],
+    "hld-synthesis": ["Synthesize the complete feature design and applicable supplemental designs."],
+    "implementation": ["Implement only the approved feature plan with TDD and per-task review."]
+  },
+  "domainChecks": { "verification": ["acceptance"] }
+}

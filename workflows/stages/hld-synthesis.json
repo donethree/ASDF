@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 2, "id": "hld-synthesis", "phase": "design", "dependsOn": ["nfr-design", "contract-design", "requirements"],
+  "consumes": [
+    { "id": "scope", "type": "scope", "requirement": "required" }, { "id": "analysis", "type": "analysis", "requirement": "required" },
+    { "id": "contract-design", "type": "design", "requirement": "conditional", "when": { "op": "fact", "fact": "contractAffected", "equals": true } },
+    { "id": "nfr-design", "type": "design", "requirement": "conditional", "when": { "op": "fact", "fact": "nfrAffected", "equals": true } }
+  ],
+  "produces": [{ "id": "hld", "type": "design", "path": "hld.md" }],
+  "worker": { "agent": "asdf:brainstorming", "skills": ["asdf:brainstorming"], "instructionsFiles": ["skills/brainstorming/SKILL.md"], "behavior": "feature", "boundaries": ["Synthesize one current complete HLD revision; do not grant its approval or implement it."] },
+  "sensors": [{ "id": "artifact-shape", "mode": "advisory" }, { "id": "upstream-coverage", "mode": "advisory" }],
+  "applicability": { "op": "fact", "fact": "fullDesign", "equals": true }, "approval": "none"
+}

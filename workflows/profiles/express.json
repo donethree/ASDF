@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 2,
+  "id": "express",
+  "detail": "concise",
+  "stages": ["intake", "breakdown", "investigation", "requirements", "contract-requirements", "nfr-requirements", "contract-design", "nfr-design", "hld-synthesis", "design-review", "design-approval", "planning", "checkout", "implementation", "verification", "self-review", "delivery", "pr-review", "merge", "close-out"],
+  "stageBoundaries": {
+    "intake": ["Require recorded Express eligibility and an explicit implementation request before product edits."],
+    "investigation": ["Inspect only changed files and direct dependencies; stop affected work if design becomes necessary."],
+    "requirements": ["Keep the concise scope and acceptance checklist in item.md; do not create an HLD or formal plan."],
+    "implementation": ["Make the smallest scoped change with task review; an internal execution checklist is not a human gate."],
+    "self-review": ["Review acceptance criteria and actual change evidence, without nonexistent HLD or plan inputs."]
+  },
+  "domainChecks": { "verification": ["acceptance"] }
+}

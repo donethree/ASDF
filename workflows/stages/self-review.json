@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 2, "id": "self-review", "phase": "review", "dependsOn": ["verification"],
+  "consumes": [
+    { "id": "scope", "type": "scope", "requirement": "required" }, { "id": "implementation", "type": "implementation", "requirement": "required" }, { "id": "verification", "type": "verification", "requirement": "required" },
+    { "id": "hld", "type": "design", "requirement": "conditional", "when": { "op": "fact", "fact": "fullDesign", "equals": true } },
+    { "id": "plan", "type": "plan", "requirement": "conditional", "when": { "op": "fact", "fact": "fullDesign", "equals": true } }
+  ],
+  "produces": [{ "id": "self-review", "type": "review", "path": "self-review.md" }],
+  "worker": { "agent": "asdf:requesting-code-review", "skills": ["asdf:requesting-code-review"], "instructionsFiles": ["skills/requesting-code-review/code-reviewer.md"], "behavior": "feature", "boundaries": ["Review the whole actual change and required evidence against the active route; report and repair findings before delivery."] },
+  "sensors": [{ "id": "whole-change-review", "mode": "blocking" }],
+  "applicability": { "op": "always" }, "approval": "none"
+}

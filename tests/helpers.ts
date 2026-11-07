@@ -127,7 +127,7 @@ export function runCli(...args: string[]): { code: number | null; json: any } {
 // A copy of the plugin in a folder whose name has a space, as an install might be.
 export function copyPlugin(): string {
   const root = join(newFolder('plugin'), 'plugin root');
-  for (const part of ['hooks', 'scripts', 'skills', 'package.json', 'asdf.js']) cpSync(join(REPO, part), join(root, part), { recursive: true });
+  for (const part of ['hooks', 'scripts', 'skills', 'workflows', 'package.json', 'asdf.js']) cpSync(join(REPO, part), join(root, part), { recursive: true });
   return root;
 }
 

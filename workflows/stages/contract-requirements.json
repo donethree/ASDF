@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "contract-requirements", "phase": "design", "dependsOn": ["requirements"],
+  "consumes": [{ "id": "scope", "type": "scope", "requirement": "required" }, { "id": "analysis", "type": "analysis", "requirement": "required" }],
+  "produces": [{ "id": "contract-requirements", "type": "requirements", "path": "contract-requirements.md" }],
+  "worker": { "agent": "asdf:brainstorming", "skills": ["asdf:brainstorming"], "instructionsFiles": ["skills/brainstorming/SKILL.md"], "behavior": "feature", "boundaries": ["Describe affected boundaries, compatibility and preservation obligations; never invent a contract target."] },
+  "sensors": [{ "id": "artifact-shape", "mode": "advisory" }, { "id": "claim-sources", "mode": "advisory" }],
+  "applicability": { "op": "all", "predicates": [{ "op": "fact", "fact": "fullDesign", "equals": true }, { "op": "fact", "fact": "contractAffected", "equals": true }] }, "approval": "none"
+}

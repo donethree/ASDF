@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "checkout", "phase": "implementation", "dependsOn": ["planning", "requirements"],
+  "consumes": [{ "id": "request", "type": "request", "requirement": "required" }, { "id": "scope", "type": "scope", "requirement": "required" }, { "id": "plan", "type": "plan", "requirement": "conditional", "when": { "op": "fact", "fact": "fullDesign", "equals": true } }],
+  "produces": [{ "id": "checkout", "type": "checkout", "path": "checkout.json" }],
+  "worker": { "agent": "asdf:using-git-worktrees", "skills": ["asdf:using-git-worktrees"], "instructionsFiles": ["skills/using-git-worktrees/SKILL.md"], "behavior": "feature", "boundaries": ["Establish the authorized checkout, branch and baseline before product edits; preserve known baseline failures."] },
+  "sensors": [{ "id": "checkout-baseline", "mode": "blocking" }],
+  "applicability": { "op": "always" }, "approval": "none"
+}

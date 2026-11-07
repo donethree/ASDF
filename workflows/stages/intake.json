@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2, "id": "intake", "phase": "intake", "dependsOn": [],
+  "consumes": [],
+  "produces": [{ "id": "request", "type": "request", "path": "request.json" }],
+  "worker": { "agent": "asdf:intake", "skills": ["asdf:intake"], "instructionsFiles": ["skills/intake/SKILL.md"], "behavior": "feature", "boundaries": ["Resolve identity, selected profile, delivery and scope facts only; do not implement or advance other stages."] },
+  "sensors": [{ "id": "identity", "mode": "blocking" }],
+  "applicability": { "op": "always" }, "approval": "none"
+}
