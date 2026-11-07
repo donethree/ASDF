@@ -127,6 +127,42 @@ describe('mixed-version context records', () => {
     assert.equal(readFileSync(file, 'utf8'), before);
   });
 
+  it('repeats legacy completion after stage progress without converting the acknowledgement', () => {
+    const run = runFixture();
+    writeRun(42, run);
+    writeWorkerClaim(42, claimFixture());
+    setItemStage(42, 'awaiting-answers');
+    const result = { sessionId: run.request.sessionId, outcome: 'waiting', summary: 'Answers needed' };
+    const file = runPath(42, run.request.runId, 'worker-result.json');
+    atomicJson(file, { schemaVersion: 1, runId: run.request.runId, owner: run.request.owner,
+      ...result, finalStage: 'awaiting-answers' });
+    assert.equal(completeWorker(42, run.request.runId, run.request.owner, result).schemaVersion, 1);
+    setItemStage(42, 'awaiting-approval');
+    assert.throws(() => readAcknowledgement(42, run), { code: 'ASDF_SESSION_STATE_INVALID' });
+    const repeated = completeWorker(42, run.request.runId, run.request.owner,
+      { ...result, summary: 'Approval needed' });
+    assert.equal(repeated.schemaVersion, 1);
+    assert.equal(repeated.finalStage, 'awaiting-approval');
+    assert.equal(stored(file).schemaVersion, 1);
+    assert.equal(stored(file).summary, 'Approval needed');
+    assert.equal(readAcknowledgement(42, run)?.finalStage, 'awaiting-approval');
+    assert.equal(getItem(42).stage, 'awaiting-approval');
+  });
+
+  it('does not overwrite malformed acknowledgement JSON during repeated completion', () => {
+    const run = runFixture();
+    writeRun(42, run);
+    writeWorkerClaim(42, claimFixture());
+    setItemStage(42, 'awaiting-answers');
+    const file = runPath(42, run.request.runId, 'worker-result.json');
+    for (const content of ['{broken', 'null', '[]', '{}']) {
+      writeFileSync(file, content);
+      assert.throws(() => completeWorker(42, run.request.runId, run.request.owner,
+        { sessionId: run.request.sessionId, outcome: 'waiting', summary: 'Do not overwrite' }), { code: 'ASDF_SESSION_STATE_INVALID' });
+      assert.equal(readFileSync(file, 'utf8'), content);
+    }
+  });
+
   it('rejects unknown acknowledgement versions without replacing the file', () => {
     const run = runFixture();
     writeRun(42, run);

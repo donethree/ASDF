@@ -6,7 +6,7 @@ import { getItem, STAGE_PRIORITY } from './items.ts';
 import { readWorkerClaim, removeWorkerClaim, withItemGuard } from './workerLease.ts';
 import { fail, now, same, stamp } from './util.ts';
 import { withSettingsGuard } from './settings.ts';
-import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
+import { readRecordVersion, recordVersionForWrite, type RecordVersion } from './recordVersion.ts';
 
 export type ItemIdentity = { org: string; project: string; id: number; kind: 'parent' | 'task' | 'feature' };
 export type WorkerOutcome = 'progressed' | 'waiting' | 'blocked' | 'deferred';
@@ -192,11 +192,12 @@ export function listRuns(id: number): WorkerRun[] {
       check(v.outcome !== 'blocked' || stage === 'blocked', 'blocked outcome needs blocked state');
       check(v.outcome !== 'waiting' || (!Object.hasOwn(STAGE_PRIORITY, stage) && stage !== 'done' && stage !== 'blocked'), 'waiting outcome needs waiting state');
       check(v.outcome !== 'progressed' || stage !== request.expectedStage, 'progressed outcome needs a stage change');
-      const existing = readAcknowledgement(id, readRun(id, runId)!);
-      const acknowledgement: WorkerAcknowledgement = { schemaVersion: existing?.schemaVersion ?? 2, runId, owner, sessionId: request.sessionId,
+      const file = runPath(id, runId, 'worker-result.json');
+      const schemaVersion = recordVersionForWrite(file, 'ASDF_SESSION_STATE_INVALID');
+      const acknowledgement: WorkerAcknowledgement = { schemaVersion, runId, owner, sessionId: request.sessionId,
         outcome: v.outcome as WorkerOutcome, summary: v.summary, finalStage: stage };
       check(optionalJson(runPath(id, runId, 'worker-error.json')) === null, 'worker already reported failure');
-      atomicJson(runPath(id, runId, 'worker-result.json'), acknowledgement);
+      atomicJson(file, acknowledgement);
       return acknowledgement;
     });
   }
