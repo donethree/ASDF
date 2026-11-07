@@ -839,6 +839,39 @@ The memory path encodes lowercase org, project and repo independently, with safe
 | `blocker` | The open blocker's `workItemId`, `commentAt` and `reason`. |
 | `stats` | `stageEnteredAt` for each stage, `questionRounds` and `prRounds`. |
 
+## Deterministic engine
+
+The `engine` entry is shared by root `asdf.js` and `scripts/asdf.ts`, through
+[`cli.ts`](scripts/lib/cli.ts); no separate command stub or routing writer exists.
+The implementation is split into:
+
+- [`engineTypes.ts`](scripts/lib/engineTypes.ts): closed directives, tickets,
+  events, workflow/attempt/effect states and payload validation.
+- [`engineTransitions.ts`](scripts/lib/engineTransitions.ts): pure next/reducer,
+  one admitted transition table, explicit plan changes and content-bound gates.
+- [`engineStore.ts`](scripts/lib/engineStore.ts): short shared guards, prepared
+  before/after images, atomic version-preserving writes, deduplication/recovery,
+  and explicit third-state/authority conflicts.
+- [`engineEvidence.ts`](scripts/lib/engineEvidence.ts): physical fingerprints,
+  actual execution/baseline checks, source-bound decisions/reviews/provider
+  results, real SDD tests and the strict future sensor/transport seams.
+- [`engine.ts`](scripts/lib/engine.ts): operation admission/dispatch, bounded
+  request and legacy adapters, lifecycle projections and public `runEngine`.
+
+`nextAction(WorkContext, CompiledPlan, WorkflowSnapshot)` is pure.
+`applyEngineEvent` captures time/checks outside the reducer and owns commit.
+No reducer calls ADO/Git, schedules, dispatches workers or holds a session lock.
+The public operations are open/next/start/report/decide/observe/pause/resume/
+recover/compile/status; exact schemas and receipts are documented in
+[Deterministic engine protocol](README.md#deterministic-engine-protocol).
+Existing non-engine commands remain compatibility surfaces pending their
+shared-owner adaptation, not proof that that later integration already ran.
+
+[`engine.test.ts`](tests/engine.test.ts) exercises public CLI, real Git/commands,
+Feature/Express/PR receipts, pure repeated reads and filesystem/process recovery;
+[`engine-reducer.test.ts`](tests/engine-reducer.test.ts) exercises literal
+allowed/refused transitions. New records are v2 beside unchanged v1 projections.
+
 ## Tests
 
 Run every test from the repo root, on Node's built-in test runner:

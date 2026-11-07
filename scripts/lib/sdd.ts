@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, closeSync, mkdirSync, openSync, writeFileSync, writeSync } from 'node:fs';
 import { executionContext, workExecutionContext, requireBaseline, shellWorkingDirectory } from './execution.ts';
-import { workArtifactPath, type WorkTarget } from './work.ts';
+import { workArtifactPath, type WorkContext, type WorkTarget } from './work.ts';
 import { fail, git, now, readLines, stamp, writeJson, type Json } from './util.ts';
 
 function resolveRef(repoPath: string, ref: string): string {
@@ -123,6 +123,32 @@ export function runBaseline(id: WorkTarget, owner: string, buildCommand: string,
   return { exitCode, log, recorded: true, passed: record.passed };
 }
 
+// Verification is a command result, not an implementation-task completion.
+// The engine wraps this actual process result in its attempt-bound receipt.
+export function runVerificationCommand(work: WorkContext, base: string, command: string, logPath: string): {
+  exitCode: number; log: string; recorded: boolean;
+} {
+  if (!command.trim()) fail('ASDF_BAD_ARGUMENT', 'verification command must not be empty');
+  const context = workExecutionContext(work);
+  requireBaseline(context);
+  const b = resolveRef(context.codeRoot, base);
+  if (git(context.codeRoot, ['merge-base', '--is-ancestor', b, context.head]).code !== 0) fail('ASDF_EXECUTION_CONTEXT', 'verification base must be an ancestor of current HEAD');
+  const log = workArtifactPath(work, logPath);
+  mkdirSync(workArtifactPath(work, 'evidence'), { recursive: true });
+  const fd = openSync(log, 'w');
+  let exitCode: number;
+  try {
+    writeSync(fd, `$ ${command}\n`);
+    const result = spawnSync(command, { cwd: shellWorkingDirectory(context.codeRoot), shell: true, stdio: ['ignore', fd, fd], windowsHide: true });
+    if (result.error) writeSync(fd, `${result.error.message}\n`);
+    exitCode = result.error ? 1 : result.status ?? 1;
+    writeSync(fd, `\nExit code: ${exitCode}\n`);
+  } finally { closeSync(fd); }
+  const after = workExecutionContext(work);
+  if (after.head !== context.head) fail('ASDF_EXECUTION_CONTEXT', 'verification command changed HEAD');
+  return { exitCode, log, recorded: exitCode === 0 };
+}
+
 // Runs the task's test command through the system shell. A pass is written to the ledger; so is a failure the caller
 // matches to the recorded baseline's known failures. A clean baseline leaves no known failures to match.
 export function taskDone(id: WorkTarget, taskNumber: number, base: string, repoPath: string, testCommand: string, owner: string,
@@ -163,4 +189,18 @@ export function taskDone(id: WorkTarget, taskNumber: number, base: string, repoP
     recorded = true;
   }
   return { exitCode, log, recorded };
+}
+
+export function planTaskNumbers(work: WorkTarget, planPath: string): number[] {
+  let inFence = false;
+  const tasks: number[] = [];
+  for (const line of readLines(workArtifactPath(work, planPath))) {
+    if (/^\s*```/.test(line)) { inFence = !inFence; continue; }
+    const match = !inFence && /^#+\s+Task\s+([1-9]\d*)(\D|$)/i.exec(line);
+    if (match) tasks.push(Number(match[1]));
+  }
+  if (!tasks.length || new Set(tasks).size !== tasks.length || tasks.some(n => !Number.isSafeInteger(n))) {
+    fail('ASDF_TASK_NOT_FOUND', 'plan must contain distinct actual Task N sections in the existing SDD brief format');
+  }
+  return tasks;
 }

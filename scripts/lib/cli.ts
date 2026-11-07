@@ -1,6 +1,7 @@
 // The ASDF CLI: node scripts/asdf.ts <command> [-Name value ...]. Parameter names are case-insensitive.
 // Success prints JSON and exits 0. Failure prints {"error":"<CODE>","message":"..."} and exits 1.
 import { readFileSync } from 'node:fs';
+import { runEngine } from './engine.ts';
 import { codePath, executionContext, workCodePath, workExecutionContext } from './execution.ts';
 import { phaseInstructions, repositoryPhaseInstructions } from './customInstructions.ts';
 import { getItem, getItems, itemPath, newItem, setItem, setItemRepo, setItemStage } from './items.ts';
@@ -226,6 +227,7 @@ export function parseArgs(name: string, command: Command, tokens: string[]): Par
 }
 
 export function runCli(argv: string[]): { exitCode: number; output: string } {
+  if (argv[0] === 'engine') return runEngine(argv.slice(1));
   try {
     const [name, ...tokens] = argv;
     if (!name) fail('ASDF_MISSING_ARGUMENT', `a command: ${Object.keys(COMMANDS).join(', ')}`);

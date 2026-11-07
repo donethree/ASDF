@@ -158,6 +158,11 @@ export function workCheckoutUser(work: WorkContext, codeRoot: string): string | 
 }
 
 export function executionContext(id: number, owner = '', requestedRepoPath?: string): ExecutionContext {
+  const packet = executionPacket(id, owner, requestedRepoPath);
+  return { ...packet, customInstructions: readCustomInstructions(contextPath(), getItem(id).repo) };
+}
+
+function executionPacket(id: number, owner = '', requestedRepoPath?: string): Omit<ExecutionContext, 'customInstructions'> {
   const { state, repo, artifactRoot, workspaceReadRoot } = workspaceContext(id, owner);
   if (typeof repo.worktreePath !== 'string' || !isAbsolute(repo.worktreePath)) {
     fail('ASDF_EXECUTION_CONTEXT', `item ${id} needs an absolute recorded code checkout`);
@@ -181,7 +186,6 @@ export function executionContext(id: number, owner = '', requestedRepoPath?: str
     workspaceReadRoot, codeRoot: resolve(repo.worktreePath), artifactRoot, branch, checkoutMode,
     head: gitOutput(codeRoot, ['rev-parse', '--verify', 'HEAD']),
     instructions: instructionFiles(codeRoot),
-    customInstructions: readCustomInstructions(contextPath(), repo),
   };
 }
 
@@ -209,7 +213,7 @@ export function verifyCheckoutSeparation(codeRoot: string): void {
 export function workExecutionContext(work: WorkContext, requestedRepoPath?: string): WorkExecutionContext {
   const current = refreshWork(work);
   if (current.ref.kind === 'ado') {
-    const packet = executionContext(current.legacyId!, '', requestedRepoPath);
+    const packet = executionPacket(current.legacyId!, '', requestedRepoPath);
     const actual = resolveGitWorkspace(packet.codeRoot);
     return { workKey: current.key, ref: current.ref, legacyId: current.legacyId, cli: packet.cli,
       repository: actual.identity, delivery: current.delivery, workspaceReadRoot: packet.workspaceReadRoot,
@@ -261,9 +265,9 @@ export function codePath(id: number, owner: string, path: string): { path: strin
 }
 
 export function workCodePath(work: WorkContext, path: string): { path: string; instructions: InstructionFiles } {
-  if (work.ref.kind === 'ado') return codePath(refreshWork(work).legacyId!, '', path);
-  const context = workExecutionContext(work);
-  requireBaseline(context);
+  const current = refreshWork(work);
+  const context = workExecutionContext(current);
+  if (current.ref.kind === 'local' || current.lifecycle.stage === 'implementing') requireBaseline(context);
   return checkedCodePath(context, path);
 }
 

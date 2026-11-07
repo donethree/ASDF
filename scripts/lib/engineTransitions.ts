@@ -1,0 +1,394 @@
+import { join } from 'node:path';
+import { canonical, hashContent } from './harness.ts';
+import { fail } from './util.ts';
+import type { WorkContext } from './work.ts';
+import type { CompiledPlan, CompiledStage } from './workflowTypes.ts';
+import type { ActionTicket, ArtifactProof, Directive, EngineEvent, EnginePlan, FileProof, StageAttempt, Subject, WorkflowSnapshot } from './engineTypes.ts';
+
+export const graphHash = (plan: EnginePlan): string => plan.mode === 'profile'
+  ? plan.executionMode === 'container' ? hashContent(canonical({ graph: plan.compiled.graphHash, executionMode: 'container' })) : plan.compiled.graphHash : plan.graphHash;
+export function stagesOf(plan: EnginePlan): CompiledStage[] {
+  if (plan.mode === 'request') return [];
+  if (plan.mode === 'legacy') return plan.stages;
+  if (plan.executionMode !== 'container') return plan.compiled.stages;
+  // The compiler's recipe is unchanged. Work-item containers run its approved
+  // parent prelude, not another copy of each child's implementation recipe.
+  return plan.compiled.stages.filter(s => ['intake', 'breakdown', 'close-out'].includes(s.id))
+    .map(s => s.id === 'close-out' ? { ...s, dependsOn: ['breakdown'], consumes: [
+      { id: 'breakdown', type: 'breakdown', requirement: 'required' },
+      { id: 'breakdown-approval', type: 'approval', requirement: 'required' },
+    ] } : s);
+}
+export const sameValue = (a: unknown, b: unknown) => canonical(a) === canonical(b);
+export function emptyAttempt(): StageAttempt {
+  return { state: 'pending', number: 0, attemptId: null, actionId: null, inputs: [], outputs: [], evidence: [], question: null, history: [], answers: [] };
+}
+export function initialSnapshot(subject: Subject, plan: EnginePlan): WorkflowSnapshot {
+  return { schemaVersion: 2, runtimeCapability: 'asdf-engine-v2', subject, revision: 0, state: 'active', resumeState: null, plan,
+    stages: Object.fromEntries(stagesOf(plan).map(stage => [stage.id, emptyAttempt()])), artifacts: {}, approvals: {}, effects: {},
+    observationIds: {}, observationEvents: {}, authority: null, execution: null, feedbackMarkers: {}, pr: null, children: null, repositoryBinding: null, hostCaptures: {}, pauseReason: null, blocker: null, error: null, pendingRecovery: null, pendingFeedback: null,
+    observedChanges: [], updatedAt: null };
+}
+export function targetFor(stage: CompiledStage, snapshot: WorkflowSnapshot, context: WorkContext | null) {
+  const activeIds = new Set(stagesOf(snapshot.plan).flatMap(s => s.produces.map(o => o.id)));
+  if (snapshot.plan.mode === 'profile') for (const input of snapshot.plan.compiled.externalInputs) activeIds.add(input.id);
+  const selected = stage.approval === 'design' ? Object.values(snapshot.artifacts)
+    .filter(x => activeIds.has(x.id) && ['scope', 'requirements', 'design'].includes(x.type))
+    : stage.consumes.filter(x => x.type !== 'approval').map(x => snapshot.artifacts[x.id]).filter(Boolean);
+  const target = selected
+    .map(({ path, sha256 }) => ({ path, sha256 }));
+  return { hash: hashContent(canonical({ subject: snapshot.subject, gate: stage.approval, artifacts: target,
+    ...(stage.approval === 'pr' ? { delivery: context?.delivery, head: snapshot.execution?.head } : {}) })), artifacts: target };
+}
+function ticketFor(snapshot: WorkflowSnapshot, stageId: string, kind: 'run-stage' | 'ask', inputs: ArtifactProof[],
+  target: ActionTicket['target'], effect: ActionTicket['effect'] = null): ActionTicket {
+  const attempt = snapshot.stages[stageId] ?? emptyAttempt();
+  const attemptId = attempt.state === 'awaiting-input' || attempt.state === 'awaiting-approval' ? attempt.attemptId!
+    : hashContent(canonical({ subject: snapshot.subject, stageId, number: attempt.number + 1, graph: graphHash(snapshot.plan), inputs }));
+  const actionId = hashContent(canonical({ subject: snapshot.subject, stageId, attemptId, kind, target }));
+  const directiveId = hashContent(canonical({ actionId, revision: snapshot.revision, graph: graphHash(snapshot.plan) }));
+  return { schemaVersion: 2, eventId: `start-${directiveId}`, subject: snapshot.subject, expectedRevision: snapshot.revision,
+    graphHash: graphHash(snapshot.plan), directiveId, actionId, stageId, attemptId, kind, inputs, target, effect };
+}
+function requestNext(snapshot: WorkflowSnapshot): Directive {
+  if (snapshot.plan.mode !== 'request') throw new Error('request route required');
+  const p = snapshot.plan, subject = snapshot.subject, revision = snapshot.revision;
+  if (p.canceled) return { kind: 'done', subject, revision, outcome: 'canceled' };
+  if (p.resolvedWork) return { kind: 'done', subject, revision, outcome: 'request-resolved', workKey: p.resolvedWork };
+  const stageId = p.tracking === null ? 'tracking-choice' : p.selection === null ? 'profile-choice'
+    : p.tracking === 'local' && p.selection.options.delivery === 'pr' && !p.workspacePath ? 'repository-choice' : 'create-work';
+  const a = snapshot.stages[stageId];
+  if (a && ['running', 'awaiting-input', 'awaiting-approval'].includes(a.state)) {
+    return { kind: 'wait', subject, revision, stageId, reason: 'The exact started intake action is pending.', question: a.question };
+  }
+  if (stageId !== 'create-work') {
+    const target = { hash: hashContent(canonical(p)), artifacts: [] };
+    const ticket = ticketFor(snapshot, stageId, 'ask', [], target);
+    return { kind: 'ask', subject, revision, directiveId: ticket.directiveId, stageId, ticket,
+      response: stageId === 'repository-choice' ? { operation: 'observe', arguments: ['-File', '<repository-selection.json>'], kinds: ['repository-bind'] }
+        : { operation: 'decide', arguments: ['-File', '<decision.json>'], kinds: ['decision'] },
+      questionId: ticket.actionId, prompt: stageId === 'tracking-choice' ? 'Choose tracking for this request.'
+        : stageId === 'repository-choice' ? 'Choose a registered ADO repository through observe repository-bind for the selected PR delivery.'
+        : 'Choose an explicit profile through compile.',
+      choices: stageId === 'tracking-choice' ? ['local', 'ado', 'cancel'] : ['cancel'], target };
+  }
+  if (p.tracking === 'ado' && !p.adoTarget) return { kind: 'error', subject, revision, code: 'ASDF_ENGINE_INTAKE_TARGET_REQUIRED',
+    message: 'Choose the exact ADO creation target, type, parent, assignee, area and iteration before preparing creation.' };
+  if (p.tracking === 'ado' && p.selection!.options.delivery !== 'pr') return { kind: 'error', subject, revision, code: 'ASDF_ENGINE_DELIVERY',
+    message: 'The ADO work adapter uses PR delivery; compile the matching explicit selection before creation.' };
+  const ticket = ticketFor(snapshot, stageId, 'run-stage', [], null);
+  ticket.effect = { schemaVersion: 2, effectId: ticket.actionId, subject, stageId, attemptId: ticket.attemptId, actionId: ticket.actionId,
+    operation: p.tracking === 'local' ? 'create-local-work' : 'create-ado-work',
+    target: { requestId: subject.kind === 'request' ? subject.id : null },
+    inputs: { title: p.title, profile: p.selection!.profile, delivery: p.selection!.options.delivery, ...(p.workspacePath ? { workspacePath: p.workspacePath } : {}),
+      ...(p.adoTarget ? { adoTarget: p.adoTarget } : {}) },
+    reconciliation: { operation: 'observe-returned-identity', requestId: subject.kind === 'request' ? subject.id : null } };
+  return { kind: 'run-stage', subject, revision, directiveId: ticket.directiveId, stageId, ticket, worker: null, bindings: null,
+    inputs: [], outputs: [], checks: [], policy: null, operation: ticket.effect.operation, context: null, answers: [], completedTasks: [],
+    response: { operation: 'report', arguments: ['-File', '<effect-result.json>'], kinds: ['effect-result'] } };
+}
+export function nextFromSnapshot(context: WorkContext | null, snapshot: WorkflowSnapshot): Directive {
+  const subject = snapshot.subject, revision = snapshot.revision;
+  if (snapshot.pendingRecovery) return { kind: 'reconcile', subject, revision, reason: 'An interrupted local transition needs exact recovery.',
+    operation: 'recover', id: snapshot.pendingRecovery, arguments: subject.kind === 'work' ? ['-Work', subject.key] : ['-Request', subject.id] };
+  if (snapshot.pendingFeedback) return { kind: 'reconcile', subject, revision, reason: 'Recorded feedback has no corresponding state marker.',
+    operation: 'recover', id: snapshot.pendingFeedback.feedbackId, arguments: subject.kind === 'work' ? ['-Work', subject.key] : ['-Request', subject.id] };
+  if (snapshot.error) return { kind: 'error', subject, revision, ...snapshot.error };
+  if (snapshot.observedChanges.length) return { kind: 'blocked', subject, revision, reason: 'Recorded inputs changed; adopt the exact content revision.',
+    next: 'engine compile -File <explicit-plan-revision.json>' };
+  if (snapshot.state === 'paused') return { kind: 'paused', subject, revision, reason: snapshot.pauseReason ?? 'Work is paused.' };
+  if (snapshot.state === 'blocked') return { kind: 'blocked', subject, revision, reason: snapshot.blocker ?? 'A required remedy is unresolved.', next: 'Report the verified remedy or decide retry for the current failed attempt.' };
+  const uncertain = Object.values(snapshot.effects).find(e => e.status === 'prepared' || e.status === 'uncertain');
+  if (uncertain) return { kind: 'reconcile', subject, revision, reason: 'The external effect may have happened; read its exact target before retrying.',
+    operation: 'observe-effect', id: uncertain.effectId, arguments: ['-File', '<source-bound-effect-result.json>'] };
+  if (snapshot.plan.mode === 'request') return requestNext(snapshot);
+  if (snapshot.state === 'completed') return { kind: 'done', subject, revision,
+    outcome: snapshot.plan.executionMode === 'container' ? 'children-completed' : context?.delivery.mode === 'local' ? 'reviewed-local-branch' : 'merged' };
+  if (snapshot.plan.executionMode === 'container' && (snapshot.stages.breakdown?.state === 'completed' || !snapshot.stages.breakdown)
+    && !snapshot.children?.completed) return { kind: 'wait', subject, revision, stageId: 'close-out',
+      reason: 'Await complete, current observations of this container’s actual child deliveries.', question: null };
+  for (const stage of stagesOf(snapshot.plan)) {
+    const a = snapshot.stages[stage.id];
+    if (!a) fail('ASDF_ENGINE_STATE', `missing stage state ${stage.id}`);
+    if (['completed', 'skipped'].includes(a.state)) continue;
+    if (stage.decision.value === 'unknown') return { kind: 'blocked', subject, revision,
+      reason: `Applicability of ${stage.id} requires evidence for ${stage.decision.missingFacts.join(', ')}.`,
+      next: 'engine compile -File <fact-and-plan-revision.json>' };
+    if (stage.dependsOn.some(id => !['completed', 'skipped'].includes(snapshot.stages[id]?.state))) {
+      return { kind: 'blocked', subject, revision, reason: `Dependencies for ${stage.id} are unsettled.`, next: 'Resolve the named upstream stage.' };
+    }
+    if (a.state === 'failed') return { kind: 'blocked', subject, revision, reason: `The current ${stage.id} attempt failed.`, next: 'decide retry with a source-bound remedy.' };
+    if (a.state === 'running') return { kind: 'wait', subject, revision, stageId: stage.id, reason: 'The exact started stage is still running.', question: null };
+    if (['awaiting-input', 'awaiting-approval'].includes(a.state) && a.question) {
+      return { kind: 'wait', subject, revision, stageId: stage.id, reason: 'A genuine answer to the recorded question is pending.', question: a.question };
+    }
+    const inputs = stage.consumes.map(x => snapshot.artifacts[x.id]).filter(Boolean);
+    const missing = stage.consumes.filter(x => x.requirement !== 'optional' && !snapshot.artifacts[x.id]);
+    if (missing.length) return { kind: 'error', subject, revision, code: 'ASDF_ENGINE_INPUT_REQUIRED',
+      message: `${stage.id} needs current artifacts: ${missing.map(x => x.id).join(', ')}` };
+    const target = stage.approval === 'design' || stage.approval === 'pr' ? targetFor(stage, snapshot, context) : null;
+    const kind = target ? 'ask' : 'run-stage';
+    const ticket = ticketFor(snapshot, stage.id, kind, inputs, target);
+    if (kind === 'ask') return { kind, subject, revision, directiveId: ticket.directiveId, stageId: stage.id, ticket,
+      questionId: ticket.actionId, prompt: `Decide on the complete current ${stage.approval} target.`,
+      choices: ['approve', 'change'], target: target!, response: { operation: 'decide', arguments: ['-File', '<decision.json>'], kinds: ['decision'] } };
+    if (context?.delivery.mode === 'pr' && ['delivery', 'merge'].includes(stage.id)) {
+      const operation = stage.id === 'delivery' ? 'create-pr' : 'merge-pr';
+      ticket.effect = { schemaVersion: 2, effectId: ticket.actionId, subject, actionId: ticket.actionId, stageId: stage.id,
+        attemptId: ticket.attemptId, operation, target: { repository: context.delivery.repository, prId: context.delivery.prId },
+        inputs: { head: snapshot.execution?.head ?? null, artifacts: inputs },
+        reconciliation: { operation: 'read-exact-pr-target', repository: context.delivery.repository, prId: context.delivery.prId, sourceHead: snapshot.execution?.head ?? null } };
+    }
+    return { kind, subject, revision, directiveId: ticket.directiveId, stageId: stage.id, ticket, inputs,
+      worker: stage.worker, bindings: stage.bindings, checks: stage.sensors,
+      context, answers: a.answers, completedTasks: snapshot.plan.mode === 'legacy' ? snapshot.plan.completedTasks : [],
+      policy: snapshot.plan.mode === 'profile' ? snapshot.plan.compiled.policy : null,
+      outputs: stage.produces.map(o => ({ ...o, relativePath: o.path, path: join(context!.artifactRoot, o.path) })),
+      operation: ticket.effect?.operation ?? 'execute-stage', response: { operation: 'report', arguments: ['-File', '<outcome.json>'], kinds: ticket.effect ? ['effect-result'] : ['stage-result'] } };
+  }
+  // Only a committed close-out can establish completion.
+  return { kind: 'error', subject, revision, code: 'ASDF_ENGINE_STATE', message: 'No runnable stage and no committed terminal delivery.' };
+}
+export function nextAction(context: WorkContext, plan: CompiledPlan, snapshot: WorkflowSnapshot): Directive {
+  if (snapshot.plan.mode !== 'profile' || plan.graphHash !== snapshot.plan.compiled.graphHash
+    || snapshot.subject.kind !== 'work' || snapshot.subject.key !== context.key) fail('ASDF_ENGINE_BINDING', 'context/plan/snapshot binding differs');
+  return nextFromSnapshot(context, snapshot);
+}
+function admittedBinding(snapshot: WorkflowSnapshot, event: EngineEvent): StageAttempt {
+  if (!sameValue(event.subject, snapshot.subject) || event.expectedRevision !== snapshot.revision
+    || event.graphHash !== graphHash(snapshot.plan)) fail('ASDF_ENGINE_STALE', 'refresh the exact subject/revision/graph before reporting');
+  const a = snapshot.stages[event.stageId];
+  if (!a || a.attemptId !== event.attemptId || a.actionId !== event.actionId) fail('ASDF_ENGINE_STALE', 'this result is not for the current started stage attempt');
+  return a;
+}
+// All IO/receipt validation happens in admission. The reducer receives the
+// captured clock and normalized proof; it never observes current time itself.
+export interface AdmittedEvent {
+  event: EngineEvent; at: string; outputs?: ArtifactProof[]; sourceIdentity?: string; sourceHash?: string;
+  answer?: string; approvalAt?: string; plan?: EnginePlan; resolvedWork?: string;
+  revisedArtifacts?: Record<string, ArtifactProof>;
+  authority?: WorkflowSnapshot['authority'];
+  execution?: WorkflowSnapshot['execution'];
+  pr?: WorkflowSnapshot['pr'];
+  children?: WorkflowSnapshot['children'];
+  repositoryBinding?: WorkflowSnapshot['repositoryBinding'];
+  hostCapture?: { runId: string; source: FileProof };
+  legacyProjection?: Record<string, unknown>; feedback?: WorkflowSnapshot['pendingFeedback'];
+}
+export function reduceEvent(context: WorkContext | null, before: WorkflowSnapshot, admitted: AdmittedEvent): WorkflowSnapshot {
+  const { event, at } = admitted;
+  const snapshot: WorkflowSnapshot = structuredClone(before);
+  if (snapshot.state === 'completed') fail('ASDF_ENGINE_TERMINAL', 'completed work requires a separate explicit revision/request');
+  if (!sameValue(event.subject, snapshot.subject)) fail('ASDF_ENGINE_BINDING', 'event subject differs');
+  if (event.expectedRevision !== snapshot.revision || event.graphHash !== graphHash(snapshot.plan)) fail('ASDF_ENGINE_STALE', 'refresh the current subject revision/graph');
+  if (admitted.execution) snapshot.execution = admitted.execution;
+  if (event.kind === 'pause') {
+    if (!['active', 'waiting', 'blocked'].includes(snapshot.state)) fail('ASDF_ENGINE_TRANSITION', 'this workflow cannot be paused again');
+    snapshot.resumeState = snapshot.state === 'waiting' ? 'waiting' : 'active'; snapshot.state = 'paused'; snapshot.pauseReason = event.reason;
+  } else if (event.kind === 'resume') {
+    if (snapshot.state !== 'paused') fail('ASDF_ENGINE_TRANSITION', 'only paused work can resume');
+    snapshot.state = snapshot.resumeState ?? 'active'; snapshot.resumeState = null; snapshot.pauseReason = null;
+  } else if (event.kind === 'plan-revision') {
+    if (!admitted.plan) fail('ASDF_ENGINE_ADMISSION', 'compiled plan is required');
+    if (Object.values(snapshot.stages).some(a => ['running', 'awaiting-input'].includes(a.state))) fail('ASDF_ENGINE_BUSY', 'reconcile the active attempt before adopting a route revision');
+    const newStages = stagesOf(admitted.plan), oldStages = stagesOf(snapshot.plan);
+    const priorApprovals = structuredClone(snapshot.approvals);
+    const invalidated = new Set<string>();
+    for (const s of newStages) {
+      const a = snapshot.stages[s.id], old = oldStages.find(x => x.id === s.id);
+      if (a && (a.inputs.some(x => before.observedChanges.includes(x.path))
+        || old && !sameValue({ consumes: old.consumes, produces: old.produces, worker: old.worker, sensors: old.sensors, bindings: old.bindings },
+          { consumes: s.consumes, produces: s.produces, worker: s.worker, sensors: s.sensors, bindings: s.bindings })
+        || s.dependsOn.some(id => invalidated.has(id)))) invalidated.add(s.id);
+      if (invalidated.has(s.id)) {
+        if (a.state === 'failed') continue;
+        if (a.attemptId) a.history.push({ attemptId: a.attemptId, state: a.state, evidence: a.evidence });
+        snapshot.stages[s.id] = { ...emptyAttempt(), number: a.number, history: a.history };
+        delete snapshot.approvals[s.id];
+        for (const o of old?.produces ?? []) delete snapshot.artifacts[o.id];
+      } else snapshot.stages[s.id] ??= emptyAttempt();
+    }
+    snapshot.plan = admitted.plan; snapshot.observedChanges = [];
+    if (snapshot.plan.mode === 'request' && snapshot.plan.selection) {
+      for (const id of ['profile-choice', ...(snapshot.plan.selection.options.delivery === 'local' ? ['repository-choice'] : [])]) {
+        const choosing = snapshot.stages[id];
+        if (choosing && choosing.state === 'awaiting-approval') {
+          choosing.state = 'completed';
+          choosing.question = null;
+        }
+      }
+    }
+    for (const [id, proof] of Object.entries(admitted.revisedArtifacts ?? {})) {
+      const producer = newStages.find(s => s.produces.some(o => o.id === id));
+      if (producer && invalidated.has(producer.id)) continue;
+      snapshot.artifacts[id] = proof;
+      if (producer) snapshot.stages[producer.id].outputs = snapshot.stages[producer.id].outputs.map(o => o.id === id ? proof : o);
+    }
+    const candidate = { ...snapshot, artifacts: { ...before.artifacts, ...snapshot.artifacts, ...admitted.revisedArtifacts } };
+    for (const [id, approval] of Object.entries(priorApprovals)) {
+      const gate = newStages.find(s => s.id === id);
+      if (gate && gate.approval === 'design' && targetFor(gate, candidate, context).hash === approval.target.hash) {
+        snapshot.approvals[id] = approval;
+        snapshot.stages[id] = before.stages[id];
+        for (const output of gate.produces) if (before.artifacts[output.id]) snapshot.artifacts[output.id] = before.artifacts[output.id];
+      }
+    }
+    if (snapshot.state === 'waiting' && !Object.values(snapshot.stages).some(a => ['awaiting-input', 'awaiting-approval'].includes(a.state))
+      && !Object.values(snapshot.effects).some(e => ['prepared', 'uncertain'].includes(e.status))) snapshot.state = 'active';
+  } else if (event.kind === 'repository-bind') {
+    if (!admitted.repositoryBinding) fail('ASDF_ENGINE_ADMISSION', 'a verified selected repository is required');
+    snapshot.repositoryBinding = admitted.repositoryBinding;
+    if (snapshot.plan.mode === 'request') {
+      snapshot.plan.workspacePath = admitted.repositoryBinding.repository.workspacePath;
+      snapshot.plan.graphHash = hashContent(canonical(snapshot.plan));
+      const choosing = snapshot.stages['repository-choice'];
+      if (choosing?.state === 'awaiting-approval') { choosing.state = 'completed'; choosing.question = null; }
+      if (snapshot.state === 'waiting' && !Object.values(snapshot.stages).some(a => ['awaiting-input', 'awaiting-approval'].includes(a.state))) snapshot.state = 'active';
+    }
+  } else if (event.kind === 'feedback-reconcile') {
+    if (admitted.feedback) snapshot.feedbackMarkers[admitted.feedback.feedbackId] = {
+      receipt: admitted.feedback.receipt, targetHash: admitted.feedback.targetHash, consumedAt: null,
+    };
+    snapshot.pendingFeedback = null; snapshot.state = 'active';
+    const design = stagesOf(snapshot.plan).find(s => s.id === 'hld-synthesis');
+    if (design) snapshot.stages[design.id].state = 'revising';
+    for (const id of ['design-review', 'design-approval']) {
+      if (snapshot.stages[id]) snapshot.stages[id] = { ...emptyAttempt(), number: snapshot.stages[id].number, history: snapshot.stages[id].history };
+    }
+    delete snapshot.approvals['design-approval'];
+    snapshot.blocker = 'Resolve accepted design feedback before implementation.';
+  } else if (event.kind === 'observation') {
+    if (!admitted.sourceIdentity || !admitted.sourceHash) fail('ASDF_ENGINE_ADMISSION', 'source-bound observation is required');
+    const previous = snapshot.observationIds[admitted.sourceIdentity];
+    if (previous && previous !== admitted.sourceHash) fail('ASDF_ENGINE_SOURCE_CONFLICT', 'observation identity was reused with changed content');
+    snapshot.observationIds[admitted.sourceIdentity] = admitted.sourceHash;
+    snapshot.observationEvents[admitted.sourceIdentity] = event.eventId;
+    if (admitted.hostCapture) snapshot.hostCaptures[admitted.hostCapture.runId] = admitted.hostCapture.source;
+    if (admitted.pr) snapshot.pr = admitted.pr;
+    if (admitted.children) {
+      snapshot.children = admitted.children;
+      if (snapshot.plan.mode !== 'request' && snapshot.plan.executionMode === 'container'
+        && (snapshot.stages.breakdown?.state === 'completed' || !snapshot.stages.breakdown)) snapshot.state = admitted.children.completed ? 'active' : 'waiting';
+    }
+    if (admitted.plan) {
+      snapshot.plan = admitted.plan;
+      for (const stage of stagesOf(admitted.plan)) snapshot.stages[stage.id] ??= emptyAttempt();
+    }
+    if (admitted.legacyProjection?.infrastructureError) {
+      snapshot.error = { code: 'ASDF_ENGINE_OBSERVATION_INCOMPLETE', message: String(admitted.legacyProjection.infrastructureError) };
+    } else {
+      if (snapshot.error?.code === 'ASDF_ENGINE_OBSERVATION_INCOMPLETE') snapshot.error = null;
+      if (admitted.authority && (!snapshot.authority || admitted.authority.observedAt >= snapshot.authority.observedAt)) snapshot.authority = admitted.authority;
+    }
+    if (admitted.legacyProjection?.stage === 'paused') {
+      snapshot.resumeState = snapshot.state === 'waiting' ? 'waiting' : 'active'; snapshot.state = 'paused'; snapshot.pauseReason = 'Current assignment does not permit execution.';
+    }
+  } else if (event.kind === 'start') {
+    if (snapshot.state !== 'active') fail('ASDF_ENGINE_TRANSITION', 'start requires an active workflow');
+    const directive = nextFromSnapshot(context, snapshot);
+    if (!('ticket' in directive) || !sameValue(directive.ticket, event.ticket)) fail('ASDF_ENGINE_STALE', 'start only the exact emitted ticket');
+    const a = snapshot.stages[event.stageId] ??= emptyAttempt();
+    if (!['pending', 'revising', 'failed'].includes(a.state)) fail('ASDF_ENGINE_TRANSITION', 'the stage is already started');
+    if (a.attemptId) a.history.push({ attemptId: a.attemptId, state: a.state, evidence: a.evidence });
+    a.number++; a.attemptId = event.attemptId; a.actionId = event.actionId; a.inputs = event.ticket.inputs;
+    a.state = event.ticket.kind === 'ask' ? 'awaiting-approval' : 'running'; a.question = null;
+    if (directive.kind === 'ask') {
+      a.question = { id: directive.questionId, target: directive.target, prompt: directive.prompt, choices: directive.choices };
+      snapshot.state = 'waiting';
+    }
+    if (event.ticket.effect) snapshot.effects[event.ticket.effect.effectId] = { ...event.ticket.effect, status: 'prepared', returnedId: null, source: null };
+  } else {
+    const a = admittedBinding(snapshot, event);
+    if (snapshot.state === 'paused') fail('ASDF_ENGINE_TRANSITION', 'resume paused work before applying results');
+    if (event.kind === 'effect-result') {
+      const e = snapshot.effects[event.effectId];
+      if (!e || e.actionId !== event.actionId || e.attemptId !== event.attemptId || e.status === 'confirmed') fail('ASDF_ENGINE_EFFECT', 'effect is not the exact unresolved prepared operation');
+      e.status = event.outcome; e.source = event.source; e.returnedId = event.returnedId;
+      if (event.outcome === 'confirmed') {
+        if (admitted.pr) snapshot.pr = admitted.pr;
+        for (const output of admitted.outputs ?? []) snapshot.artifacts[output.id] = output;
+        a.outputs = admitted.outputs ?? [];
+        a.state = 'completed';
+        if (snapshot.plan.mode === 'request') snapshot.plan.resolvedWork = admitted.resolvedWork ?? null;
+        snapshot.state = snapshot.plan.mode === 'request' ? 'completed' : 'active';
+      } else if (event.outcome === 'not-applied') { a.state = 'failed'; snapshot.state = 'blocked'; snapshot.blocker = 'External operation was confirmed not applied; an explicit retry is required.'; }
+    } else if (event.kind === 'decision') {
+      if (event.decision === 'retry') {
+        if (a.state !== 'failed') fail('ASDF_ENGINE_TRANSITION', 'retry is only for an explicitly failed attempt');
+        a.state = 'revising'; snapshot.state = 'active'; snapshot.blocker = null; snapshot.error = null;
+      } else {
+        if (!['awaiting-input', 'awaiting-approval'].includes(a.state) || !a.question) fail('ASDF_ENGINE_TRANSITION', 'no current recorded question awaits this decision');
+        if (a.state === 'awaiting-input' && event.decision === 'approve') fail('ASDF_ENGINE_APPROVAL_REQUIRED', 'an information answer cannot approve a technical stage');
+        if (!a.question.choices.includes(event.decision) && event.decision !== 'answer') fail('ASDF_ENGINE_TRANSITION', 'decision is not allowed for this question');
+        if (snapshot.plan.mode === 'request') {
+          if (event.decision === 'cancel') { snapshot.plan.canceled = true; snapshot.state = 'completed'; }
+          else if (event.decision === 'local' || event.decision === 'ado') { snapshot.plan.tracking = event.decision; snapshot.state = 'active'; }
+          else fail('ASDF_ENGINE_TRANSITION', 'use compile for an explicit profile selection');
+          a.state = 'completed';
+        } else if (event.decision === 'approve') {
+          const stage = stagesOf(snapshot.plan).find(s => s.id === event.stageId);
+          if (!stage || stage.approval === 'none') fail('ASDF_ENGINE_APPROVAL_REQUIRED', 'this stage has no human approval gate');
+          a.state = 'completed'; snapshot.state = 'active';
+          snapshot.approvals[event.stageId] = { target: a.question.target, questionId: a.question.id, source: event.source, at: admitted.approvalAt ?? at };
+          for (const output of admitted.outputs ?? []) snapshot.artifacts[output.id] = output;
+          if (snapshot.plan.executionMode === 'container' && event.stageId === 'breakdown') snapshot.state = snapshot.children?.completed ? 'active' : 'waiting';
+        } else if (event.decision === 'answer') {
+          if (a.state !== 'awaiting-input' || !admitted.answer) fail('ASDF_ENGINE_ADMISSION', 'an actual recorded information answer is required');
+          a.answers.push({ questionId: a.question.id, answer: admitted.answer, source: event.source, at: admitted.approvalAt ?? at });
+          a.evidence.push(event.source);
+          a.state = a.outputs.length ? 'revising' : 'running'; snapshot.state = 'active';
+        }
+        else if (event.decision === 'change') {
+          a.state = 'revising'; snapshot.state = 'active'; delete snapshot.approvals[event.stageId];
+          const producer = stagesOf(snapshot.plan).find(s => s.produces.some(o => a.question!.target.artifacts.some(x => x.path === snapshot.artifacts[o.id]?.path)));
+          if (producer) snapshot.stages[producer.id].state = 'revising';
+        }
+      }
+    } else if (event.kind === 'stage-result') {
+      if (!['running', 'revising'].includes(a.state)) fail('ASDF_ENGINE_TRANSITION', 'only the exact running/revising attempt can report');
+      if (a.state === 'revising' && !['failed', 'skip'].includes(event.outcome)) fail('ASDF_ENGINE_TRANSITION', 'start the revised attempt before reporting its completion');
+      const stage = stagesOf(snapshot.plan).find(s => s.id === event.stageId)!;
+      a.outputs = admitted.outputs ?? []; a.evidence = event.evidence;
+      for (const output of a.outputs) snapshot.artifacts[output.id] = output;
+      if (['complete', 'ready-for-approval'].includes(event.outcome)) {
+        for (const downstream of stagesOf(snapshot.plan)) {
+          const prior = snapshot.stages[downstream.id];
+          if (downstream.id === event.stageId || prior.state !== 'completed'
+            || !prior.inputs.some(p => snapshot.artifacts[p.id]?.sha256 !== p.sha256)) continue;
+          const approval = snapshot.approvals[downstream.id];
+          if (approval && downstream.approval === 'design' && targetFor(downstream, snapshot, context).hash === approval.target.hash) continue;
+          prior.history.push({ attemptId: prior.attemptId!, state: prior.state, evidence: prior.evidence });
+          snapshot.stages[downstream.id] = { ...emptyAttempt(), number: prior.number, history: prior.history };
+          delete snapshot.approvals[downstream.id];
+        }
+      }
+      if (event.outcome === 'complete') {
+        if (stage.approval !== 'none') fail('ASDF_ENGINE_APPROVAL_REQUIRED', 'technical results cannot supply a human gate decision');
+        a.state = 'completed'; snapshot.state = 'active';
+        if (stage.id === 'close-out') snapshot.state = 'completed';
+      } else if (event.outcome === 'ready-for-approval') {
+        if (stage.approval === 'none') fail('ASDF_ENGINE_TRANSITION', 'this technical stage has no approval gate');
+        const target = { hash: hashContent(canonical({ subject: snapshot.subject, gate: stage.approval, artifacts: a.outputs })),
+          artifacts: a.outputs.map(({ path, sha256 }) => ({ path, sha256 })) };
+        a.question = { id: event.actionId, prompt: 'Decide on the complete current target.', choices: ['approve', 'change'], target };
+        a.state = 'awaiting-approval'; snapshot.state = 'waiting';
+      } else if (event.outcome === 'input-required') {
+        a.state = 'awaiting-input'; a.question = event.question!; snapshot.state = 'waiting';
+      } else if (event.outcome === 'skip') {
+        if (stage.decision.value !== 'false' || !event.reason) fail('ASDF_ENGINE_SKIP', 'only evidence-backed nonapplicability can skip a selected stage');
+        a.state = 'skipped'; snapshot.state = 'active';
+      } else {
+        a.state = 'failed';
+        a.evidence = [...a.evidence, event.failure!.source];
+        if (event.failure!.kind === 'infrastructure') { snapshot.error = { code: 'ASDF_ENGINE_EXECUTION_FAILED', message: event.failure!.reason }; snapshot.state = 'active'; }
+        else { snapshot.state = 'blocked'; snapshot.blocker = event.failure!.reason; }
+      }
+    }
+  }
+  if (admitted.sourceIdentity && admitted.sourceHash) {
+    snapshot.observationIds[admitted.sourceIdentity] = admitted.sourceHash;
+    snapshot.observationEvents[admitted.sourceIdentity] = event.eventId;
+  }
+  snapshot.revision++; snapshot.updatedAt = at;
+  return snapshot;
+}

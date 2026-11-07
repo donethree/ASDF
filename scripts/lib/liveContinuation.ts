@@ -172,6 +172,25 @@ function pendingInteractions(id: number): LiveInteraction[] {
   return names.filter(name => name.endsWith('.json') && uuid(name.slice(0, -5)))
     .map(name => readInteraction(id, name.slice(0, -5))).filter(r => r.status === 'pending');
 }
+// Task 5 can reuse this pure owner without calling readDesignFeedback, whose
+// existing compatibility behavior repairs missing markers while reading.
+export function inspectDesignFeedback(id: number): {
+  pending: ReturnType<typeof pendingDesignRevision>; interaction: LiveInteraction | null; repair: boolean;
+} {
+  const item = getItem(id), target = designTarget(item), pending = pendingDesignRevision(item);
+  if (pending) return { pending, interaction: pending.source === 'session' ? readInteraction(id, pending.feedbackId) : null, repair: false };
+  let names: string[];
+  try { names = readdirSync(artifactPath(id, 'live-interactions')); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { pending: null, interaction: null, repair: false }; throw error; }
+  const matching = names.filter(name => name.endsWith('.json') && uuid(name.slice(0, -5)))
+    .map(name => readInteraction(id, name.slice(0, -5)))
+    .filter(r => r.kind === 'feedback' && target && sameDesignTarget(r.target, target))
+    .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt) || a.interactionId.localeCompare(b.interactionId));
+  // Consumed feedback is retained in the state marker until a newer target
+  // supersedes it. A recorded comment alone does not prove consumption.
+  const interaction = matching.at(-1) ?? null;
+  return { pending: null, interaction, repair: interaction !== null };
+}
 function ensureFeedbackMarker(id: number, receipt: LiveInteraction): void {
   currentTarget(id, receipt.target);
   const current = pendingDesignRevision(getItem(id));

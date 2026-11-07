@@ -537,9 +537,9 @@ On Windows, use a drive-qualified context/worktree path for shell builds. `task-
 ### Local work foundation
 
 The CLI also supports local work without an ADO work item, MCP access or
-`asdf.config.json`. This is the storage/execution foundation, not yet a
-conversational workflow controller or approval engine. The existing setup
-wizard and skills remain ADO-oriented.
+`asdf.config.json`. The foundation below is shared with the deterministic
+engine; conversational controller integration remains separate. The existing
+setup wizard and skills remain ADO-oriented.
 
 Local identity is stored at `<context>\local\<uuid>\work.json`. Creation writes
 a complete version-2 record under `<context>\.local-work-pending` before
@@ -718,11 +718,192 @@ MIT, the same license as Superpowers. See [LICENSE](LICENSE), which also keeps S
 The library compiler in `scripts/lib/profiles.ts` prepares deterministic plans
 from `workflows/profiles/` and `workflows/stages/`. It supports exactly Feature,
 Bugfix, Refactor and Express, with explicit version-2 custom harness replacements.
-This is not yet connected to conversational execution: compiling a plan does
+The deterministic engine below consumes these plans. Compilation itself does
 not run skills, approve a design, prove eligibility, perform checks or deliver
-code. Existing commands and skills retain their current behavior. See
+code. Conversational controller/worker integration and legacy setter adaptation
+remain separate work; existing skills do not yet drive this protocol. See
 [Declarative workflow compiler](ARCHITECTURE.md#declarative-workflow-compiler)
 for the library contract and customization boundaries.
+
+## Deterministic engine protocol
+
+Both `node "<plugin root>\asdf.js" engine ...` and
+`node "<plugin root>\scripts\asdf.ts" engine ...` call the same library.
+Run `engine --help` for exact event fields. JSON fields are case-sensitive;
+unknown fields, incompatible event kinds and duplicate flags are errors.
+No engine command calls ADO or dispatches a host worker.
+
+| Operation | Arguments |
+|---|---|
+| `open` | `-File <open.json>` |
+| `next`, `status`, `resume`, `recover` | Exactly `-Work <key>` or `-Request <uuid>` |
+| `start`, `report`, `decide`, `observe` | `-File <payload.json>` |
+| `pause` | `-Work <key> -File <pause.json>` |
+| `compile` | `-File <selection.json>` |
+
+Open existing work with `{eventId,work,selection?}`. A selection is
+`{profile,options}`, using exactly `feature`, `bugfix`, `refactor` or `express`
+and the compiler's `delivery`, optional `variant`, `facts`, `externalInputs`,
+`harness`, `workSelection` and `capabilities`. `definitionRoot` is deliberately
+not public. Without a selection, historical work uses an internal remaining-work
+adapter, never a fifth profile or retroactive Feature conversion.
+
+Before work exists, open `{eventId,request:{title,tracking?,workspacePath?,
+selection?,adoTarget?}}`. Tracking is null, local or ado. ADO creation needs
+the exact `{org,project,kind,type,parentId,assignee,areaPath,iterationPath}`;
+`kind` is parent/task/feature and `parentId` is a positive ID or null.
+The request is `<context>\engine-requests\<uuid>.json`; its journal, effects
+and source files are under `<context>\engine-requests\<uuid>\`.
+Creation is a prepared typed effect for the controller, not an implicit ADO
+call. Confirmation binds the real returned identity, not title matching.
+Resolved requests return their recorded work key; cancellation creates no work.
+Pre-work selections use the same compiler validation as work plans. Supplying
+the missing profile settles its intake question without a design approval.
+PR intake without a repository asks for `observe` / `repository-bind`, carrying
+`workspacePath` and a sourced `repository-selection` bound to that exact request.
+The shared repository validator selects its registered ADO workspace; no
+checkout is created. Local creation effects retain the chosen `delivery`, and
+confirmation rejects a returned work record with another delivery mode.
+
+`next`/`status` never write, including for legacy work without sidecars.
+Equal authoritative inputs produce the same ticket. Start the entire emitted
+ticket before work/questions/effects. The successful start returns the current
+revision and ticket. A duplicate start means reconcile, **not dispatch again**.
+Use that subject, graph, stage, action and attempt for the response:
+
+```json
+{
+  "schemaVersion": 2,
+  "eventId": "one-stable-outcome-id",
+  "subject": {"kind": "work", "key": "local:<uuid>"},
+  "expectedRevision": 2,
+  "graphHash": "<sha256>",
+  "stageId": "investigation",
+  "attemptId": "<from-start>",
+  "actionId": "<from-start>",
+  "kind": "stage-result",
+  "outcome": "complete",
+  "outputs": [{"path": "<declared artifact>", "sha256": "<sha256>"}],
+  "evidence": []
+}
+```
+
+Other report outcomes are `input-required` (a recorded question), `failed`
+(a sourced infrastructure/check/business failure), `ready-for-approval`
+(only an applicable gate), or an evidence-backed applicability `skip`.
+`effect-result` instead carries `effectId`, outcome confirmed/uncertain/not-applied,
+the actual `returnedId` or null, and a source file proof.
+`decide` accepts a `decision` event with approve/change/answer/retry/cancel/local/ado
+and its source proof. `observe` accepts an `observation` with its source proof.
+Pause input is `{schemaVersion:2,eventId,expectedRevision,reason,source}`.
+Compile input is `{eventId,work|request,expectedRevision?,selection?}`:
+without expectedRevision it materializes only a derived work cache; omitting
+selection preserves its existing explicit profile/compatibility route.
+An explicit selection and expectedRevision adopt a plan through the owner.
+Plan revisions preserve unchanged content approvals and invalidate affected
+dependent results, not all completed work. Concurrency reissuance is not a
+new design target.
+
+### Sources and mandatory evidence
+
+A proof is `{path,sha256}`. Output/source paths must physically remain inside
+that subject's artifact root, including through links. Fact evidence files
+are version-2 `fact` records binding workKey, fact name, value and the original
+captured user message. A user source is
+`{kind:"host-message",sessionId,messageId,role:"user",text,observedAt}`;
+the engine does not interpret approval keywords in that message.
+
+Human decision records are
+`{schemaVersion:2,kind:"human-decision",subject,questionId,targetHash,decision,
+answer,source}`. Their original question/content target is mandatory.
+Human pause records use `kind:"human-request"` and `request:"pause"`.
+Receipts describe captured observations, not cryptographic proof of identity.
+Controllers must supply actual host/provider sources, never invent them.
+
+Review records bind subject, stageId, attemptId, actionId, scope task/self/design,
+exact inputs/outputs, current head and ancestor base, verdict pass, empty
+unresolved findings, a hashed report, and a captured completed host-run source
+with reviewer role/runId/time **and a hashed original captured host result**.
+That version-2 `host-observation` binds the same subject/stage/attempt/action,
+runId, role, status, time, scope, inputs/outputs, head/base and optional taskNumber.
+Its `finalMessage:{id,text}` is the original structured reviewer return
+`{verdict,findings,report}`; report text must match the actual hashed report file.
+A plausible receipt header without this original result is not admitted.
+Task reviews also name their taskNumber.
+Implementation needs distinct task numbers and a test/review receipt for every
+task; full routes additionally match the actual plan's Task N sections.
+Verification uses actual repository commands, not a worker `testsPassed` flag.
+The library's `executeTestEvidence(work,ticket,scope,taskNumber,base)` runs the
+existing SDD task helper for task scope and `runVerificationCommand` for final
+scope. Final checks do not create fictitious completed implementation tasks.
+It pins package.json and runs all applicable build/test/lint/typecheck scripts
+for final scope. Non-Node policies require an explicit adapter; missing policy
+or proof fails, rather than silently reducing the verification floor.
+
+`test-execution` records include the actual runId, bindings, scope, current
+head/base/root/branch, taskNumber, source-bound policy and individual command/
+exit/log proofs. A baseline, diff package, structural delivery JSON or ledger
+summary is not a review receipt. `check` records are the strict sensor seam:
+exact definition hash, bindings, inputs/outputs, head/base, pass outcome,
+findings, covered criteria/evidence and the actual captured executor.
+Acceptance uses a captured original `{outcome,findings,coverage}` return;
+other blocking deterministic document sensors fail explicitly until Task 6
+provides their actual executor/receipt adapter, never a reviewer assertion.
+Missing blocking-check proof fails explicitly; advisory sensors are not passes.
+
+Provider observations use
+`{schemaVersion:2,kind:"provider-observation",subject,provider:"ado",target,
+revision,observedAt,complete,signals}`. Assignment and governing state must be
+actually observed before ADO execution. Incomplete reads yield infrastructure
+errors, never approval or business completion. Existing legacy signal meaning
+and source ordering remain in their shared helper.
+The governing `signals.workItem.id` must match the explicitly selected work.
+
+An ADO Feature container uses an engine-owned parent-route wrapper over the
+compiler's selected profile: intake/breakdown/actual child wait/close-out, never
+parent implementation or retrofitted HLD gates. Complete child observations
+carry unique IDs, this actual parentId, and state categories; terminal outcome
+is children-completed, not a fictitious parent PR merge.
+Unstarted local records may use their already explicit stored profile; historical
+in-progress work uses its remaining compatibility route and original progress.
+
+PR effects bind repository and source HEAD before creation/merge.
+`effect-observation` records bind the exact effect/operation/outcome/returnedId,
+source identity/time/completeness, and actual result
+`{provider:"ado",repository,id,sourceHead,status,mergeCommit}`.
+Creation confirms an active real PR; merge confirmation requires completed
+status and the provider's actual merge commit. `pr-approval` sources bind
+subject/question/target, repository/prId/head, actual reviewers/votes,
+policies, build, threads and a complete identified provider snapshot. Chat
+cannot supply PR votes. Local delivery retains a verified, reviewed branch
+and records done, never fictitious merged status.
+
+### Persistence and recovery
+
+The sole new mutation service prepares version-2 transition records with exact
+before/after images and hashes **before** replacing workflow/projection files.
+`workflow.json`, `engine\transitions\`, `engine\effects\` and the compiled-plan
+cache are additive. Existing v1/v2 projections retain their version.
+Legacy queries/adoption preserve approval/task history; receipt-only legacy
+or local feedback yields pure reconcile and blocks stale approval.
+`inspectDesignFeedback` and `inspectLocalDesignFeedback` expose the pure seam
+for the later legacy/live adapters; reconciliation records the existing receipt,
+not another approval/comment. Feedback consumption/publication callers remain
+the later shared-owner integration, never an unconditional guard bypass.
+
+Prepared transitions recover only files matching recorded before/after states.
+An unexpected third state is a conflict; no guessed rollback/overwrite occurs.
+Identical committed reports return the recorded result; changed event-ID reuse
+fails. Post-commit derived-view failure reports `operationApplied:true`, so
+reread rather than repeat the work. Slow evidence checks/processes run outside
+short write guards, with fingerprints/HEAD/authority revalidated at commit.
+No session ownership lock or portfolio scheduler is introduced.
+
+This is process-interruption recovery for cooperating writers, not power-loss
+durability or filesystem-based exactly-once external delivery. Missing result
+identity means reconcile the exact provider target before retrying. Existing
+legacy public setters are not yet adapted; a protected projection change outside
+the journal is an explicit authority conflict, not another engine state owner.
 
 ## Credits
 
