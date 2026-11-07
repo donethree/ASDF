@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
-import { getItem, itemPath, newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { getItem, itemPath, newItem } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { lockItem, unlockItem } from '../scripts/lib/lock.ts';
 import { git, newContext, newItemWorktree, runCli, type TestContext } from './helpers.ts';
 

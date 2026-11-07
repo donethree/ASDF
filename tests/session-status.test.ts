@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
-import { setItem, setItemStage } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { getSessionStatus, refreshSessionStatus } from '../scripts/lib/sessionStatus.ts';
 import { sessionPath } from '../scripts/lib/sessions.ts';
 import { artifactPath } from '../scripts/lib/artifacts.ts';
 import { runWorker } from '../scripts/lib/worker.ts';
 import { writeWorkerClaim } from '../scripts/lib/workerLease.ts';
 import { unlockItem } from '../scripts/lib/lock.ts';
-import { runCli } from './helpers.ts';
+import { runCli, providerSnapshotFixture } from './helpers.ts';
+import { invokeSignals } from '../scripts/lib/signals.ts';
 import { fakeExecutable, sessionFixture } from './session-fixtures.ts';
 
 describe('session observation', () => {
@@ -79,27 +80,31 @@ describe('session observation', () => {
     writeWorkerClaim(42, { schemaVersion: 1, itemId: 42, runId: request.runId, owner: request.owner, sessionId: request.sessionId,
       host: 'test', runnerPid: process.pid, childPid: null, phase: 'running', heartbeatAt: new Date().toISOString() });
     const signals = artifactPath(42, 'test-signals.json');
-    writeFileSync(signals, JSON.stringify({ workItem: { assignedToMe: false } }));
+    writeFileSync(signals, JSON.stringify(providerSnapshotFixture(42, { workItem: { assignedToMe: false, stateCategory: 'InProgress' } })));
     assert.equal(runCli('signals', '-Id', '42', '-File', signals).json.processed, true);
     assert.equal(getSessionStatus(42).stage, 'paused');
-    assert.equal(runCli('stage', '-Id', '42', '-Stage', 'done').code, 0);
-    assert.equal(JSON.parse(readFileSync(sessionPath(42, 'status.json'), 'utf8')).stage, 'done');
+    writeFileSync(signals, JSON.stringify({ title: 'Updated display' }));
+    assert.equal(runCli('item-set', '-Id', '42', '-File', signals).code, 0);
+    assert.equal(JSON.parse(readFileSync(sessionPath(42, 'status.json'), 'utf8')).stage, 'paused');
   });
 
   it('reports projection failure after applied workflow progress', () => {
     mkdirSync(sessionPath(42, 'status.md'));
-    const result = runCli('stage', '-Id', '42', '-Stage', 'awaiting-answers');
+    const file = artifactPath(42, 'observed-reassignment.json');
+    writeFileSync(file, JSON.stringify(providerSnapshotFixture(42, { workItem: { assignedToMe: false, stateCategory: 'InProgress' } })));
+    const result = runCli('signals', '-Id', '42', '-File', file);
     assert.equal(result.code, 1);
     assert.equal(result.json.error, 'ASDF_SESSION_STATUS_FAILED');
     assert.equal(result.json.operationApplied, true);
-    assert.equal(runCli('item', '-Id', '42').json.stage, 'awaiting-answers');
+    assert.equal(runCli('item', '-Id', '42').json.stage, 'paused');
   });
 
   it('keeps a good transcript when a later export is absent', async () => {
     unlockItem(42, fixture.request.owner);
     assert.equal((await runWorker({ id: 42, passId: 'a' }, fakeExecutable('worker'))).status, 'completed');
     const before = readFileSync(sessionPath(42, 'transcript.md'), 'utf8');
-    setItemStage(42, 'answers-received');
+    const answeredAt = new Date(Date.now() + 1000).toISOString();
+    invokeSignals(42, providerSnapshotFixture(42, { hld: { comments: [{ id: 201, text: 'Keep it compatible', author: 'User', createdAt: answeredAt }] } }, answeredAt));
     const next = await runWorker({ id: 42, passId: 'b' }, fakeExecutable('worker-no-export'));
     assert.equal(next.status, 'completed');
     assert.equal(next.observationError?.code, 'ASDF_SESSION_EXPORT_FAILED');

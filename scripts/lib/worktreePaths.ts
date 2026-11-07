@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
-import { getItem, getItems, setItem } from './items.ts';
+import { getItem, getItems } from './itemStore.ts';
 import { physical, inside, stat } from './localState.ts';
 import { adoWorkspaceRecords, contextPath, getConfig, validateContextPath, withSettingsGuard } from './settings.ts';
 import { withItemGuard } from './workerLease.ts';
@@ -10,6 +10,9 @@ import { fail } from './util.ts';
 import { getLocalConfig } from './localConfig.ts';
 import { internalWorkStore, refreshWork, withLocalWorkGuard, workCheckouts, type WorkContext } from './work.ts';
 import { branchPrefix } from './settings.ts';
+import { applyEngineEvent } from './engine.ts';
+import { adapterEvent } from './engineAdapters.ts';
+import { resolveWork } from './work.ts';
 
 // Location is chosen independently of artifact storage. It must not overlap
 // protected checkouts, item artifacts or another active item's worktree.
@@ -44,7 +47,7 @@ function validateLocation(workKey: string, path: string): string {
 }
 
 export function reserveWorktreePath(id: number, _owner = ''): { path: string; reused: boolean; maxLength: number } {
-  return withSettingsGuard(() => withItemGuard(id, () => {
+  {
     const item = getItem(id);
     if (item.kind === 'feature' || !item.repo?.clonePath || !item.repo?.branch) fail('ASDF_EXECUTION_CONTEXT', 'choose a code repository and recorded branch before reserving a worktree');
     if (item.repo.worktreePath) {
@@ -63,11 +66,12 @@ export function reserveWorktreePath(id: number, _owner = ''): { path: string; re
       const path = join(parent, randomBytes(3).toString('hex'));
       if (existsSync(path) || getItems().some(i => i.repo?.worktreePath?.toLowerCase() === path.toLowerCase())) continue;
       validateWorktreeLocation(id, path);
-      setItem(id, { repo: { worktreePath: path } });
+      const work = resolveWork(`ado:${item.org}:${id}`);
+      applyEngineEvent(work, adapterEvent(work, 'worktree-reservation', { path }));
       return { path, reused: false, maxLength: MAX_WORKTREE_PATH_LENGTH };
     }
     fail('ASDF_WORKTREE_PATH_UNAVAILABLE', 'could not reserve an unused short worktree path');
-  }));
+  }
 }
 
 export function validateWorkWorktreeLocation(work: WorkContext, path: string): string {
@@ -78,7 +82,7 @@ export function reserveWorkWorktreePath(work: WorkContext): { path: string; reus
   const current = refreshWork(work);
   if (current.ref.kind === 'ado') return reserveWorktreePath(current.legacyId!);
   const uuid = current.ref.uuid;
-  return withLocalWorkGuard(current, () => {
+  {
     const record = internalWorkStore.readLocal(current.key);
     if (!record.repository) fail('ASDF_EXECUTION_CONTEXT', 'select a configured Git workspace before reserving a worktree');
     const prefix = branchPrefix();
@@ -96,11 +100,9 @@ export function reserveWorkWorktreePath(work: WorkContext): { path: string; reus
       const path = join(parent, randomBytes(3).toString('hex'));
       if (existsSync(path) || workCheckouts().some(w => w.codeRoot.toLowerCase() === path.toLowerCase())) continue;
       const root = validateLocation(current.key, path);
-      record.repository.checkout = { codeRoot: path, physicalPath: root, branch: `${prefix}/${uuid}`,
-        reason: 'Reserved location; not a created checkout', recordedAt: new Date().toISOString(), head: null };
-      internalWorkStore.writeLocal(record);
+      applyEngineEvent(current, adapterEvent(current, 'worktree-reservation', { path }));
       return { path, reused: false, maxLength: MAX_WORKTREE_PATH_LENGTH };
     }
     fail('ASDF_WORKTREE_PATH_UNAVAILABLE', 'could not reserve an unused short local worktree path');
-  });
+  }
 }

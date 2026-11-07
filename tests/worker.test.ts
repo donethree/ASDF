@@ -6,14 +6,16 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { beforeEach, describe, it } from 'node:test';
-import { getItem, newItem, setItemStage } from '../scripts/lib/items.ts';
+import { getItem, newItem } from '../scripts/lib/items.ts';
+import { fixtureStage as setItemStage } from './helpers.ts';
 import { getQueueReport } from '../scripts/lib/queue.ts';
 import { runWorker } from '../scripts/lib/worker.ts';
 import { completeWorker, listRuns, readBinding, recoverSession, runPath, sessionPath } from '../scripts/lib/sessions.ts';
 import { readWorkerClaim } from '../scripts/lib/workerLease.ts';
 import { getConfig, setConfig } from '../scripts/lib/settings.ts';
 import { getSessionStatus } from '../scripts/lib/sessionStatus.ts';
-import { CLI, REPO, newContext, newFolder, runCli } from './helpers.ts';
+import { CLI, REPO, newContext, newFolder, runCli, providerSnapshotFixture } from './helpers.ts';
+import { invokeSignals } from '../scripts/lib/signals.ts';
 import { fakeExecutable } from './session-fixtures.ts';
 
 describe('persistent item runner', () => {
@@ -49,7 +51,8 @@ describe('persistent item runner', () => {
     writeFileSync(runFile, JSON.stringify({ ...firstRun, schemaVersion: 1, request: historicalRequest }));
     const historicalRunBytes = readFileSync(runFile, 'utf8');
     const historicalRequestBytes = readFileSync(requestFile, 'utf8');
-    setItemStage(42, 'answers-received');
+    const answeredAt = new Date(Date.now() + 1000).toISOString();
+    invokeSignals(42, providerSnapshotFixture(42, { hld: { comments: [{ id: 201, text: 'Choose the compatible API', author: 'User', createdAt: answeredAt }] } }, answeredAt));
     const second = await runWorker({ id: 42, passId: 'pass-b' }, fakeExecutable('worker'));
     assert.equal(second.status, 'completed', `${JSON.stringify(second)}\n${diagnostics(second.runId)}`);
     assert.equal(second.sessionId, first.sessionId);
@@ -159,8 +162,16 @@ describe('persistent item runner', () => {
     newItem({ id: 43, org: 'contoso', project: 'Storage', kind: 'task', type: 'Task', title: 'Code change' });
     setItemStage(43, 'new');
     const file = join(newFolder(), 'child-patch.json');
-    writeFileSync(file, JSON.stringify({ ado: { implIds: [43] } }));
-    assert.equal(runCli('item-set', '-Id', '42', '-File', file).code, 0);
+    writeFileSync(file, JSON.stringify({ schemaVersion: 2, kind: 'provider-relation-result', subject: { kind: 'work', key: 'ado:contoso:43' },
+      role: 'parent', provider: 'ado', observedAt: new Date().toISOString(), complete: true, resultId: 'actual-parent-link',
+      workItem: { id: 43, parentId: 42, assignedToMe: true, stateCategory: 'InProgress' }, parent: { stateCategory: 'InProgress' },
+      records: [{ id: 42, org: 'contoso', project: 'Storage', type: 'User Story', parentId: null, assignedToMe: true, stateCategory: 'InProgress' }] }));
+    assert.equal(runCli('work-relations', '-Id', '43', '-Role', 'parent', '-File', file).code, 0);
+    writeFileSync(file, JSON.stringify({ schemaVersion: 2, kind: 'provider-relation-result', subject: { kind: 'work', key: 'ado:contoso:42' },
+      role: 'implementation', provider: 'ado', observedAt: new Date().toISOString(), complete: true, resultId: 'actual-implementation-child',
+      workItem: { id: 42, assignedToMe: true, stateCategory: 'InProgress' },
+      records: [{ id: 43, org: 'contoso', project: 'Storage', type: 'Task', parentId: 42, assignedToMe: true }] }));
+    assert.equal(runCli('work-relations', '-Id', '42', '-Role', 'implementation', '-File', file).code, 0);
     assert.equal((await runWorker({ id: 43, passId: 'a' }, fakeExecutable())).status, 'deferred');
     assert.equal(readBinding(43), null);
   });

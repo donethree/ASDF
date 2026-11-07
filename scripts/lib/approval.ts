@@ -1,4 +1,5 @@
 import { fail, isObject, prop } from './util.ts';
+import { readRecordVersion } from './recordVersion.ts';
 
 export type DesignTarget = { designId: number; version: number; requestedAt: string | null; roundPostedAt: string | null };
 export type PendingFeedback = {
@@ -15,6 +16,7 @@ export function validateDesignTarget(value: unknown): DesignTarget {
     || !(value.roundPostedAt === null || validTime(value.roundPostedAt))) {
     fail('ASDF_DESIGN_INVALID', 'invalid design target');
   }
+  if (value.schemaVersion !== undefined) readRecordVersion(value, 'ASDF_DESIGN_INVALID', 'nested design target');
   return { designId: value.designId, version: value.version, requestedAt: value.requestedAt, roundPostedAt: value.roundPostedAt };
 }
 export function designTarget(state: unknown): DesignTarget | null {
@@ -27,9 +29,25 @@ export function designTarget(state: unknown): DesignTarget | null {
 export function sameDesignTarget(a: DesignTarget, b: DesignTarget): boolean {
   return a.designId === b.designId && a.version === b.version && a.requestedAt === b.requestedAt && a.roundPostedAt === b.roundPostedAt;
 }
+export function ownsDesign(state: unknown): boolean {
+  const ado = prop(state, 'ado'), hld = prop(state, 'hld');
+  return prop(hld, 'designDriver') !== 'shared' && (prop(ado, 'hldOwned') === true
+    || prop(state, 'kind') === 'feature' && prop(ado, 'hldId') === prop(state, 'id'));
+}
+export function assertDesignPublication(state: unknown, expected: DesignTarget, version: number, requestedAt: string): DesignTarget {
+  const target = designTarget(state);
+  if (!target || !sameDesignTarget(target, validateDesignTarget(expected))) fail('ASDF_LIVE_TARGET_CHANGED', 'design version/request changed; refresh the actual target');
+  if (!ownsDesign(state)) fail('ASDF_DESIGN_NOT_OWNED', 'cannot publish a shared design');
+  if (!Number.isSafeInteger(version) || version <= target.version || !validTime(requestedAt)
+    || Date.parse(requestedAt) < Date.parse(target.requestedAt ?? '1970-01-01')) fail('ASDF_BAD_ARGUMENT', 'publish a newer version and request cutoff');
+  const pending = pendingDesignRevision(state);
+  if (pending && (!pending.recordedAt || !pending.consumedAt || Date.parse(requestedAt) <= Date.parse(pending.receivedAt))) fail('ASDF_DESIGN_REVISION_PENDING', 'record and consume original feedback before publishing the revision');
+  return target;
+}
 export function pendingDesignRevision(state: unknown): PendingFeedback | null {
   const value = prop(prop(state, 'hld'), 'pendingFeedback');
   if (value === null || value === undefined) return null;
+  if (isObject(value) && value.schemaVersion !== undefined) readRecordVersion(value, 'ASDF_DESIGN_INVALID', 'nested pending feedback');
   if (!isObject(value) || typeof value.feedbackId !== 'string' || !value.feedbackId
     || !validTime(value.receivedAt) || !['session', 'ado'].includes(value.source)
     || !(value.recordedAt === null || validTime(value.recordedAt))

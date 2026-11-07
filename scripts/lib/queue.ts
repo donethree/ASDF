@@ -1,5 +1,5 @@
 // The bg-orch work queue: actionable items, most-finished work first.
-import { STAGE_PRIORITY, getItems, itemPath, managedChildReason } from './items.ts';
+import { STAGE_PRIORITY, getItems, itemPath, managedChildReason } from './itemStore.ts';
 import { isLocked } from './lock.ts';
 import { readWorkerClaim, workerNeedsRecovery } from './workerLease.ts';
 import { isLiveReserved, readLiveWatch } from './liveWatch.ts';

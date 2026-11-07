@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { itemPath } from './items.ts';
+import { itemPath } from './itemStore.ts';
 import { fail } from './util.ts';
 import { inside, physical } from './localState.ts';
 export { atomicJson, atomicText, check, inside, object, optionalJson, physical, stat, text, time, uuid } from './localState.ts';

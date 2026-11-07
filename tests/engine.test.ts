@@ -9,16 +9,21 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { setSettings } from '../scripts/lib/settings.ts';
 import { createLocalWork, resolveWork } from '../scripts/lib/work.ts';
-import { getItem, newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { getItem, newItem } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { setLocalConfig } from '../scripts/lib/localConfig.ts';
 import { recordWorkCheckout } from '../scripts/lib/sourceBranch.ts';
 import { runBaseline } from '../scripts/lib/sdd.ts';
-import { git, newContext, newFolder, newItemWorktree, newRepoWithTwoCommits, REPO } from './helpers.ts';
+import { git, newContext, newFolder, newItemWorktree, newRepoWithTwoCommits, REPO, independentNodeTests } from './helpers.ts';
+import { consumeLocalDesignFeedback, observeLocalDesignDriver } from '../scripts/lib/liveContinuation.ts';
+import { adapterEvent } from '../scripts/lib/engineAdapters.ts';
 
 async function api() {
   assert.ok(existsSync(join(REPO, 'scripts', 'lib', 'engine.ts')), 'shared deterministic engine must exist');
+  const evidence = await import('../scripts/lib/engineEvidence.ts');
   return { ...await import('../scripts/lib/engine.ts'), ...await import('../scripts/lib/engineStore.ts'),
-    ...await import('../scripts/lib/engineTransitions.ts'), ...await import('../scripts/lib/engineEvidence.ts') };
+    ...await import('../scripts/lib/engineTransitions.ts'), ...evidence,
+    executeTestEvidence: (...args: Parameters<typeof evidence.executeTestEvidence>) => independentNodeTests(() => evidence.executeTestEvidence(...args)) };
 }
 const sha = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
 let sequence = 0;
@@ -44,7 +49,7 @@ function cli(root: string, operation: string, input?: unknown, flags: string[] =
     { cwd: REPO, env: process.env, encoding: 'utf8' });
   return { code: r.status, json: JSON.parse(r.stdout || '{}'), stderr: r.stderr };
 }
-async function fixture(profile: 'express' | 'feature' = 'express', delivery: 'local' | 'pr' = 'local') {
+async function fixture(profile: 'express' | 'feature' = 'express', delivery: 'local' | 'pr' = 'local', linkParent = false) {
   const a = await api();
   const root = newFolder('engine');
   process.env.ASDF_SETTINGS = join(root, 'settings.json');
@@ -57,10 +62,11 @@ async function fixture(profile: 'express' | 'feature' = 'express', delivery: 'lo
   file(repo, 'acceptance.test.js', "import { test } from 'node:test'; import assert from 'node:assert/strict'; import { answer } from './app.js'; test('bounded result',()=>assert.equal(answer(),42));\n");
   git('-C', repo, 'add', '.'); git('-C', repo, 'commit', '-qm', 'actual executable fixture');
   setLocalConfig({ schemaVersion: 2, userName: 'jdoe', workspaces: [repo] });
-  let work = createLocalWork({ title: 'Return the bounded result', profile, workspacePath: repo, delivery });
+  const parent = linkParent ? createLocalWork({ title: 'Actual local parent', profile: 'feature' }) : null;
+  let work = createLocalWork({ title: 'Return the bounded result', profile, workspacePath: repo, delivery, ...(parent ? { parent: parent.ref } : {}) });
   recordWorkCheckout(work, repo, 'Use existing fixture branch');
   work = resolveWork(work.key);
-  runBaseline(work, '', 'npm test', 'npm run typecheck');
+  independentNodeTests(() => runBaseline(work, '', 'npm test', 'npm run typecheck'));
   const facts: any = {};
   for (const [name, value] of Object.entries({ breakdownRequired: false, contractAffected: false, nfrAffected: false,
     outcomeClear: true, acceptanceClear: true, smallIndependent: true, crossRepository: false,
@@ -79,7 +85,7 @@ async function fixture(profile: 'express' | 'feature' = 'express', delivery: 'lo
   const selection = { profile, options: { delivery, facts } };
   const opened = cli(root, 'open', { eventId: `open-${++sequence}`, work: work.key, selection });
   assert.equal(opened.code, 0, JSON.stringify(opened));
-  return { a, root, repo, base, work: resolveWork(work.key), selection };
+  return { a, root, repo, base, work: resolveWork(work.key), selection, parent };
 }
 function next(f: any) {
   const r = cli(f.root, 'next', undefined, ['-Work', f.work.key]);
@@ -478,7 +484,7 @@ it('local receipt-only feedback uses a pure local-keyed seam and creates no nume
   const f = await fixture('feature');
   while (next(f).kind === 'run-stage') await complete(f);
   const d = next(f), id = '55555555-5555-4555-a555-555555555555';
-  file(f.work.artifactRoot, `live-interactions/${id}.json`, {
+  const original = file(f.work.artifactRoot, `live-interactions/${id}.json`, {
     schemaVersion: 2, kind: 'local-design-feedback', feedbackId: id, workKey: f.work.key, target: d.target,
     receivedAt: '2026-11-07T08:06:00Z', status: 'pending', consumedAt: null,
     source: { kind: 'host-message', sessionId: 'fixture-session', messageId: 'change-request', role: 'user',
@@ -490,6 +496,94 @@ it('local receipt-only feedback uses a pure local-keyed seam and creates no nume
   assert.equal(resolveWork(f.work.key).lifecycle.stage, 'answers-received');
   assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(f.work.artifactRoot, 'work.json'), 'utf8')), 'ado'), false);
   assert.notEqual(next(f).kind, 'reconcile');
+  const recorded = file(f.work.artifactRoot, 'evidence/local-feedback-recorded.json', {
+    schemaVersion: 2, kind: 'local-feedback-recorded', subject: d.ticket.subject, feedbackId: id, receipt: original,
+    source: { kind: 'host-result', id: 'actual-local-recording', observedAt: '2026-11-07T08:07:00Z', complete: true },
+  });
+  f.a.applyEngineEvent(f.work, adapterEvent(f.work, 'design-operation', { operation: 'record', source: recorded }, 'local-record-original-feedback'));
+  const proof = f.a.fingerprint(original.path);
+  const revised = file(f.work.artifactRoot, 'revised-local-draft.md', '# Revised behavior\nThe accepted change has been applied.\n');
+  const summary = 'Applied the accepted local change', out = [revised], runId = 'local-resolution-run';
+  const capture = file(f.work.artifactRoot, 'evidence/local-resolution-capture.json', {
+    schemaVersion: 2, kind: 'feedback-resolution-capture', subject: d.ticket.subject, feedbackId: id, target: d.target,
+    runId, observedAt: '2026-11-07T08:08:00Z', status: 'completed', outputs: out,
+    finalMessage: { id: 'actual-local-result', text: JSON.stringify({ summary, feedbackId: id, outputs: out }) },
+  });
+  const source = file(f.work.artifactRoot, 'evidence/local-resolution.json', {
+    schemaVersion: 2, kind: 'feedback-resolution', subject: d.ticket.subject, feedbackId: id, target: d.target, receipt: proof, summary, outputs: out,
+    source: { kind: 'host-run', runId, observedAt: '2026-11-07T08:08:00Z', status: 'completed', capture },
+  });
+  const consumed = consumeLocalDesignFeedback(f.work, id, summary, source);
+  assert.ok(consumed.consumedAt);
+  const revision = f.a.loadWorkflow(f.work).snapshot.revision;
+  assert.equal(consumeLocalDesignFeedback(f.work, id, summary, source).consumedAt, consumed.consumedAt);
+  assert.equal(f.a.loadWorkflow(f.work).snapshot.revision, revision);
+  for (const mode of ['shared', 'owned'] as const) {
+    const choice = file(f.work.artifactRoot, `evidence/local-driver-${mode}.json`, {
+      schemaVersion: 2, kind: 'local-design-driver', subject: d.ticket.subject, target: d.target, mode,
+      source: { kind: 'host-message', sessionId: 'fixture-session', messageId: `driver-${mode}`, role: 'user',
+        text: mode === 'shared' ? 'Keep this design human-managed' : 'Continue the design here', observedAt: '2026-11-07T08:09:00Z' },
+    });
+    observeLocalDesignDriver(f.work, mode, choice);
+    assert.equal(next(f).kind, mode === 'shared' ? 'wait' : 'run-stage');
+  }
+  assert.equal(JSON.parse(readFileSync(join(f.work.artifactRoot, 'work.json'), 'utf8')).ado, undefined);
+});
+it('actual local design publication binds the completed reviewed target and captured host result without numeric identities', async () => {
+  const f = await fixture('feature');
+  while (next(f).kind === 'run-stage') await complete(f);
+  const d = next(f), subject = d.ticket.subject, artifacts = d.target.artifacts, time = '2026-11-07T08:04:00Z';
+  const manifest = file(f.work.artifactRoot, 'hld.v1.manifest.json', {
+    schemaVersion: 2, kind: 'design-manifest', subject, version: 1, artifacts,
+  });
+  const capture = file(f.work.artifactRoot, 'evidence/local-publication-capture.json', {
+    schemaVersion: 2, kind: 'host-publication-result', subject, id: 'actual-published-design', observedAt: time,
+    target: d.target, version: 1, requestedAt: time, manifest, artifacts,
+  });
+  const source = file(f.work.artifactRoot, 'evidence/local-publication.json', {
+    schemaVersion: 2, kind: 'design-publication', subject, target: d.target, version: 1, requestedAt: time,
+    manifest, artifacts, source: { kind: 'host-publication', id: 'actual-published-design', observedAt: time, complete: true, capture },
+  });
+  const publicationEvent = adapterEvent(f.work, 'design-operation', { operation: 'publish', source }, 'actual-local-publication');
+  f.a.applyEngineEvent(f.work, publicationEvent);
+  const beforeReplay = tree(f.work.artifactRoot);
+  f.a.applyEngineEvent(f.work, publicationEvent);
+  assert.deepEqual(tree(f.work.artifactRoot), beforeReplay);
+  const raw = JSON.parse(readFileSync(join(f.work.artifactRoot, 'work.json'), 'utf8'));
+  assert.equal(raw.hld.version, 1);
+  assert.equal(raw.hld.approvedAt, null);
+  assert.equal(raw.ado, undefined);
+  const approval = next(f);
+  assert.equal(approval.kind, 'wait');
+  const attempt = f.a.loadWorkflow(f.work).snapshot.stages['design-approval'];
+  const question = { ticket: { subject }, questionId: approval.question.id, target: approval.question.target };
+  const decided = cli(f.root, 'decide', adapterEvent(f.work, 'decision', {
+    stageId: 'design-approval', attemptId: attempt.attemptId, actionId: attempt.actionId,
+    decision: 'approve', source: human(f, question, 'approve'),
+  }));
+  assert.equal(decided.code, 0, JSON.stringify(decided));
+});
+it('an actual completed local child effect uses its committed linked WorkRef rather than an asserted completion', async () => {
+  const f = await fixture('express', 'local', true), parent = f.parent!;
+  while (next(f).kind !== 'done') await complete(f);
+  const subject = { kind: 'work', key: parent.key };
+  const relation = file(parent.artifactRoot, 'actual-child-link.json', {
+    schemaVersion: 2, kind: 'local-relation-result', subject, role: 'children', resultId: 'actual-linked-child',
+    observedAt: '2026-11-07T08:05:00Z', complete: true, records: [{ key: f.work.key, parent: parent.ref }],
+  });
+  f.a.applyEngineEvent(parent, adapterEvent(parent, 'work-relation', { role: 'children', source: relation }));
+  const source = file(parent.artifactRoot, 'actual-child-completion.json', {
+    schemaVersion: 2, kind: 'local-task-result', subject, resultId: 'actual-committed-child', observedAt: '2026-11-07T08:06:00Z',
+    complete: true, workKey: f.work.key, workflow: f.a.fingerprint(join(f.work.artifactRoot, 'workflow.json')),
+  });
+  const event = adapterEvent(parent, 'task-effect', { source }, 'actual-child-completion');
+  f.a.applyEngineEvent(parent, event);
+  const snapshot = f.a.loadWorkflow(parent).snapshot, effect = snapshot.taskEffects?.[f.work.key];
+  assert.ok(effect?.transport === 'local');
+  assert.deepEqual(effect.ref, f.work.ref);
+  assert.equal(effect.state, 'completed');
+  f.a.applyEngineEvent(parent, event);
+  assert.equal(f.a.loadWorkflow(parent).snapshot.revision, snapshot.revision);
 });
 it('a real exited process leaves a prepared commit that recover finishes without another dispatch', async () => {
   const f = await fixture(), d = next(f);
@@ -642,6 +736,13 @@ it('an ADO Feature container approves breakdown once and waits for actual childr
   assert.equal(getItem(471).stage, 'awaiting-pbis');
   observe([{ id: 472, parentId: 471, stateCategory: 'Completed' }, { id: 473, parentId: 471, stateCategory: 'Completed' }]);
   assert.equal(next(f).stageId, 'close-out');
+  const closure = file(work.artifactRoot, 'evidence/actual-container-closure.json', {
+    schemaVersion: 2, kind: 'provider-task-result', subject: { kind: 'work', key: work.key }, operation: 'closed',
+    resultId: 'actual-feature-closure', observedAt: '2026-11-07T08:06:00Z', complete: true,
+    task: { id: 471, org: 'contoso', project: 'Storage', parentId: null, assignedToMe: true,
+      stateCategory: 'Completed', stateChangedAt: '2026-11-07T08:06:00Z' },
+  });
+  a.applyEngineEvent(work, adapterEvent(work, 'task-effect', { source: closure }, 'actual-feature-closure'));
   await complete(f);
   assert.equal(next(f).kind, 'done'); assert.equal(next(f).outcome, 'children-completed');
   assert.equal(existsSync(join(work.artifactRoot, 'hld.md')), false);

@@ -2,6 +2,9 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import { spawnSync } from 'node:child_process';
 import { listRuns, runPath } from '../../scripts/lib/sessions.ts';
+import { getItem, itemPath } from '../../scripts/lib/items.ts';
+import { designTarget } from '../../scripts/lib/approval.ts';
+import { providerSnapshotFixture, questionPublicationFixture, designPublicationFixture, proofFixture } from '../helpers.ts';
 const args = process.argv.slice(2);
 const value = (name: string) => args[args.indexOf(name) + 1];
 if (args.includes('--help')) {
@@ -36,7 +39,26 @@ if (mode.startsWith('worker')) {
   };
   cli('worker-request', '-Id', '42', '-RunId', request.runId, '-Owner', request.owner);
   const stage = request.expectedStage === 'new' ? 'awaiting-answers' : 'awaiting-approval';
-  if (mode !== 'worker-infra') cli('stage', '-Id', '42', '-Stage', stage);
+  if (mode !== 'worker-infra') {
+    const state = getItem(42), at = new Date().toISOString();
+    if (!state.ado.hldId) {
+      const source = proofFixture(itemPath(42)!, 'fixture-actual-hld-result.json', {
+        schemaVersion: 2, kind: 'provider-relation-result', subject: { kind: 'work', key: `ado:${state.org}:42` }, role: 'hld',
+        provider: 'ado', observedAt: at, complete: true, resultId: `fixture-task-result-${request.runId}`,
+        workItem: { id: 42, assignedToMe: true, stateCategory: 'InProgress' },
+        records: [{ id: 43, org: state.org, project: state.project, type: 'Task', parentId: 42, assignedToMe: true }],
+      });
+      cli('work-relations', '-Id', '42', '-Role', 'hld', '-File', source.path);
+    } else {
+      const observation = { ...providerSnapshotFixture(42, { workItem: { assignedToMe: true, stateCategory: 'InProgress' } }, at),
+        revision: `fixture-governing-${request.runId}` };
+      const source = proofFixture(itemPath(42)!, 'fixture-governing-observation.json', observation);
+      cli('signals', '-Id', '42', '-File', source.path);
+    }
+    const source = stage === 'awaiting-answers' ? questionPublicationFixture(42, at)
+      : designPublicationFixture(42, designTarget(getItem(42)), getItem(42).hld.version + 1, at);
+    cli('design-effect', '-Id', '42', '-Operation', stage === 'awaiting-answers' ? 'question' : 'publish', '-File', source.path);
+  }
   const resultFile = process.env.ASDF_WORKER_REQUEST!.replace('request.json', 'fixture-result.json');
   if (mode === 'worker-infra') {
     writeFileSync(resultFile, JSON.stringify({ code: 'ASDF_WORKER_MCP_UNAVAILABLE', message: 'sign in required' }));

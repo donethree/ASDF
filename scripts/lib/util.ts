@@ -22,7 +22,10 @@ export function fail(code: string, message: string): never {
 }
 
 export function readJson(path: string): Json {
-  return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+  return parseJson(readFileSync(path, 'utf8'));
+}
+export function parseJson(bytes: string): Json {
+  return JSON.parse(bytes.replace(/^\uFEFF/, ''));
 }
 
 // A text file's lines, without the empty one after a final newline.

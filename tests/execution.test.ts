@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { recordWorkCheckout } from '../scripts/lib/sourceBranch.ts';
+import { resolveWork } from '../scripts/lib/work.ts';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
 import * as execution from '../scripts/lib/execution.ts';
-import { newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { newItem } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { unlockItem } from '../scripts/lib/lock.ts';
 import { reviewPackage, taskDone, taskStart } from '../scripts/lib/sdd.ts';
 import { getConfig, setConfig } from '../scripts/lib/settings.ts';
@@ -129,7 +132,7 @@ describe('item execution context', () => {
   it('accepts its registered worktree outside the ASDF context folder', () => {
     const outside = join(newFolder('external-worktree'), 'w');
     git('-C', work.workspace, 'worktree', 'move', work.repo, outside);
-    setItem(201, { repo: { worktreePath: outside } });
+    recordWorkCheckout(resolveWork('ado:contoso:201'), outside, 'Adopt the actual moved worktree');
     assert.equal(runCli('baseline', '-Id', '201', '-Owner', work.owner, '-BuildCommand', 'echo build passed').code, 0);
     const result = packet();
     assert.equal(result.code, 0, JSON.stringify(result.json));

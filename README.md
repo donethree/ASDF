@@ -534,6 +534,45 @@ This is execution routing and validation, not a shell sandbox. Copilot must stil
 
 On Windows, use a drive-qualified context/worktree path for shell builds. `task-done` rejects a UNC working directory instead of letting the command shell fall back elsewhere.
 
+### Single authority for legacy and local updates
+
+Lifecycle, approvals, design publications, live generations, feedback, child/task
+results and execution bindings now use the deterministic engine's one journal
+owner. Generic `item-set -Id -File` permits only a string `title`; all authority
+containers (`hld`, `ado`, `repo` included), unknown/dotted keys, arrays and null
+are rejected with `ASDF_PATCH_FORBIDDEN_KEY`.
+
+`stage -Id -Stage -File` accepts the exact source-bound typed engine event whose
+result is that stage. A missing source gives `ASDF_ENGINE_TYPED_OPERATION_REQUIRED`,
+not approval or a same-stage success. `signals -Id -File` takes a complete
+`provider-observation` with actual subject/target, revision, observed time and
+signals; incomplete reads cannot infer business progress. Established pure
+approval, assignment, PR and child rules still determine recognized progress.
+
+Use `design-effect -Operation -File`, `work-relations -Role -File` and
+`task-effect -File` to report actual typed publication/question/adoption/closure,
+provider roles or local WorkRef relations, and task results. Each accepts
+`-Id` or `-Work`; a local link never becomes a numeric ADO child. Publications
+need their actual complete artifact manifest and returned comment/attachment or
+captured local host result. `design-request` preserves its target-file syntax
+and reads the matching `hld.v<N>.publication.json` receipt; preflight is not a
+successful publication.
+
+Feedback reads are pure. A valid receipt without its pending marker still blocks
+approval and makes `engine next` request reconciliation. `engine recover` or
+observe repairs it without duplicate comments, invented approval or task replay.
+`design-feedback-consume -FeedbackId -Summary -File` requires the original receipt,
+actual revised outputs and matching completed host capture, then records real
+consumption. `local-feedback-receive` and `local-feedback-recorded` use `-Work
+-File` with local-keyed records instead of numeric ADO comments. Existing numeric
+watch generations and five-to-sixty-minute backoff are retained.
+
+Old and nested numeric record versions stay 1 or 2 as originally stored; only
+new engine sidecars use 2. Compiler eligibility remains runtime evidence, never
+authorization. Conversational controller/worker changes are separate; older
+instructions that prescribe authority patches must use these typed result
+boundaries instead.
+
 ### Local work foundation
 
 The CLI also supports local work without an ADO work item, MCP access or

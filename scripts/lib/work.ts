@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { artifactPath } from './artifacts.ts';
-import { getItem, getItems, STAGES } from './items.ts';
+import { getItem, getItems, STAGES } from './itemStore.ts';
 import { getLocalConfig, validateGitIdentity } from './localConfig.ts';
 import { atomicJson, inside, physical, stat, withDirectoryGuard } from './localState.ts';
 import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
@@ -56,6 +56,7 @@ export interface LocalWorkInput {
   profile?: ProfileId;
   workspacePath?: string;
   delivery?: 'local' | 'pr';
+  parent?: WorkRef;
 }
 export interface LocalWorkRecord {
   schemaVersion: 2;
@@ -67,6 +68,7 @@ export interface LocalWorkRecord {
   repository: WorkRepository | null;
   delivery: WorkDelivery;
   createdAt: string;
+  relations?: { parent?: WorkRef; children?: WorkRef[] };
 }
 export type WorkTarget = number | WorkContext;
 
@@ -153,6 +155,15 @@ function validateLocal(input: unknown, key: string): LocalWorkRecord {
       || ['pr-open', 'pr-feedback', 'pr-ready', 'merging', 'merged'].includes(input.lifecycle.resumeStage)) {
       fail('ASDF_WORK_INVALID', 'local delivery cannot claim a PR or merge lifecycle');
     }
+    if (input.relations !== undefined) {
+      if (!isObject(input.relations) || Object.keys(input.relations).some(k => !['parent', 'children'].includes(k))) fail('ASDF_WORK_INVALID', 'invalid local-keyed relations');
+      const refs = [...(input.relations.parent ? [input.relations.parent] : []), ...(input.relations.children ?? [])];
+      if (input.relations.children !== undefined && !Array.isArray(input.relations.children)) fail('ASDF_WORK_INVALID', 'local child relations must be WorkRefs');
+      for (const ref of refs) {
+        if (!isObject(ref) || ref.kind !== 'local' || !/^local:[0-9a-f-]{36}$/.test(`local:${ref.uuid}`)
+          || parseWorkRef(`local:${ref.uuid}`).kind !== 'local') fail('ASDF_WORK_INVALID', 'local relations require genuine local WorkRefs, never numeric aliases');
+      }
+    }
     if (delivery.deliveryOutcome === 'reviewed-local-branch' || input.lifecycle.stage === 'done') {
       if (delivery.deliveryOutcome !== 'reviewed-local-branch' || !repository?.checkout || delivery.branch !== repository.checkout.branch
         || typeof delivery.head !== 'string' || !/^[0-9a-f]{40,64}$/.test(delivery.head) || delivery.evidence.length === 0
@@ -224,8 +235,13 @@ export function createLocalWork(input: LocalWorkInput): WorkContext {
     if (!isObject(input) || typeof input.title !== 'string' || !input.title.trim()
       || (input.profile !== undefined && !['feature', 'bugfix', 'refactor', 'express'].includes(input.profile))
       || (input.delivery !== undefined && !['local', 'pr'].includes(input.delivery))
-      || Object.keys(input).some(k => !['title', 'profile', 'workspacePath', 'delivery'].includes(k))) {
+      || Object.keys(input).some(k => !['title', 'profile', 'workspacePath', 'delivery', 'parent'].includes(k))) {
       fail('ASDF_WORK_INVALID', 'local work needs a title and supported explicit profile/delivery');
+    }
+    let parent: WorkRef | undefined;
+    if (input.parent !== undefined) {
+      if (!isObject(input.parent) || input.parent.kind !== 'local') fail('ASDF_WORK_INVALID', 'a local parent must be an actual local WorkRef');
+      parent = resolveWork(`local:${input.parent.uuid}`).ref;
     }
     const repository = input.workspacePath === undefined ? null : resolveWorkRepository(input.workspacePath);
     const identity = repository?.identity;
@@ -240,7 +256,8 @@ export function createLocalWork(input: LocalWorkInput): WorkContext {
       const root = localRoot(key);
       if (stat(root)) continue;
       const record: LocalWorkRecord = { schemaVersion: 2, key, ref: { kind: 'local', uuid }, title: input.title.trim(),
-        profile: input.profile ?? null, repository, delivery, lifecycle: { stage: 'tracked', resumeStage: null }, createdAt: new Date().toISOString() };
+        profile: input.profile ?? null, repository, delivery, lifecycle: { stage: 'tracked', resumeStage: null }, createdAt: new Date().toISOString(),
+        ...(parent ? { relations: { parent } } : {}) };
       validateLocal(record, key);
       mkdirSync(dirname(root), { recursive: true });
       // A stopped process may leave staging behind, but never a canonical
@@ -312,16 +329,8 @@ export function withLocalWorkGuard<T>(work: WorkContext, action: () => T): T {
   });
 }
 
-/** @internal Engine persistence only; not a public lifecycle operation or CLI patch command. */
+/** @internal Read/validation seam. Only workRecordStore persists existing local projections. */
 export const internalWorkStore = {
   readLocal,
-  writeLocal(record: LocalWorkRecord): void {
-    const current = localContext(readLocal(record.key));
-    withLocalWorkGuard(current, () => {
-      const before = readLocal(record.key);
-      if (record.createdAt !== before.createdAt) fail('ASDF_WORK_INVALID', 'local creation identity is immutable');
-      validateLocal(record, record.key);
-      atomicJson(join(localRoot(record.key), 'work.json'), record);
-    });
-  },
+  validateLocal,
 };

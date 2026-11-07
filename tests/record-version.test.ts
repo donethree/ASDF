@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
 import { artifactPath, atomicJson } from '../scripts/lib/artifacts.ts';
 import { getItem, getItems, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { fixtureStage } from './helpers.ts';
 import { completeWorker, readAcknowledgement, readBinding, readRun, recoverSession, runPath, sessionPath,
   validateRequest, writeRun, type WorkerRun } from '../scripts/lib/sessions.ts';
 import { readWorkerClaim, writeWorkerClaim, type WorkerClaim } from '../scripts/lib/workerLease.ts';
@@ -37,7 +38,7 @@ describe('mixed-version context records', () => {
     writeWorkerClaim(42, claimFixture());
     assert.equal(stored(runPath(42, fixture.request.runId, 'run.json')).schemaVersion, 2);
     assert.equal(stored(artifactPath(42, 'session', 'active-run.json')).schemaVersion, 2);
-    setItemStage(42, 'awaiting-answers');
+    fixtureStage(42, 'awaiting-answers');
     const result = completeWorker(42, fixture.request.runId, fixture.request.owner,
       { sessionId: fixture.request.sessionId, outcome: 'waiting', summary: 'Answers needed' });
     assert.equal(result.schemaVersion, 2);
@@ -63,7 +64,7 @@ describe('mixed-version context records', () => {
       writeWorkerClaim(42, { ...claimFixture(), schemaVersion: version === 1 ? 2 : 1, phase: 'stopping' });
       assert.equal(readWorkerClaim(42)?.schemaVersion, version);
       writeWorkerClaim(42, { ...claimFixture(), phase: 'running' });
-      setItemStage(42, 'awaiting-answers');
+      fixtureStage(42, 'awaiting-answers');
       const ack = { schemaVersion: version, runId: run.request.runId, owner: run.request.owner,
         sessionId: run.request.sessionId, outcome: 'waiting', summary: 'Legacy answers needed', finalStage: 'awaiting-answers' };
       atomicJson(runPath(42, run.request.runId, 'worker-result.json'), ack);
@@ -131,13 +132,13 @@ describe('mixed-version context records', () => {
     const run = runFixture();
     writeRun(42, run);
     writeWorkerClaim(42, claimFixture());
-    setItemStage(42, 'awaiting-answers');
+    fixtureStage(42, 'awaiting-answers');
     const result = { sessionId: run.request.sessionId, outcome: 'waiting', summary: 'Answers needed' };
     const file = runPath(42, run.request.runId, 'worker-result.json');
     atomicJson(file, { schemaVersion: 1, runId: run.request.runId, owner: run.request.owner,
       ...result, finalStage: 'awaiting-answers' });
     assert.equal(completeWorker(42, run.request.runId, run.request.owner, result).schemaVersion, 1);
-    setItemStage(42, 'awaiting-approval');
+    fixtureStage(42, 'awaiting-approval');
     assert.throws(() => readAcknowledgement(42, run), { code: 'ASDF_SESSION_STATE_INVALID' });
     const repeated = completeWorker(42, run.request.runId, run.request.owner,
       { ...result, summary: 'Approval needed' });
@@ -153,7 +154,7 @@ describe('mixed-version context records', () => {
     const run = runFixture();
     writeRun(42, run);
     writeWorkerClaim(42, claimFixture());
-    setItemStage(42, 'awaiting-answers');
+    fixtureStage(42, 'awaiting-answers');
     const file = runPath(42, run.request.runId, 'worker-result.json');
     for (const content of ['{broken', 'null', '[]', '{}']) {
       writeFileSync(file, content);
@@ -167,7 +168,7 @@ describe('mixed-version context records', () => {
     const run = runFixture();
     writeRun(42, run);
     writeWorkerClaim(42, claimFixture());
-    setItemStage(42, 'awaiting-answers');
+    fixtureStage(42, 'awaiting-answers');
     const file = runPath(42, run.request.runId, 'worker-result.json');
     atomicJson(file, { schemaVersion: 99, runId: run.request.runId, owner: run.request.owner,
       sessionId: run.request.sessionId, outcome: 'waiting', summary: 'Old result', finalStage: 'awaiting-answers' });

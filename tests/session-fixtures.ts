@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { artifactPath, atomicJson } from '../scripts/lib/artifacts.ts';
-import { newItem, setItemStage } from '../scripts/lib/items.ts';
+import { newItem } from '../scripts/lib/items.ts';
+import { fixtureStage as setItemStage } from './helpers.ts';
 import { lockItem } from '../scripts/lib/lock.ts';
 import { reserveBinding, runPath, type WorkerRequest } from '../scripts/lib/sessions.ts';
 import { CLI, REPO, newContext } from './helpers.ts';

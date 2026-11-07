@@ -3,17 +3,17 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonical, hashContent, parseStageDefinition, readDefinition } from './harness.ts';
 import { compilePlan } from './profiles.ts';
-import { getItem } from './items.ts';
+import { getItem } from './itemStore.ts';
 import { contextPath, settingsPath, validateContextPath } from './settings.ts';
 import { physical, stat } from './localState.ts';
 import { workExecutionContext, requireBaseline } from './execution.ts';
 import { resolveWork, refreshWork, resolveWorkRepository, workArtifactPath, type WorkContext } from './work.ts';
-import { AsdfError, fail, git } from './util.ts';
+import { AsdfError, fail, git, parseJson } from './util.ts';
 import { designTarget, pendingDesignRevision } from './approval.ts';
 import { inspectDesignFeedback } from './liveContinuation.ts';
 import { admitEvent, fingerprint, inspectLocalDesignFeedback, legacyFeedback, verifyArtifact, verifyFacts, verifyProof } from './engineEvidence.ts';
 import { commitTransition, enginePath, guarded, image, jsonBytes, preparedTransitions, projectionPath, readBytes,
-  readSnapshot, readTransition, recoverPrepared, requestLocation, snapshotPath, projectionConflict, workflowConflict, workLocation, writeCompiledPlan, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
+  readSnapshot, readTransition, recoverPrepared, requestLocation, snapshotPath, projectionConflict, workflowConflict, workLocation, writeCompiledPlan, textImage, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
 import { emptyAttempt, graphHash, initialSnapshot, nextFromSnapshot, reduceEvent, sameValue, stagesOf } from './engineTransitions.ts';
 import { integer, invalid, parseEvent, parseSelection, parseSubject, record, string, type ActionTicket, type ArtifactProof,
   type Directive, type EngineEvent, type EnginePlan, type MutationResult, type Selection, type Subject, type WorkflowSnapshot } from './engineTypes.ts';
@@ -33,20 +33,22 @@ function compiled(selection: Selection, work: WorkContext): EnginePlan {
   if (container && (selection.profile === 'express' || plan.stages.find(s => s.id === 'breakdown')?.decision.value !== 'true')) fail('ASDF_ENGINE_CONTAINER', 'an ADO Feature container requires evidence-backed breakdown and child deliveries, never parent implementation');
   return { mode: 'profile', selection, compiled: plan, ...(container ? { executionMode: 'container' } : {}) };
 }
-function legacyPlan(work: WorkContext): EnginePlan {
-  const state = work.ref.kind === 'ado' ? getItem(work.legacyId!) : null;
-  const actualStage = work.lifecycle.stage;
+function legacyPlan(work: WorkContext, override?: Record<string, any>): EnginePlan {
+  const state = override ?? (work.ref.kind === 'ado' ? getItem(work.legacyId!) : null);
+  const actualStage = state?.stage ?? work.lifecycle.stage;
   const stage = ['paused', 'blocked'].includes(actualStage) ? work.lifecycle.resumeStage ?? actualStage : actualStage;
   const small = state?.route === 'small' || work.ref.kind === 'local' && work.profile === 'express';
   // Only remaining historical work is represented. Excluded historical stages
   // are not completed nodes/approvals, nor a retroactive Feature compilation.
   const design = ['new', 'answers-received', 'awaiting-answers', 'awaiting-approval', 'tracked'].includes(stage);
   let ids: string[];
-  if (['done', 'merged'].includes(stage)) ids = [];
+  if (stage === 'done') ids = [];
+  else if (stage === 'merged') ids = ['close-out'];
   else if (stage === 'self-review') ids = ['self-review', 'delivery', 'pr-review', 'merge', 'close-out'];
   else if (['pr-open', 'pr-feedback', 'pr-ready', 'merging'].includes(stage)) ids = ['pr-review', 'merge', 'close-out'];
-  else if (state?.kind === 'feature') ids = ['awaiting-pbis', 'pbis-done'].includes(stage) ? ['close-out'] : ['breakdown', 'close-out'];
-  else ids = [...(design && !small ? ['hld-synthesis', 'design-review', 'design-approval', 'planning'] : []),
+  else if (state?.kind === 'feature') ids = ['approved', 'awaiting-pbis', 'pbis-done'].includes(stage) ? ['close-out'] : ['breakdown', 'close-out'];
+  else ids = [...(stage === 'approved' ? ['planning'] : design && !small
+    ? stage === 'awaiting-approval' ? ['design-approval', 'planning'] : ['hld-synthesis', 'design-review', 'design-approval', 'planning'] : []),
     'checkout', 'implementation', 'verification', 'self-review', 'delivery', 'pr-review', 'merge', 'close-out'];
   if (work.delivery.mode === 'local') ids = ids.filter(id => !['pr-review', 'merge'].includes(id));
   const completedTasks: number[] = [];
@@ -73,7 +75,7 @@ function legacyPlan(work: WorkContext): EnginePlan {
 function baseSnapshot(location: EngineLocation): WorkflowSnapshot {
   if (!location.work) fail('ASDF_ENGINE_REQUEST_NOT_FOUND', 'open this bounded request before reading it');
   const snapshot = initialSnapshot(location.subject, defaultPlan(location.work));
-  if (location.work.lifecycle.stage === 'done' || location.work.lifecycle.stage === 'merged') snapshot.state = 'completed';
+  if (location.work.lifecycle.stage === 'done') snapshot.state = 'completed';
   else if (location.work.lifecycle.stage === 'paused') {
     snapshot.state = 'paused'; snapshot.pauseReason = 'Historical work is paused.';
     snapshot.resumeState = ['awaiting-answers', 'awaiting-approval', 'awaiting-pbis'].includes(location.work.lifecycle.resumeStage ?? '') ? 'waiting' : 'active';
@@ -83,21 +85,60 @@ function baseSnapshot(location: EngineLocation): WorkflowSnapshot {
     const state = getItem(location.work.legacyId!);
     const effectiveStage = ['paused', 'blocked'].includes(state.stage) ? state.resumeStage : state.stage;
     if (['awaiting-answers', 'awaiting-approval'].includes(effectiveStage)) {
-      const id = effectiveStage === 'awaiting-approval' ? 'design-approval' : 'hld-synthesis';
+      const id = effectiveStage === 'awaiting-approval' ? state.kind === 'feature' ? 'breakdown' : 'design-approval' : 'hld-synthesis';
       if (snapshot.stages[id]) {
         const a = snapshot.stages[id], target = designTarget(state);
-        const artifacts = ['hld.md', `hld.v${state.hld?.version}.md`].flatMap(name => {
+        const stem = state.kind === 'feature' ? 'breakdown' : 'hld';
+        const artifacts = [`${stem}.md`, `${stem}.v${state.hld?.version}.md`].flatMap(name => {
           const path = workArtifactPath(location.work!, name); return readBytes(path) === null ? [] : [fingerprint(path)];
         });
         a.state = effectiveStage === 'awaiting-approval' ? 'awaiting-approval' : 'awaiting-input'; a.number = 1;
         a.attemptId = hashContent(canonical({ work: location.work.key, target })); a.actionId = a.attemptId;
-        a.question = { id: a.actionId, prompt: 'The existing design question remains open.', choices: ['approve', 'change'],
+        a.question = { id: a.actionId, prompt: 'The existing design question remains open.',
+          choices: effectiveStage === 'awaiting-approval' ? ['approve', 'change'] : [],
+          ...(effectiveStage === 'awaiting-answers' ? { answerSchema: { kind: 'text' as const } } : {}),
           target: { hash: hashContent(canonical({ target, artifacts })), artifacts } };
         if (!['paused', 'blocked'].includes(snapshot.state)) snapshot.state = 'waiting';
       }
     }
   }
   return snapshot;
+}
+function syncLegacyProjection(snapshot: WorkflowSnapshot, work: WorkContext, extra: Record<string, unknown> | undefined): void {
+  if (snapshot.plan.mode !== 'legacy' || !extra?.stage || extra.stage === work.lifecycle.stage || work.ref.kind !== 'ado') return;
+  const before = getItem(work.legacyId!);
+  const state = { ...before, stage: extra.stage, hld: { ...before.hld, ...(extra.hld as object) },
+    ado: { ...before.ado, ...(extra.ado as object) } };
+  snapshot.plan = legacyPlan(work, state);
+  for (const stage of stagesOf(snapshot.plan)) snapshot.stages[stage.id] ??= emptyAttempt();
+  if (extra.stage === 'awaiting-approval') {
+    const a = snapshot.stages['design-approval'] ?? snapshot.stages.breakdown;
+    if (a) {
+      const stem = state.kind === 'feature' ? 'breakdown' : 'hld';
+      const target = designTarget(state), artifacts = extra.artifacts as import('./engineTypes.ts').FileProof[] | undefined
+        ?? [`${stem}.v${state.hld.version}.md`, `${stem}.md`].flatMap(name => {
+        const path = workArtifactPath(work, name);
+        return readBytes(path) === null ? [] : [fingerprint(path)];
+      });
+      a.state = 'awaiting-approval'; a.number = Math.max(1, a.number);
+      a.attemptId = hashContent(canonical({ work: work.key, target, artifacts })); a.actionId = a.attemptId;
+      a.question = { id: a.actionId, prompt: 'Decide on the current published design.', choices: ['approve', 'change'],
+        target: { hash: hashContent(canonical({ target, artifacts })), artifacts } };
+      snapshot.state = 'waiting';
+    }
+  } else if (extra.stage === 'awaiting-answers' && snapshot.stages['hld-synthesis']) {
+    const a = snapshot.stages['hld-synthesis'];
+    a.state = 'awaiting-input'; snapshot.state = 'waiting';
+    if (extra.question) {
+      a.question = extra.question as import('./engineTypes.ts').Question;
+      a.number = Math.max(1, a.number);
+      a.attemptId = hashContent(canonical({ work: work.key, question: a.question })); a.actionId = a.attemptId;
+    }
+  } else if (extra.stage === 'answers-received' && snapshot.stages['hld-synthesis']) {
+    snapshot.stages['hld-synthesis'].state = 'revising';
+  } else if (!['paused', 'blocked'].includes(String(extra.stage))) {
+    snapshot.state = 'active'; snapshot.pauseReason = null; snapshot.resumeState = null;
+  }
 }
 export function loadWorkflow(work: WorkContext): { snapshot: WorkflowSnapshot; location: EngineLocation } {
   const location = workLocation(work);
@@ -152,7 +193,8 @@ function projectedLifecycle(snapshot: WorkflowSnapshot, context: WorkContext): s
   }
   const current = stagesOf(snapshot.plan).find(s => !['completed', 'skipped'].includes(snapshot.stages[s.id].state));
   if (!current) return context.lifecycle.stage;
-  if (snapshot.state === 'waiting') return snapshot.stages[current.id].state === 'awaiting-approval' ? 'awaiting-approval' : 'awaiting-answers';
+  if (snapshot.state === 'waiting') return current.approval === 'pr' ? 'pr-open'
+    : snapshot.stages[current.id].state === 'awaiting-approval' ? 'awaiting-approval' : 'awaiting-answers';
   if (snapshot.approvals['design-approval'] && current.id === 'planning') return 'approved';
   if (current.id === 'self-review' || current.id === 'delivery') return 'self-review';
   if (current.id === 'pr-review') return 'pr-open';
@@ -164,12 +206,17 @@ function projectedLifecycle(snapshot: WorkflowSnapshot, context: WorkContext): s
 function projection(location: EngineLocation, before: WorkflowSnapshot, after: WorkflowSnapshot, extra?: Record<string, unknown>): unknown | null {
   if (!location.work) return null;
   const file = projectionPath(location)!;
-  const p = JSON.parse(readFileSync(file, 'utf8'));
+  const p = parseJson(readFileSync(file, 'utf8'));
   const stage = String(extra?.stage ?? projectedLifecycle(after, location.work));
   if (location.work.ref.kind === 'local') {
     p.lifecycle = { stage, resumeStage: stage === 'paused' || stage === 'blocked' ? p.lifecycle.resumeStage ?? p.lifecycle.stage : null };
     if (after.plan.mode === 'profile') p.profile = after.plan.compiled.profile;
     if (after.repositoryBinding) p.repository = after.repositoryBinding.repository;
+    if (extra?.display) Object.assign(p, extra.display);
+    if (extra?.relations) p.relations = extra.relations;
+    if (extra?.hld) p.hld = { ...p.hld, ...(extra.hld as object) };
+    if (p.hld && after.approvals['design-approval']) p.hld = { ...p.hld,
+      approvedAt: after.approvals['design-approval'].at, approvedBy: 'source-bound engine decision' };
     if (after.pr && p.delivery.mode === 'pr') p.delivery.prId = after.pr.id;
     if (after.state === 'completed' && before.state !== 'completed' && p.delivery.mode === 'local') {
       const packet = after.execution;
@@ -182,12 +229,18 @@ function projection(location: EngineLocation, before: WorkflowSnapshot, after: W
     p.resumeStage = stage === 'paused' || stage === 'blocked' ? p.resumeStage ?? location.work.lifecycle.stage : null;
     p.stats ??= {}; p.stats.stageEnteredAt ??= {};
     if (after.blocker) p.blocker = { ...p.blocker, reason: after.blocker };
-    if (stage !== location.work.lifecycle.stage) {
+    if (extra?.reason) p.lastReason = extra.reason;
+    if (extra?.blocker) p.blocker = extra.blocker;
+    else if (!['blocked', 'paused'].includes(stage)) p.blocker = { workItemId: null, commentAt: null, reason: null };
+    if (stage !== location.work.lifecycle.stage || extra?.countQuestionRound) {
       p.stats.stageEnteredAt[stage] = after.updatedAt;
       if (stage === 'awaiting-answers') p.stats.questionRounds = Number(p.stats.questionRounds ?? 0) + 1;
       if (stage === 'pr-feedback') p.stats.prRounds = Number(p.stats.prRounds ?? 0) + 1;
     }
     if (extra?.hld) p.hld = { ...p.hld, ...(extra.hld as object) };
+    if (extra?.repo) p.repo = { ...p.repo, ...(extra.repo as object) };
+    if (extra?.ado) p.ado = { ...p.ado, ...(extra.ado as object) };
+    if (extra?.display) Object.assign(p, extra.display);
     if (after.plan.mode === 'profile') p.profile = after.plan.compiled.profile;
     if (after.pr) p.ado.prId = after.pr.id;
     if (after.children) p.ado.pbis = after.children.ids.map(id => ({ id, waitsFor: p.ado.pbis?.find((child: any) => child.id === id)?.waitsFor ?? [] }));
@@ -210,16 +263,17 @@ function binding(snapshot: WorkflowSnapshot, kind: EngineEvent['kind'], eventId:
 // A single admitted mutation owner for the new engine. Task 5's compatibility
 // adapters call here; storage helpers do not make lifecycle decisions.
 export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, options: {
-  requestId?: string; at?: string; storage?: EngineStorageIO; observeCommitted?: (result: MutationResult) => void;
+  requestId?: string; at?: string; storage?: EngineStorageIO; observeCommitted?: (result: MutationResult) => void; expectedLifecycle?: string;
 } = {}): MutationResult {
   const event = parseEvent(input), location = work ? workLocation(work) : requestLocation(options.requestId!);
   let replay = committedEvent(location, event);
-  if (replay) return replay;
+  if (replay) { assertRecordedLifecycle(location, event.eventId, options.expectedLifecycle); return replay; }
   if (preparedTransitions(location).length) {
     guarded(location, () => recoverPrepared(location, options.storage));
     replay = committedEvent(location, event);
-    if (replay) return replay;
+    if (replay) { assertRecordedLifecycle(location, event.eventId, options.expectedLifecycle); return replay; }
   }
+  if (location.work) location.work = refreshWork(location.work);
   const current = load(location), at = options.at ?? new Date().toISOString();
   if (current.error?.code === 'ASDF_ENGINE_AUTHORITY_CONFLICT') fail(current.error.code, current.error.message);
   if (!Number.isFinite(Date.parse(at))) invalid('captured clock must be a valid timestamp');
@@ -232,6 +286,7 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     if (current.observationIds[admitted.sourceIdentity] !== admitted.sourceHash) fail('ASDF_ENGINE_SOURCE_CONFLICT', 'the provider observation identity has different content');
     const prior = readTransition(location, current.observationEvents[admitted.sourceIdentity]);
     if (!prior || prior.status !== 'committed') fail('ASDF_ENGINE_JOURNAL', 'observation deduplication has no committed result');
+    assertRecordedLifecycle(location, prior.eventId, options.expectedLifecycle);
     return prior.result;
   }
   if (event.kind === 'decision' && event.decision !== 'retry' && event.expectedRevision < current.revision) {
@@ -253,9 +308,14 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     if (work) verifyFacts(location, { ...current, plan: admitted.plan });
     capturePlanReads(location, admitted.plan);
   }
-  if (event.kind === 'resume' && work?.repository?.checkout) {
-    admitted.execution = workExecutionContext(work);
+  if (event.kind === 'resume' && location.work?.repository?.checkout) {
+    admitted.execution = workExecutionContext(location.work);
     if (current.stages.implementation?.state === 'completed') requireBaseline(admitted.execution);
+  }
+  if (event.kind === 'resume' && location.work?.ref.kind === 'ado') {
+    if (!current.authority?.assignedToMe || !current.authority.eligible) fail('ASDF_ENGINE_ASSIGNMENT_REQUIRED', 'observe the current actual governing assignment/state before resuming legacy work');
+    verifyProof(location, current.authority.source);
+    admitted.legacyProjection = { stage: location.work.lifecycle.resumeStage ?? 'tracked' };
   }
   if (event.kind === 'feedback-reconcile') {
     const view = effectiveFeedback(location, current);
@@ -274,10 +334,11 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
   if (gates.length) admitted.outputs = gates.map(i => ({ ...fingerprintBytes(i.path, i.after), id: stagesOf(current.plan)
     .find(s => s.id === effectiveEvent.stageId)!.produces.find(o => enginePath(location, o.path) === i.path)!.id,
     type: stagesOf(current.plan).find(s => s.id === effectiveEvent.stageId)!.produces.find(o => enginePath(location, o.path) === i.path)!.type }));
+  const records = [...(admitted.records ?? []).map(r => image(r.path, r.value)), ...(admitted.textRecords ?? []).map(r => textImage(r.path, r.text))];
   let result: MutationResult;
   result = guarded(location, () => {
     recoverPrepared(location, options.storage);
-    replay = committedEvent(location, event); if (replay) return replay;
+    replay = committedEvent(location, event); if (replay) { assertRecordedLifecycle(location, event.eventId, options.expectedLifecycle); return replay; }
     const fresh = load(location);
     // Slow checks were performed before acquiring the guard. Their exact
     // artifacts/sources and authoritative inputs are revalidated at commit.
@@ -297,7 +358,16 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
         fail('ASDF_ENGINE_EXECUTION_CHANGED', 'checkout HEAD/branch/path changed during admission; refresh the exact execution');
       }
     }
+    if (admitted.checkout) {
+      const checkout = admitted.checkout;
+      if (physical(checkout.path, 'ASDF_CHECKOUT_RECORD') !== checkout.physicalPath
+        || git(checkout.path, ['rev-parse', '--verify', 'HEAD']).out.trim() !== checkout.head
+        || git(checkout.path, ['symbolic-ref', '--quiet', '--short', 'HEAD']).out.trim() !== checkout.branch) {
+        fail('ASDF_ENGINE_EXECUTION_CHANGED', 'checkout HEAD/branch/path changed before its binding committed');
+      }
+    }
     for (const gate of gates) if (readBytes(gate.path) !== gate.before) fail('ASDF_ENGINE_STALE', 'approval artifact changed during admission');
+    for (const record of records) if (readBytes(record.path) !== record.before) fail('ASDF_ENGINE_STALE', 'typed receipt/watch changed during admission');
     const after = reduceEvent(location.work, fresh, admitted);
     let extra = admitted.legacyProjection;
     if (event.kind === 'feedback-reconcile' && location.work?.ref.kind === 'ado') {
@@ -309,12 +379,18 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     } else if (event.kind === 'feedback-reconcile' && location.work?.ref.kind === 'local') {
       extra = { stage: 'answers-received' };
     }
+    if (location.work) syncLegacyProjection(after, location.work, extra);
     const projected = projection(location, fresh, after, extra);
+    if (options.expectedLifecycle && ((projected as any)?.stage ?? (projected as any)?.lifecycle?.stage) !== options.expectedLifecycle) {
+      fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'the supplied typed event does not produce the requested legacy stage; report its actual source/result instead');
+    }
     const images = [image(snapshotPath(location), after),
       ...(projected ? [image(projectionPath(location)!, projected)] : []), ...gates,
+      ...records,
       ...Object.values(after.effects).filter(e => !sameValue(fresh.effects[e.effectId], e)).map(e =>
         image(enginePath(location, 'engine', 'effects', `${hashContent(e.effectId)}.json`), e))];
     const output: Omit<MutationResult, 'transitionId'> = { operationApplied: true, revision: after.revision };
+    if (admitted.legacySignals) output.legacySignals = admitted.legacySignals;
     if (event.kind === 'start') output.ticket = { ...event.ticket, expectedRevision: after.revision };
     return commitTransition(location, event, fresh.revision, images, output, at, options.storage);
   });
@@ -329,9 +405,16 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
   }
   return result;
 }
+function assertRecordedLifecycle(location: EngineLocation, eventId: string, expected?: string): void {
+  if (!expected) return;
+  const row = readTransition(location, eventId), path = projectionPath(location);
+  const bytes = row?.images.find(i => i.path === path)?.after;
+  const p = bytes ? JSON.parse(bytes) : null;
+  if ((p?.stage ?? p?.lifecycle?.stage) !== expected) fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'that recorded event belongs to another lifecycle result');
+}
 const fingerprintBytes = (path: string, bytes: string) => ({ path, sha256: hashContent(bytes) });
 function effectiveFeedback(location: EngineLocation, snapshot: WorkflowSnapshot): WorkflowSnapshot['pendingFeedback'] {
-  const legacy = legacyFeedback(location);
+  const legacy = legacyFeedback(location, snapshot);
   if (legacy) return legacy;
   const local = inspectLocalDesignFeedback(location, snapshot);
   return local.repair ? local.pending : null;
@@ -347,6 +430,11 @@ function openWork(input: unknown): MutationResult {
   if (preparedTransitions(location).length) {
     guarded(location, () => recoverPrepared(location));
     const recovered = committedEvent(location, v as { eventId: string }); if (recovered) return recovered;
+  }
+  const already = readSnapshot(location);
+  if (already && ['tracked', 'new'].includes(work.lifecycle.stage) && v.selection !== undefined && !Object.keys(already.approvals).length && !Object.keys(already.effects).length
+    && Object.values(already.stages).every(a => a.state === 'pending')) {
+    return applyEngineEvent(work, { ...binding(already, 'plan-revision', v.eventId), selection: parseSelection(v.selection) } as EngineEvent);
   }
   const projectionBefore = readBytes(projectionPath(location)!);
   const p = v.selection === undefined ? defaultPlan(work) : compiled(parseSelection(v.selection), work);
@@ -506,7 +594,7 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
     else if (operation === 'start') value = start(readInput(p.file));
     else if (['report', 'decide', 'observe'].includes(operation)) {
       const event = parseEvent(readInput(p.file));
-      if (operation === 'report' ? !['stage-result', 'effect-result'].includes(event.kind) : operation === 'decide' ? event.kind !== 'decision' : !['observation', 'repository-bind'].includes(event.kind)) invalid('event kind is incompatible with this operation');
+      if (operation === 'report' ? !['stage-result', 'effect-result', 'design-operation', 'work-relation', 'blocker-result', 'task-effect'].includes(event.kind) : operation === 'decide' ? event.kind !== 'decision' : !['observation', 'repository-bind', 'design-operation', 'feedback-reconcile', 'work-relation', 'task-effect'].includes(event.kind)) invalid('event kind is incompatible with this operation');
       value = applyEngineEvent(event.subject.kind === 'work' ? resolveWork(event.subject.key) : null, event,
         { requestId: event.subject.kind === 'request' ? event.subject.id : undefined });
     } else if (operation === 'next' || operation === 'status') {

@@ -5,21 +5,25 @@ import { syncBuiltinESMExports } from 'node:module';
 import { beforeEach, describe, it, mock } from 'node:test';
 import { designTarget } from '../scripts/lib/approval.ts';
 import { artifactPath } from '../scripts/lib/artifacts.ts';
-import { getItem, newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { getItem, newItem, setItemStage } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage } from './helpers.ts';
 import { lockItem } from '../scripts/lib/lock.ts';
 import { beginLiveInteraction, consumeDesignFeedback, prepareLiveWait, publishDesignRequest, recordLiveInteraction, suspendLiveWatch } from '../scripts/lib/liveContinuation.ts';
 import { getTransition, invokeSignals } from '../scripts/lib/signals.ts';
-import { newContext } from './helpers.ts';
+import { newContext, feedbackResolutionFixture, designPublicationFixture, governingFixture } from './helpers.ts';
 
 describe('live design interactions', () => {
   beforeEach(() => {
     newContext();
     newItem({ id: 42, org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', title: 'Live' });
     setItem(42, { ado: { hldId: 43, hldOwned: true }, hld: { version: 1, approvalRequestedAt: '2026-10-23T17:00:00Z' } });
-    setItemStage(42, 'awaiting-approval');
+    fixtureStage(42, 'awaiting-approval');
     lockItem(42, 'chat');
   });
-  const current = () => suspendLiveWatch(42, prepareLiveWait(42, 'chat', randomUUID(), 42), 'chat');
+  const current = () => {
+    governingFixture(42);
+    return suspendLiveWatch(42, prepareLiveWait(42, 'chat', randomUUID(), 42), 'chat');
+  };
   it('keeps feedback pending across failures and background signal checks until revised publication', () => {
     const watch = current();
     const target = designTarget(getItem(42))!;
@@ -31,8 +35,11 @@ describe('live design interactions', () => {
     const record = recordLiveInteraction(42, watch, 'chat', feedback.interactionId, 100);
     assert.equal(record.status, 'recorded');
     assert.equal(getTransition({ ...getItem(42), stage: 'awaiting-approval' }, { hld: { stateCategory: 'Completed', stateChangedAt: new Date().toISOString() } }).stage, 'answers-received');
+    feedbackResolutionFixture(42, feedback.interactionId, 'Applied the API revision to the draft');
     consumeDesignFeedback(42, 'chat', feedback.interactionId, 'Applied the API revision to the draft');
-    publishDesignRequest(42, 'chat', target, 2, new Date(Date.now() + 1000).toISOString());
+    const requestedAt = new Date(Date.now() + 1000).toISOString();
+    designPublicationFixture(42, target, 2, requestedAt);
+    publishDesignRequest(42, 'chat', target, 2, requestedAt);
     assert.equal(getItem(42).hld.pendingFeedback, null);
     assert.equal(getItem(42).stage, 'awaiting-approval');
     assert.equal(getItem(42).hld.version, 2);
@@ -54,8 +61,10 @@ describe('live design interactions', () => {
     it(`records version ${schemaVersion} historical interaction receipts without converting them`, () => {
       const watch = current();
       const input = { kind: 'approval' as const, target: designTarget(getItem(42))!, author: 'Reviewer', summary: 'Approved' };
-      const receipt = beginLiveInteraction(42, watch, 'chat', input);
+      const receipt = { schemaVersion, interactionId: randomUUID(), itemId: 42, key: { watchId: watch.watchId, generation: watch.generation },
+        ...input, receivedAt: new Date().toISOString(), recordedCommentId: null, status: 'pending' };
       const file = artifactPath(42, 'live-interactions', `${receipt.interactionId}.json`);
+      fs.mkdirSync(artifactPath(42, 'live-interactions'), { recursive: true });
       fs.writeFileSync(file, JSON.stringify({ ...receipt, schemaVersion }));
       assert.equal(beginLiveInteraction(42, watch, 'chat', input).schemaVersion, schemaVersion);
       const recorded = recordLiveInteraction(42, watch, 'chat', receipt.interactionId, 101);
@@ -118,10 +127,10 @@ describe('live design interactions', () => {
   it('repairs a receipt-only partial write before an identical retry returns', () => {
     const watch = current();
     const input = { kind: 'feedback' as const, target: designTarget(getItem(42))!, author: 'Reviewer', summary: 'Never drop this change' };
-    const original = fs.writeFileSync;
+    const original = fs.renameSync;
     let denied = false;
-    const patched = mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
-      if (!denied && String(args[0]).endsWith('state.json')) {
+    const patched = mock.method(fs, 'renameSync', (...args: Parameters<typeof fs.renameSync>) => {
+      if (!denied && String(args[1]).endsWith('state.json')) {
         denied = true;
         throw Object.assign(new Error('simulated partial write'), { code: 'EPERM' });
       }
@@ -131,8 +140,11 @@ describe('live design interactions', () => {
     try { assert.throws(() => beginLiveInteraction(42, watch, 'chat', input), /simulated partial write/); }
     finally { patched.mock.restore(); syncBuiltinESMExports(); }
     assert.equal(getItem(42).hld.pendingFeedback, undefined);
-    const result = invokeSignals(42, { hld: { stateCategory: 'Completed',
-      stateChangedAt: new Date(Date.now() + 5000).toISOString() } }, undefined, 'chat');
+    const observedAt = new Date(Date.now() + 5000).toISOString();
+    const result = invokeSignals(42, { schemaVersion: 2, kind: 'provider-observation',
+      subject: { kind: 'work', key: 'ado:contoso:42' }, provider: 'ado', target: { org: 'contoso', id: 42 },
+      revision: 19, observedAt, complete: true, signals: { hld: { id: 43, comments: [], stateCategory: 'Completed',
+        stateChangedAt: observedAt } } }, undefined, 'chat');
     assert.equal(result.to, 'answers-received');
     const retry = beginLiveInteraction(42, watch, 'chat', input);
     assert.equal(getItem(42).hld.pendingFeedback?.feedbackId, retry.interactionId);

@@ -1,5 +1,5 @@
 // Compatibility for older skill invocations. Session work no longer acquires operation locks.
-import { getItem } from './items.ts';
+import { getItem } from './itemStore.ts';
 import { now, stamp, type Json } from './util.ts';
 import { readWorkerClaim, withItemGuard, writeWorkerClaim } from './workerLease.ts';
 import { isLiveReserved, readLiveWatch, validateLiveKey, type LiveKey } from './liveWatch.ts';

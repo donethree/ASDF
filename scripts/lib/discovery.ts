@@ -1,4 +1,4 @@
-import { getItem } from './items.ts';
+import { getItem } from './itemStore.ts';
 import { getConfig } from './settings.ts';
 import { scopeKey, type AsdfConfig, type WatchSource } from './watchScopes.ts';
 import { fail, same } from './util.ts';

@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { artifactPath, atomicJson, check, text } from './artifacts.ts';
 import { buildCliInvocation, checkCliCapabilities, resolveCopilotExecutable, startCopilot, type CliExecutable, type RunningCli } from './copilotProcess.ts';
-import { getItem, getItems, managedChildReason, STAGE_PRIORITY } from './items.ts';
+import { getItem, getItems, managedChildReason, STAGE_PRIORITY } from './itemStore.ts';
 import { heartbeat, isLocked } from './lock.ts';
 import { getConfig, withSettingsGuard } from './settings.ts';
 import { confirmBinding, listRuns, readAcknowledgement, readWorkerError, reserveBinding, runPath, writeRun,

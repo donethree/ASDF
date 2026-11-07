@@ -24,12 +24,17 @@ describe('the CLI', () => {
     assert.equal(runCli('item', '-id', '42').json.path, join(context, '42-add-csv-export'));
 
     const signals = join(folder, 'signals.json');
-    writeFileSync(signals, JSON.stringify({ workItem: { stateCategory: 'InProgress', assignedToMe: true } }));
+    writeFileSync(signals, JSON.stringify({ schemaVersion: 2, kind: 'provider-observation',
+      subject: { kind: 'work', key: 'ado:contoso:42' }, provider: 'ado', target: { org: 'contoso', id: 42 },
+      revision: 1, observedAt: '2026-11-07T12:00:00Z', complete: true,
+      signals: { workItem: { id: 42, parentId: null, stateCategory: 'InProgress', assignedToMe: true } } }));
     assert.equal(runCli('signals', '-Id', '42', '-File', signals).json.to, 'new');
 
     const patch = join(folder, 'patch.json');
     writeFileSync(patch, JSON.stringify({ ado: { hldId: 43 } }));
-    assert.equal(runCli('item-set', '-Id', '42', '-File', patch).json.ado.hldId, 43);
+    assert.equal(runCli('item-set', '-Id', '42', '-File', patch).json.error, 'ASDF_PATCH_FORBIDDEN_KEY');
+    writeFileSync(patch, JSON.stringify({ title: 'Display title' }));
+    assert.equal(runCli('item-set', '-Id', '42', '-File', patch).json.title, 'Display title');
 
     assert.equal(runCli('queue').json.length, 1);
     assert.deepEqual(runCli('items', '-Stage', 'new,approved').json.map((item: { id: number }) => item.id), [42]);

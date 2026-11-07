@@ -1,14 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { artifactPath, atomicJson, optionalJson, uuid } from './artifacts.ts';
-import { designTarget, pendingDesignRevision, sameDesignTarget, validateDesignTarget, type DesignTarget } from './approval.ts';
-import { getItem, getItems, managedChildReason, setItem, setItemStage } from './items.ts';
+import { designTarget, pendingDesignRevision, sameDesignTarget, validateDesignTarget, ownsDesign, assertDesignPublication, type DesignTarget } from './approval.ts';
+export { ownsDesign } from './approval.ts';
+import { getItem, getItems, managedChildReason } from './itemStore.ts';
 import { LIVE_INTERVAL_SECONDS, LIVE_MAX_INTERVAL_SECONDS, LIVE_RESERVATION_GRACE_SECONDS, LIVE_WAIT_STAGES,
   isLiveReserved, readLiveWatch, validateLiveKey, writeLiveWatch, type LiveKey, type LiveWatch } from './liveWatch.ts';
 import { getConfig, withSettingsGuard } from './settings.ts';
 import { withItemGuard } from './workerLease.ts';
 import { fail, isObject, now, same, toList } from './util.ts';
 import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
+import { applyEngineEvent, loadWorkflow } from './engine.ts';
+import { readTransition, workLocation } from './engineStore.ts';
+import { adapterEvent, captureAdapterSource } from './engineAdapters.ts';
+import { fingerprint } from './engineEvidence.ts';
+import { resolveWork, workArtifactPath, type WorkContext } from './work.ts';
+import type { FileProof } from './engineTypes.ts';
 
 function interactive(): void {
   if (process.env.ASDF_WORKER_REQUEST) fail('ASDF_LIVE_INTERACTIVE_ONLY', 'unattended workers cannot control live watches');
@@ -38,7 +45,7 @@ export function prepareLiveWait(id: number, owner: string, threadId: string, roo
       && !['working', 'stopped'].includes(previous.status) && previous.waitStage === item.stage
       && previous.prId === (item.ado?.prId ?? null)
       && ((!target && !previous.target) || (target && previous.target && sameDesignTarget(target, previous.target))) ? previous : null;
-    if (continuing?.status === 'armed' && isLiveReserved(continuing, at)) return continuing;
+    if (continuing?.status === 'preparing' || continuing?.status === 'armed' && isLiveReserved(continuing, at)) return continuing;
     const time = now(at);
     const watch: LiveWatch = { schemaVersion: previous?.schemaVersion ?? 2, item: { id, org: item.org, project: item.project },
       threadId, rootItemId, watchId: previous?.threadId === threadId ? previous.watchId : randomUUID(),
@@ -47,7 +54,7 @@ export function prepareLiveWait(id: number, owner: string, threadId: string, roo
       intervalSeconds: continuing?.intervalSeconds ?? LIVE_INTERVAL_SECONDS,
       lastSuccessfulCheckAt: continuing?.lastSuccessfulCheckAt ?? null,
       expiresAt: continuing?.expiresAt ?? new Date(time.getTime() + (LIVE_INTERVAL_SECONDS + LIVE_RESERVATION_GRACE_SECONDS) * 1000).toISOString() };
-    writeLiveWatch(id, watch);
+    writeLiveWatch(id, watch, 'prepare');
     return watch;
   });
 }
@@ -60,18 +67,19 @@ export function bindLiveSchedule(id: number, owner: string, key: LiveKey, schedu
     watch.scheduleId = scheduleId;
     watch.status = 'armed';
     watch.operationOwner = null;
-    writeLiveWatch(id, watch);
+    writeLiveWatch(id, watch, 'bind');
     return watch;
   });
 }
 export function enterLiveCheck(id: number, key: LiveKey, owner: string, at?: Date): { acquired: boolean; watch: LiveWatch | null; reason: string | null } {
   return guarded(id, () => {
     const watch = validateLiveKey(id, key);
+    if (watch.status === 'checking') return { acquired: true, watch, reason: watch.scheduleId === null ? 'host schedule needs reconciliation' : null };
     // A working generation inherited a retired timer, not a timer for this key.
     if (!['armed', 'checking'].includes(watch.status)) watch.scheduleId = null;
     watch.status = 'checking';
     watch.operationOwner = null;
-    writeLiveWatch(id, watch);
+    writeLiveWatch(id, watch, 'enter');
     return { acquired: true, watch, reason: watch.scheduleId === null ? 'host schedule needs reconciliation' : null };
   });
 }
@@ -97,12 +105,12 @@ export function finishLiveCheck(id: number, key: LiveKey, owner: string, readsSu
       watch.generation++;
       watch.status = 'preparing';
       watch.scheduleId = null;
-      writeLiveWatch(id, watch);
+      writeLiveWatch(id, watch, 'finish');
       return watch;
     }
     watch.status = 'armed';
     watch.operationOwner = null;
-    writeLiveWatch(id, watch);
+    writeLiveWatch(id, watch, 'finish');
     return watch;
   });
 }
@@ -111,9 +119,10 @@ export function suspendLiveWatch(id: number, key: LiveKey, owner: string): LiveW
     const watch = validateLiveKey(id, key);
     watch.generation++;
     watch.status = 'working';
+    watch.operationOwner = null;
     watch.intervalSeconds = LIVE_INTERVAL_SECONDS;
     watch.lastSuccessfulCheckAt = null;
-    writeLiveWatch(id, watch);
+    writeLiveWatch(id, watch, 'suspend');
     return watch;
   });
 }
@@ -125,7 +134,7 @@ export function stopLiveWatch(id: number, key: LiveKey, owner: string): LiveWatc
     watch.status = 'stopped';
     watch.operationOwner = null;
     watch.generation++;
-    writeLiveWatch(id, watch);
+    writeLiveWatch(id, watch, 'stop');
     return watch;
   });
 }
@@ -139,16 +148,15 @@ function interactionPath(id: number, interactionId: string): string {
   if (!uuid(interactionId)) fail('ASDF_BAD_ARGUMENT', 'interaction ID must be a UUID');
   return artifactPath(id, 'live-interactions', `${interactionId}.json`);
 }
-function ownsDesign(item: ReturnType<typeof getItem>): boolean {
-  return item.hld?.designDriver !== 'shared' && (item.ado?.hldOwned === true || (item.kind === 'feature' && item.ado?.hldId === item.id));
-}
 function currentTarget(id: number, expected: DesignTarget): DesignTarget {
   const target = designTarget(getItem(id));
   if (!target || !sameDesignTarget(target, validateDesignTarget(expected))) fail('ASDF_LIVE_TARGET_CHANGED', 'design version/request changed; refresh and present it before applying chat approval');
   return target;
 }
-function readInteraction(id: number, interactionId: string): LiveInteraction {
-  const v = optionalJson(interactionPath(id, interactionId));
+export function readInteraction(id: number, interactionId: string): LiveInteraction {
+  return parseInteractionRecord(optionalJson(interactionPath(id, interactionId)), id, interactionId);
+}
+export function parseInteractionRecord(v: unknown, id: number, interactionId: string): LiveInteraction {
   const schemaVersion = readRecordVersion(v, 'ASDF_LIVE_INVALID', 'live interaction');
   if (!isObject(v) || v.interactionId !== interactionId || v.itemId !== id
     || !isObject(v.key) || !uuid(v.key.watchId) || !Number.isSafeInteger(v.key.generation)
@@ -172,40 +180,38 @@ function pendingInteractions(id: number): LiveInteraction[] {
   return names.filter(name => name.endsWith('.json') && uuid(name.slice(0, -5)))
     .map(name => readInteraction(id, name.slice(0, -5))).filter(r => r.status === 'pending');
 }
-// Task 5 can reuse this pure owner without calling readDesignFeedback, whose
-// existing compatibility behavior repairs missing markers while reading.
+// Receipt presence is effective before its marker is repaired; inspection
+// must never acknowledge, consume, or rewrite that original interaction.
 export function inspectDesignFeedback(id: number): {
   pending: ReturnType<typeof pendingDesignRevision>; interaction: LiveInteraction | null; repair: boolean;
 } {
   const item = getItem(id), target = designTarget(item), pending = pendingDesignRevision(item);
-  if (pending) return { pending, interaction: pending.source === 'session' ? readInteraction(id, pending.feedbackId) : null, repair: false };
+  if (pending && !pending.consumedAt) return { pending, interaction: pending.source === 'session' ? readInteraction(id, pending.feedbackId) : null, repair: false };
   let names: string[];
   try { names = readdirSync(artifactPath(id, 'live-interactions')); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { pending: null, interaction: null, repair: false }; throw error; }
   const matching = names.filter(name => name.endsWith('.json') && uuid(name.slice(0, -5)))
     .map(name => readInteraction(id, name.slice(0, -5)))
     .filter(r => r.kind === 'feedback' && target && sameDesignTarget(r.target, target))
-    .sort((a, b) => a.receivedAt.localeCompare(b.receivedAt) || a.interactionId.localeCompare(b.interactionId));
+    .sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || a.interactionId.localeCompare(b.interactionId));
   // Consumed feedback is retained in the state marker until a newer target
   // supersedes it. A recorded comment alone does not prove consumption.
   const interaction = matching.at(-1) ?? null;
+  if (pending && (!interaction || interaction.interactionId === pending.feedbackId || Date.parse(interaction.receivedAt) <= Date.parse(pending.receivedAt))) {
+    return { pending, interaction: pending.source === 'session' ? readInteraction(id, pending.feedbackId) : null, repair: false };
+  }
   return { pending: null, interaction, repair: interaction !== null };
 }
 function ensureFeedbackMarker(id: number, receipt: LiveInteraction): void {
-  currentTarget(id, receipt.target);
-  const current = pendingDesignRevision(getItem(id));
-  if (current && current.feedbackId !== receipt.interactionId) {
-    fail('ASDF_DESIGN_REVISION_PENDING', 'a different feedback receipt is pending; do not overwrite it');
-  }
-  if (!current) {
-    setItem(id, { hld: { pendingFeedback: { feedbackId: receipt.interactionId, target: receipt.target,
-      receivedAt: receipt.receivedAt, source: 'session', recordedAt: null, consumedAt: null, delegatedAt: null } } });
-  }
-  if (getItem(id).stage !== 'answers-received') setItemStage(id, 'answers-received', 'feedback in live session');
+  const work = resolveWork(`ado:${getItem(id).org}:${id}`);
+  const view = inspectDesignFeedback(id);
+  if (view.repair) applyEngineEvent(work, adapterEvent(work, 'feedback-reconcile',
+    { receipt: fingerprint(interactionPath(id, receipt.interactionId)) }, `feedback-${receipt.interactionId}`));
 }
 export function beginLiveInteraction(id: number, key: LiveKey, owner: string,
   input: { kind: 'approval' | 'feedback'; target: DesignTarget; author: string; summary: string }): LiveInteraction {
-  return guarded(id, () => {
+  interactive();
+  {
     const watch = validateLiveKey(id, key);
     if (watch.status !== 'working') fail('ASDF_LIVE_STALE', 'suspend the waiting generation before recording chat input');
     if (!isObject(input)) fail('ASDF_BAD_ARGUMENT', 'interaction must be an object');
@@ -233,13 +239,15 @@ export function beginLiveInteraction(id: number, key: LiveKey, owner: string,
     const receipt: LiveInteraction = { schemaVersion: 2, interactionId: randomUUID(), itemId: id,
       key: { watchId: key.watchId, generation: key.generation }, kind: input.kind, target, receivedAt: new Date().toISOString(),
       author: input.author, summary: input.summary, recordedCommentId: null, status: 'pending' };
-    atomicJson(interactionPath(id, receipt.interactionId), receipt);
-    if (input.kind === 'feedback') ensureFeedbackMarker(id, receipt);
-    return receipt;
-  });
+    const work = resolveWork(`ado:${item.org}:${id}`);
+    const source = captureAdapterSource(work, { schemaVersion: 2, kind: 'design-interaction-input', workKey: work.key, interaction: receipt });
+    applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'receive', source }, `receive-${receipt.interactionId}`));
+    return readInteraction(id, receipt.interactionId);
+  }
 }
 export function recordLiveInteraction(id: number, key: LiveKey, owner: string, interactionId: string, commentId: number): LiveInteraction {
-  return guarded(id, () => {
+  interactive();
+  {
     validateLiveKey(id, key);
     const receipt = readInteraction(id, interactionId);
     if (receipt.kind === 'feedback') return recordDesignFeedback(id, owner, interactionId, commentId);
@@ -249,98 +257,115 @@ export function recordLiveInteraction(id: number, key: LiveKey, owner: string, i
     const item = getItem(id);
     if (!ownsDesign(item)) fail('ASDF_DESIGN_NOT_OWNED', 'design ownership changed');
     if (receipt.kind === 'approval' && pendingDesignRevision(item)) fail('ASDF_DESIGN_REVISION_PENDING', 'later feedback prevents this approval');
-    receipt.recordedCommentId = commentId;
-    receipt.status = 'recorded';
-    atomicJson(interactionPath(id, interactionId), receipt);
-    const time = new Date().toISOString();
-    if (item.stage === 'awaiting-approval') {
-      setItem(id, { hld: { approvedBy: `${receipt.author} (session)`, approvedAt: receipt.receivedAt,
-        ...(item.ado.hldOwned ? { closedAt: time } : {}) } });
-      setItemStage(id, 'approved', 'approved in live session');
-    }
-    return receipt;
-  });
+    const work = resolveWork(`ado:${item.org}:${id}`);
+    const source = captureAdapterSource(work, { schemaVersion: 2, kind: 'design-comment-result', workKey: work.key, interactionId, commentId, key });
+    applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'record', source }, `record-${interactionId}-${commentId}`));
+    return readInteraction(id, interactionId);
+  }
 }
-export function publishDesignRequest(id: number, owner: string, expected: DesignTarget, version: number, requestedAt: string): DesignTarget {
-  return withSettingsGuard(() => withItemGuard(id, () => {
+export function publishDesignRequest(id: number, owner: string, expected: DesignTarget, version: number, requestedAt: string, supplied?: FileProof): DesignTarget {
+  const work = resolveWork(`ado:${getItem(id).org}:${id}`);
+  const path = workArtifactPath(work, `hld.v${version}.publication.json`);
+  const source = supplied ?? (optionalJson(path) ? fingerprint(path) : null);
+  if (!source) {
     checkDesignRequest(id, owner, expected, version, requestedAt);
-    setItem(id, { hld: { version, approvalRequestedAt: requestedAt, pendingFeedback: null, approvedBy: null, approvedAt: null, closedAt: null } });
-    setItemStage(id, 'awaiting-approval');
-    return designTarget(getItem(id))!;
-  }));
+    fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'design-request needs the actual design-publication receipt with versioned artifacts, manifest and confirmed approval-request/attachment identities; use engine report design-operation publish');
+  }
+  const v = optionalJson(workArtifactPath(work, source.path)) as any;
+  if (v?.version !== version || v.requestedAt !== requestedAt || !sameDesignTarget(validateDesignTarget(v.target), expected)) fail('ASDF_LIVE_TARGET_CHANGED', 'publication source differs from its exact target/version/cutoff');
+  const eventId = `publish-${source.sha256}`;
+  if (!readTransition(workLocation(work), eventId)) checkDesignRequest(id, owner, expected, version, requestedAt);
+  applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'publish', source }, eventId));
+  return designTarget(getItem(id))!;
 }
 export function checkDesignRequest(id: number, owner: string, expected: DesignTarget, version: number, requestedAt: string): DesignTarget {
-  return withSettingsGuard(() => withItemGuard(id, () => {
-    readDesignFeedback(id, owner);
-    const target = currentTarget(id, expected);
-    const item = getItem(id);
-    if (!ownsDesign(item)) fail('ASDF_DESIGN_NOT_OWNED', 'cannot publish a shared design');
-    const pending = pendingDesignRevision(item);
-    if (!Number.isSafeInteger(version) || version <= target.version || !Number.isFinite(Date.parse(requestedAt))
-      || Date.parse(requestedAt) < Date.parse(target.requestedAt ?? '1970-01-01')) fail('ASDF_BAD_ARGUMENT', 'publish a newer version and request cutoff');
-    if (pending && (!pending.recordedAt || !pending.consumedAt || Date.parse(requestedAt) <= Date.parse(pending.receivedAt))) {
-      fail('ASDF_DESIGN_REVISION_PENDING', 'record and consume feedback before publishing the revised request');
-    }
-    return target;
-  }));
+  {
+    const inspected = inspectDesignFeedback(id);
+    if (inspected.repair) fail('ASDF_DESIGN_REVISION_PENDING', 'reconcile the original feedback receipt before publication');
+    return assertDesignPublication(getItem(id), expected, version, requestedAt);
+  }
 }
 export function readDesignFeedback(id: number, owner?: string, at?: string | Date) {
-  return withSettingsGuard(() => withItemGuard(id, () => {
-    let pending = pendingDesignRevision(getItem(id));
-    if (!pending) {
-      const target = designTarget(getItem(id));
-      const receipt = pendingInteractions(id).find(r => r.kind === 'feedback' && target && sameDesignTarget(r.target, target));
-      if (receipt) {
-        ensureFeedbackMarker(id, receipt);
-        pending = pendingDesignRevision(getItem(id));
-      }
-    }
-    return { pending, interaction: pending?.source === 'session' ? readInteraction(id, pending.feedbackId) : null };
-  }));
+  const view = inspectDesignFeedback(id);
+  return { pending: view.pending, interaction: view.interaction };
 }
 export function recordDesignFeedback(id: number, owner: string, interactionId: string, commentId: number): LiveInteraction {
-  return withSettingsGuard(() => withItemGuard(id, () => {
+  {
     const receipt = readInteraction(id, interactionId);
     if (receipt.kind !== 'feedback') fail('ASDF_BAD_ARGUMENT', 'fresh-owner reconciliation is only for feedback, not old approvals');
     if (!Number.isSafeInteger(commentId) || commentId <= 0) fail('ASDF_BAD_ARGUMENT', 'use the confirmed ADO comment ID');
     if (receipt.recordedCommentId !== null && receipt.recordedCommentId !== commentId) fail('ASDF_LIVE_INVALID', 'receipt already refers to another comment');
     const pending = pendingDesignRevision(getItem(id));
-    if (!pending && receipt.status === 'recorded') return receipt;
     if (pending?.feedbackId === interactionId && pending.recordedAt && receipt.status === 'recorded') return receipt;
     ensureFeedbackMarker(id, receipt);
-    receipt.recordedCommentId = commentId; receipt.status = 'recorded';
-    atomicJson(interactionPath(id, interactionId), receipt);
-    setItem(id, { hld: { pendingFeedback: { ...pendingDesignRevision(getItem(id)), recordedAt: new Date().toISOString() } } });
-    return receipt;
-  }));
+    if (pendingDesignRevision(getItem(id))?.feedbackId === interactionId && pendingDesignRevision(getItem(id))?.recordedAt && receipt.status === 'recorded') return receipt;
+    const work = resolveWork(`ado:${getItem(id).org}:${id}`);
+    const source = captureAdapterSource(work, { schemaVersion: 2, kind: 'design-comment-result', workKey: work.key, interactionId, commentId });
+    applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'record', source }, `record-${interactionId}-${commentId}`));
+    return readInteraction(id, interactionId);
+  }
 }
-export function consumeDesignFeedback(id: number, owner: string, feedbackId: string, summary: string) {
-  return withSettingsGuard(() => withItemGuard(id, () => {
-    const pending = pendingDesignRevision(getItem(id));
-    if (!pending || pending.feedbackId !== feedbackId || !pending.recordedAt || typeof summary !== 'string' || !summary.trim()) {
-      fail('ASDF_DESIGN_REVISION_PENDING', 'read and record the current feedback before acknowledging its resolution');
-    }
-    setItem(id, { hld: { pendingFeedback: { ...pending, consumedAt: new Date().toISOString(), resolution: summary } } });
-    return pendingDesignRevision(getItem(id));
-  }));
+export function consumeDesignFeedback(id: number, owner: string, feedbackId: string, summary: string, source?: FileProof) {
+  const work = resolveWork(`ado:${getItem(id).org}:${id}`);
+  consumeFeedback(work, feedbackId, summary, source);
+  return pendingDesignRevision(getItem(id))!;
 }
-export function observeDesignDriver(id: number, owner: string, mode: 'owned' | 'shared') {
-  return withSettingsGuard(() => withItemGuard(id, () => {
-    if (!['owned', 'shared'].includes(mode)) fail('ASDF_BAD_ARGUMENT', 'design driver mode must be owned or shared');
-    const item = getItem(id);
-    if (mode === 'owned' && !(item.ado?.hldOwned === true || (item.kind === 'feature' && item.ado?.hldId === id))) fail('ASDF_DESIGN_NOT_OWNED', 'this item does not drive the design');
-    const pending = pendingDesignRevision(item);
-    if (mode === 'shared' && pending && (!pending.recordedAt || !pending.consumedAt)) {
-      fail('ASDF_DESIGN_REVISION_PENDING', 'record and forward pending feedback before handing it to the shared design owner');
-    }
-    const cutoff = Math.max(Date.parse(item.hld?.approvalRequestedAt ?? '1970-01-01'),
-      pending ? Date.parse(pending.receivedAt) : 0,
-      pending?.source === 'session' && pending.recordedAt ? Date.parse(pending.recordedAt) : 0);
-    setItem(id, { hld: { designDriver: mode,
-      ...(pending ? { pendingFeedback: { ...pending, delegatedAt: mode === 'shared' ? new Date().toISOString() : null } } : {}),
-      ...(mode === 'shared' && pending ? { approvalRequestedAt: new Date(cutoff).toISOString() } : {}) } });
-    return getItem(id);
-  }));
+export function consumeLocalDesignFeedback(work: WorkContext, feedbackId: string, summary: string, source: FileProof) {
+  if (work.ref.kind !== 'local') fail('ASDF_WORK_REFERENCE', 'use the numeric design adapter for ADO work');
+  consumeFeedback(work, feedbackId, summary, source);
+  return importMarker(work, feedbackId);
+}
+export function receiveLocalDesignFeedback(work: WorkContext, source: FileProof) {
+  if (work.ref.kind !== 'local') fail('ASDF_WORK_REFERENCE', 'use the numeric live interaction adapter for ADO work');
+  applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'receive', source }, `receive-local-${source.sha256}`));
+  return readLocalDesignFeedback(work);
+}
+export function recordLocalDesignFeedback(work: WorkContext, feedbackId: string, source: FileProof) {
+  if (work.ref.kind !== 'local') fail('ASDF_WORK_REFERENCE', 'use the numeric comment adapter for ADO work');
+  const v = optionalJson(workArtifactPath(work, source.path)) as any;
+  if (v?.feedbackId !== feedbackId) fail('ASDF_ENGINE_FEEDBACK', 'local recording belongs to another feedback receipt');
+  applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'record', source }, `record-local-${source.sha256}`));
+  return readLocalDesignFeedback(work);
+}
+export function readLocalDesignFeedback(work: WorkContext) {
+  if (work.ref.kind !== 'local') fail('ASDF_WORK_REFERENCE', 'numeric feedback uses the numeric record adapter');
+  const snapshot = loadWorkflow(work).snapshot;
+  const marker = snapshot.pendingFeedback ?? Object.entries(snapshot.feedbackMarkers).filter(([, value]) => !value.consumedAt)
+    .map(([feedbackId, value]) => ({ feedbackId, receipt: value.receipt })).at(-1);
+  return { pending: marker ?? null, interaction: marker ? optionalJson(marker.receipt.path) : null };
+}
+export function observeLocalDesignDriver(work: WorkContext, mode: 'owned' | 'shared', source: FileProof) {
+  if (work.ref.kind !== 'local') fail('ASDF_WORK_REFERENCE', 'numeric driver changes use their numeric source adapter');
+  const v = optionalJson(workArtifactPath(work, source.path)) as any;
+  if (v?.mode !== mode) fail('ASDF_ENGINE_FEEDBACK', 'the driver source is for another choice');
+  applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'driver', source }, `local-driver-${source.sha256}`));
+  return resolveWork(work.key);
+}
+function importMarker(work: WorkContext, feedbackId: string) {
+  const file = workArtifactPath(work, 'workflow.json');
+  return (optionalJson(file) as any)?.feedbackMarkers?.[feedbackId];
+}
+function consumeFeedback(work: WorkContext, feedbackId: string, summary: string, supplied?: FileProof): void {
+  let source = supplied;
+  if (!source) {
+    const file = workArtifactPath(work, 'live-interactions', `${feedbackId}.resolution.json`);
+    if (!optionalJson(file)) fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'design-feedback-consume needs -File with the source-bound feedback-resolution, actual revised outputs and captured revision result');
+    source = fingerprint(file);
+  }
+  const resolution = optionalJson(workArtifactPath(work, source.path)) as any;
+  if (resolution?.feedbackId !== feedbackId || resolution.summary !== summary) fail('ASDF_ENGINE_FEEDBACK', 'resolution source differs from the selected feedback/summary');
+  applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'consume', source }, `consume-${feedbackId}-${source.sha256}`));
+}
+export function observeDesignDriver(id: number, owner: string, mode: 'owned' | 'shared', supplied?: FileProof) {
+  if (!['owned', 'shared'].includes(mode)) fail('ASDF_BAD_ARGUMENT', 'design driver mode must be owned or shared');
+  const work = resolveWork(`ado:${getItem(id).org}:${id}`);
+  const path = workArtifactPath(work, `design-driver.${mode}.json`);
+  const source = supplied ?? (optionalJson(path) ? fingerprint(path) : null);
+  if (!source) fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'design-role requires its scoped design-driver-input with the original captured user choice; use -File or the matching design-driver.<mode>.json receipt');
+  const value = optionalJson(workArtifactPath(work, source.path)) as any;
+  if (value?.mode !== mode) fail('ASDF_ENGINE_FEEDBACK', 'driver source differs from the requested choice');
+  applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'driver', source }, `driver-${source.sha256}`));
+  return getItem(id);
 }
 export function selectLiveChild(featureId: number, input: unknown, visited: number[]): { id: number | null; deferred: number[] } {
   const feature = getItem(featureId);

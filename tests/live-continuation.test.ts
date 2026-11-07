@@ -6,13 +6,20 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { beforeEach, describe, it } from 'node:test';
 import { artifactPath } from '../scripts/lib/artifacts.ts';
-import { newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { newItem } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { lockItem, unlockItem } from '../scripts/lib/lock.ts';
 import { bindLiveSchedule, enterLiveCheck, finishLiveCheck, prepareLiveWait, stopLiveWatch, suspendLiveWatch } from '../scripts/lib/liveContinuation.ts';
 import { isLiveReserved, readLiveWatch } from '../scripts/lib/liveWatch.ts';
 import { loadSetup, prepareSetupSave, saveSetup } from '../scripts/lib/setupState.ts';
 import { settingsPath } from '../scripts/lib/settings.ts';
-import { newContext, REPO, runCli } from './helpers.ts';
+import { newContext, REPO, runCli, providerSnapshotFixture, fixtureLiveWatch, governingFixture, designPublicationFixture, questionPublicationFixture } from './helpers.ts';
+import { getItem } from '../scripts/lib/items.ts';
+import { designTarget } from '../scripts/lib/approval.ts';
+import { publishDesignRequest } from '../scripts/lib/liveContinuation.ts';
+import { applyEngineEvent } from '../scripts/lib/engine.ts';
+import { adapterEvent } from '../scripts/lib/engineAdapters.ts';
+import { resolveWork } from '../scripts/lib/work.ts';
 
 describe('interactive check lifecycle', () => {
   let start: Date;
@@ -42,13 +49,14 @@ describe('interactive check lifecycle', () => {
     assert.equal(runCli('live-enter', '-Id', '42', ...key).json.acquired, true);
     assert.equal(runCli('ledger-add', '-Id', '42', '-Text', 'Session continued').code, 0);
     const file = artifactPath(42, 'test-signals.json');
-    writeFileSync(file, JSON.stringify({ workItem: { assignedToMe: true, stateCategory: 'InProgress' } }));
+    writeFileSync(file, JSON.stringify(providerSnapshotFixture(42, { workItem: { assignedToMe: true, stateCategory: 'InProgress' } })));
     assert.equal(runCli('signals', '-Id', '42', '-File', file).json.processed, true);
     const finished = runCli('live-finish', '-Id', '42', ...key, '-ReadsSucceeded', 'true');
     assert.equal(finished.code, 0, JSON.stringify(finished.json));
     assert.equal(finished.json.intervalSeconds, 600);
     assert.equal(runCli('live-enter', '-Id', '42', ...key).json.error, 'ASDF_LIVE_STALE');
-    assert.equal(runCli('stage', '-Id', '42', '-Stage', 'approved').code, 0);
+    writeFileSync(file, JSON.stringify(providerSnapshotFixture(42, { hld: { comments: [{ id: 601, text: 'Approved', author: 'Reviewer', createdAt: new Date(start.getTime() + 1000).toISOString() }] } })));
+    assert.equal(runCli('signals', '-Id', '42', '-File', file).json.to, 'approved');
   });
   it('lets an active session replace a different thread wait without lock ownership', () => {
     const previous = arm(start);
@@ -62,9 +70,8 @@ describe('interactive check lifecycle', () => {
 
   for (const schemaVersion of [1, 2]) {
     it(`preserves version ${schemaVersion} across check refresh and new-thread replacement`, () => {
-      const previous = prepareLiveWait(42, 'initial', randomUUID(), 42, start);
+      const previous = fixtureLiveWatch(42, randomUUID(), schemaVersion as 1 | 2, start);
       const file = artifactPath(42, 'live-watch.json');
-      writeFileSync(file, JSON.stringify({ ...previous, schemaVersion }));
       const bound = bindLiveSchedule(42, 'initial', previous, 123, start);
       enterLiveCheck(42, bound, 'poll', start);
       const finished = finishLiveCheck(42, bound, 'poll', true, start);
@@ -176,9 +183,17 @@ describe('interactive check lifecycle', () => {
       unlockItem(42, 'poll');
       enterLiveCheck(42, bound, 'activity');
       if (activity === 'chat feedback') suspendLiveWatch(42, bound, 'activity');
-      if (activity === 'design revision') setItem(42, { hld: { version: 2 } });
-      if (activity === 'new wait') setItemStage(42, 'awaiting-answers');
-      if (activity === 'new wait') setItem(42, { hld: { roundPostedAt: start.toISOString() } });
+      if (activity === 'design revision') {
+        governingFixture(42);
+        const target = designTarget(getItem(42))!, time = new Date(Date.now() + 1000).toISOString();
+        const source = designPublicationFixture(42, target, 2, time);
+        publishDesignRequest(42, '', target, 2, time, source);
+      }
+      if (activity === 'new wait') {
+        governingFixture(42);
+        const work = resolveWork('ado:contoso:42');
+        applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: 'question', source: questionPublicationFixture(42, start.toISOString()) }));
+      }
       if (activity === 'new thread') {
         stopLiveWatch(42, bound, 'activity');
         lockItem(42, 'activity');
@@ -223,12 +238,14 @@ describe('interactive check lifecycle', () => {
   });
   it('allows session mutations and fresh signals while a live watch is armed', () => {
     const watch = arm(start);
-    assert.equal(runCli('stage', '-Id', '42', '-Stage', 'approved').code, 0);
     const file = artifactPath(42, 'test-signals.json');
-    writeFileSync(file, JSON.stringify({ workItem: { assignedToMe: false } }));
+    writeFileSync(file, JSON.stringify(providerSnapshotFixture(42, { hld: { comments: [{ id: 602, text: 'Approved', author: 'Reviewer', createdAt: new Date(start.getTime() + 1000).toISOString() }] } })));
+    assert.equal(runCli('signals', '-Id', '42', '-File', file).json.to, 'approved');
+    writeFileSync(file, JSON.stringify(providerSnapshotFixture(42, { workItem: { assignedToMe: false, stateCategory: 'InProgress' } })));
     assert.equal(runCli('signals', '-Id', '42', '-File', file).json.to, 'paused');
     enterLiveCheck(42, watch, 'poll');
-    assert.equal(runCli('stage', '-Id', '42', '-Stage', 'approved', '-Owner', 'poll').code, 0);
+    writeFileSync(file, JSON.stringify(providerSnapshotFixture(42, { workItem: { assignedToMe: true, stateCategory: 'InProgress' } })));
+    assert.equal(runCli('signals', '-Id', '42', '-File', file, '-Owner', 'poll').json.to, 'approved');
     assert.equal(runCli('session-info', '-Id', '42').json.liveWatch.watchId, watch.watchId);
   });
   it('does not advertise polling before a host schedule is bound and refuses unattended entry', () => {

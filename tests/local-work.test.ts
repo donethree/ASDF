@@ -5,7 +5,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameS
 import { dirname, join, parse } from 'node:path';
 import { it } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { getItem, newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { getItem, newItem } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { setSettings } from '../scripts/lib/settings.ts';
 import { CLI, git, newContext, newFolder, newItemWorktree, newRepoWithTwoCommits, REPO } from './helpers.ts';
 
@@ -544,11 +545,12 @@ it('keeps genuine numeric ADO execution compatible through the Work selectors', 
   assert.equal(packet.json.legacyId, 88);
   assert.equal(packet.json.codeRoot, old.repo);
   assert.equal(cli('baseline', '-Work', 'ado:contoso:88', '-BuildCommand', 'echo green').code, 0);
+  const afterMutation = readFileSync(file, 'utf8');
   assert.equal(cli('review-package', '-Work', 'ado:contoso:88', '-RepoPath', old.repo, '-Base', old.base, '-Head', old.head).code, 0);
   assert.equal(cli('code-path', '-Work', 'ado:contoso:88', '-Path', 'new.ts').code, 0);
   assert.equal(cli('execution-context', '-Id', '88').json.itemId, 88);
   assert.equal(a.resolveWork('ado:contoso:88').schemaVersion, 1);
-  assert.equal(readFileSync(file, 'utf8'), before);
+  assert.equal(readFileSync(file, 'utf8'), afterMutation);
 });
 
 it('validates local worktree paths without requiring an ADO business backlog', async () => {

@@ -1,8 +1,12 @@
 import { artifactPath, atomicJson, optionalJson, uuid } from './artifacts.ts';
 import { validateDesignTarget, type DesignTarget } from './approval.ts';
-import { getItem } from './items.ts';
+import { getItem } from './itemStore.ts';
 import { fail, isObject, now, same } from './util.ts';
 import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
+import { applyEngineEvent } from './engine.ts';
+import { adapterEvent } from './engineAdapters.ts';
+import { fingerprint } from './engineEvidence.ts';
+import { resolveWork } from './work.ts';
 
 export const LIVE_INTERVAL_SECONDS = 300;
 export const LIVE_MAX_INTERVAL_SECONDS = 3600;
@@ -50,10 +54,13 @@ export function readLiveWatch(id: number): LiveWatch | null {
   catch { return fail('ASDF_LIVE_INVALID', `unreadable live watch for item ${id}`); }
   return value === null ? null : parseLiveWatch(value, getItem(id));
 }
-export function writeLiveWatch(id: number, value: LiveWatch): void {
+export function writeLiveWatch(id: number, value: LiveWatch, operation?: 'prepare' | 'bind' | 'enter' | 'finish' | 'suspend' | 'stop'): void {
   const watch = parseLiveWatch(value, getItem(id));
   watch.schemaVersion = readLiveWatch(id)?.schemaVersion ?? 2;
-  atomicJson(artifactPath(id, 'live-watch.json'), watch);
+  if (!operation) fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'writeLiveWatch requires the typed live operation; use live-prepare/bind/enter/finish/suspend/stop');
+  const work = resolveWork(`ado:${getItem(id).org}:${id}`);
+  const previous = readLiveWatch(id) ? fingerprint(artifactPath(id, 'live-watch.json')) : null;
+  applyEngineEvent(work, adapterEvent(work, 'watch-update', { operation, watch, previous }));
 }
 export function isLiveReserved(watch: LiveWatch | null, at?: Date): boolean {
   return Boolean(watch && ['preparing', 'armed', 'checking'].includes(watch.status) && Date.parse(watch.expiresAt) > now(at).getTime());

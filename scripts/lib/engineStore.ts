@@ -1,16 +1,17 @@
 import { readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { canonical, hashContent } from './harness.ts';
 import { atomicText, inside, physical, stat, withDirectoryGuard } from './localState.ts';
 import { contextPath, validateContextPath, withSettingsGuard } from './settings.ts';
 import { internalWorkStore, refreshWork, withLocalWorkGuard, workArtifactPath, type WorkContext } from './work.ts';
+import { writeLocalRecord } from './workRecordStore.ts';
 import { withItemGuard } from './workerLease.ts';
 import { readRecordVersion } from './recordVersion.ts';
-import { AsdfError, fail } from './util.ts';
+import { AsdfError, fail, parseJson } from './util.ts';
 import { digest, integer, parseSubject, record, string, type EnginePlan, type MutationResult, type Subject, type WorkflowSnapshot } from './engineTypes.ts';
 
 export interface EngineLocation { subject: Subject; root: string; work: WorkContext | null; readSet?: Map<string, string> }
-export interface FileImage { path: string; before: string | null; after: string; beforeHash: string | null; afterHash: string; version: 1 | 2 | null }
+export interface FileImage { path: string; before: string | null; after: string; beforeHash: string | null; afterHash: string; version: 1 | 2 | null; format?: 'text' | 'unversioned-json' }
 export interface TransitionRecord {
   schemaVersion: 2; transitionId: string; subject: Subject; eventId: string; payloadHash: string; event: unknown; capturedAt: string;
   status: 'prepared' | 'committed'; beforeRevision: number; afterRevision: number;
@@ -49,9 +50,9 @@ export function readSnapshot(location: EngineLocation): WorkflowSnapshot | null 
   const bytes = readBytes(snapshotPath(location));
   if (bytes === null) return null;
   let v: unknown;
-  try { v = JSON.parse(bytes); } catch (error) { fail('ASDF_ENGINE_STATE', `cannot parse workflow: ${(error as Error).message}`); }
+  try { v = parseJson(bytes); } catch (error) { fail('ASDF_ENGINE_STATE', `cannot parse workflow: ${(error as Error).message}`); }
   const s = record(v, ['schemaVersion', 'runtimeCapability', 'subject', 'revision', 'state', 'resumeState', 'plan', 'stages', 'artifacts',
-    'approvals', 'effects', 'observationIds', 'observationEvents', 'authority', 'execution', 'feedbackMarkers', 'pr', 'children', 'repositoryBinding', 'hostCaptures', 'pauseReason', 'blocker', 'error', 'pendingRecovery', 'pendingFeedback', 'observedChanges', 'updatedAt'], 'workflow');
+    'approvals', 'effects', 'observationIds', 'observationEvents', 'observationTimes', 'authority', 'execution', 'feedbackMarkers', 'pr', 'children', 'localRelations', 'taskEffects', 'localDesignDriver', 'repositoryBinding', 'hostCaptures', 'pauseReason', 'blocker', 'error', 'pendingRecovery', 'pendingFeedback', 'observedChanges', 'updatedAt'], 'workflow');
   if (readRecordVersion(s, 'ASDF_ENGINE_STATE', 'workflow') !== 2 || s.runtimeCapability !== 'asdf-engine-v2') fail('ASDF_ENGINE_STATE', 'workflow needs the engine-v2 runtime');
   if (canonical(parseSubject(s.subject)) !== canonical(location.subject)) fail('ASDF_ENGINE_BINDING', 'workflow subject does not match its location');
   integer(s.revision, 'snapshot revision');
@@ -84,6 +85,11 @@ function ownedImage(location: EngineLocation, path: string): boolean {
   return path === expected || path === projectionPath(location)
     || derivedPlanImage(location, path)
     || inside(enginePath(location, 'engine', 'effects'), path)
+    || inside(enginePath(location, 'live-interactions'), path)
+    || path === enginePath(location, 'live-watch.json')
+    || path === enginePath(location, 'baseline.json')
+    || path === enginePath(location, 'sdd', 'ledger.md')
+    || /^hld\.v[1-9]\d*\.manifest\.json$/.test(basename(path)) && path === resolve(location.root, basename(path))
     || ['design-approval.json', 'breakdown-approval.json', 'pr-review.json', 'delivery.json', 'merge.json'].some(name => path === enginePath(location, name));
 }
 export function snapshotPath(location: EngineLocation): string {
@@ -106,19 +112,28 @@ export function parseTransition(location: EngineLocation, value: unknown): Trans
   if (v.result?.revision !== v.afterRevision || v.result?.transitionId !== v.transitionId || v.result?.operationApplied !== true) fail('ASDF_ENGINE_JOURNAL', 'invalid recorded transition result');
   const paths = new Set<string>();
   for (const raw of v.images) {
-    const i = record(raw, ['path', 'before', 'after', 'beforeHash', 'afterHash', 'version'], 'transition image');
+    const i = record(raw, ['path', 'before', 'after', 'beforeHash', 'afterHash', 'version', 'format'], 'transition image');
     if (!ownedImage(location, i.path) || paths.has(i.path) || !(i.before === null || typeof i.before === 'string') || typeof i.after !== 'string'
       || ![null, 1, 2].includes(i.version) || (i.before === null ? i.beforeHash !== null : hashContent(i.before) !== i.beforeHash)
       || hashContent(i.after) !== i.afterHash) fail('ASDF_ENGINE_JOURNAL', 'invalid or unowned before/after image');
+    if (!derivedPlanImage(location, i.path) && i.path !== snapshotPath(location) && enginePath(location, i.path) !== i.path) {
+      fail('ASDF_ENGINE_JOURNAL', 'authoritative images must retain their exact contained physical path');
+    }
     paths.add(i.path);
-    const after = JSON.parse(i.after);
-    if (after.schemaVersion !== (i.version ?? 2)) fail('ASDF_ENGINE_JOURNAL', 'image changes the original record version');
+    if (i.format === 'text') {
+      if (i.path !== enginePath(location, 'sdd', 'ledger.md') || i.version !== null) fail('ASDF_ENGINE_JOURNAL', 'text images are only the existing SDD ledger');
+    } else {
+      const after = JSON.parse(i.after);
+      if (i.format === 'unversioned-json') {
+        if (i.path !== enginePath(location, 'baseline.json') || i.before === null || i.version !== null || after.schemaVersion !== undefined) fail('ASDF_ENGINE_JOURNAL', 'retain only an existing unversioned baseline');
+      } else if (i.format !== undefined || after.schemaVersion !== (i.version ?? 2)) fail('ASDF_ENGINE_JOURNAL', 'image changes the original record version');
+    }
   }
   return v as TransitionRecord;
 }
 export function readTransition(location: EngineLocation, eventId: string): TransitionRecord | null {
   const bytes = readBytes(transitionFile(location, eventId));
-  return bytes === null ? null : parseTransition(location, JSON.parse(bytes));
+  return bytes === null ? null : parseTransition(location, parseJson(bytes));
 }
 export function preparedTransitions(location: EngineLocation): TransitionRecord[] {
   return transitions(location).filter(t => t.status === 'prepared');
@@ -127,7 +142,7 @@ export function transitions(location: EngineLocation): TransitionRecord[] {
   const path = enginePath(location, 'engine', 'transitions');
   if (!stat(path)) return [];
   return readdirSync(path).filter(name => /^[0-9a-f]{64}\.json$/.test(name))
-    .map(name => parseTransition(location, JSON.parse(readFileSync(enginePath(location, 'engine', 'transitions', name), 'utf8'))))
+    .map(name => parseTransition(location, parseJson(readFileSync(enginePath(location, 'engine', 'transitions', name), 'utf8'))))
     .sort((a, b) => a.beforeRevision - b.beforeRevision);
 }
 export function projectionConflict(location: EngineLocation): string | null {
@@ -137,9 +152,9 @@ export function projectionConflict(location: EngineLocation): string | null {
   const expected = latest?.images.find(i => i.path === path);
   if (!expected) return null;
   const authoritative = (bytes: string) => {
-    const record = JSON.parse(bytes);
+    const record = parseJson(bytes);
     const fields = ['schemaVersion', 'id', 'org', 'project', 'kind', 'type', 'slug', 'key', 'ref', 'createdAt', 'stage',
-      'resumeStage', 'stats', 'blocker', 'route', 'size', 'profile', 'repo', 'repository', 'delivery', 'lifecycle', 'ado', 'hld'];
+      'resumeStage', 'stats', 'blocker', 'route', 'size', 'profile', 'repo', 'repository', 'delivery', 'lifecycle', 'ado', 'hld', 'relations'];
     return Object.fromEntries(fields.filter(k => Object.hasOwn(record, k)).map(k => [k, record[k]]));
   };
   const actual = readBytes(path);
@@ -157,9 +172,18 @@ export function workflowConflict(location: EngineLocation): string | null {
 export function image(path: string, after: unknown): FileImage {
   const before = readBytes(path), bytes = jsonBytes(after);
   let version: 1 | 2 | null = null;
-  if (before !== null) version = readRecordVersion(JSON.parse(before), 'ASDF_ENGINE_STATE', path);
+  let format: FileImage['format'];
+  if (before !== null) {
+    const value = parseJson(before);
+    if (basename(path) === 'baseline.json' && value.schemaVersion === undefined) format = 'unversioned-json';
+    else version = readRecordVersion(value, 'ASDF_ENGINE_STATE', path);
+  }
   if (version !== null && (after as any).schemaVersion !== version) fail('ASDF_ENGINE_VERSION', 'retain the file original schemaVersion');
-  return { path, before, after: bytes, beforeHash: before === null ? null : hashContent(before), afterHash: hashContent(bytes), version };
+  return { path, before, after: bytes, beforeHash: before === null ? null : hashContent(before), afterHash: hashContent(bytes), version, ...(format ? { format } : {}) };
+}
+export function textImage(path: string, text: string): FileImage {
+  const before = readBytes(path);
+  return { path, before, after: text, beforeHash: before === null ? null : hashContent(before), afterHash: hashContent(text), version: null, format: 'text' };
 }
 function writeImages(location: EngineLocation, transition: TransitionRecord, io: EngineStorageIO): void {
   // Historical journals retain their cache image as evidence, not authority.
@@ -173,7 +197,7 @@ function writeImages(location: EngineLocation, transition: TransitionRecord, io:
   for (const i of images) {
     if (readBytes(i.path) === i.after) continue;
     if (location.work?.ref.kind === 'local' && i.path === projectionPath(location) && io === nativeIO) {
-      internalWorkStore.writeLocal(JSON.parse(i.after));
+      writeLocalRecord(location.work, JSON.parse(i.after));
     } else io.writeAtomic(i.path, i.after);
   }
 }

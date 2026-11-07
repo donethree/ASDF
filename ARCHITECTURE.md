@@ -141,10 +141,9 @@ the settings guard, without overwriting an existing collision. Interrupted
 staging stays outside that inventory. Missing, malformed or linked canonical
 entries still fail closed with the affected path and manual recovery guidance;
 existing entries and linked targets are never removed. New-only
-local formats reject version 1. `internalWorkStore.readLocal/writeLocal` is an
-explicitly internal storage seam for the future transition owner, not another
-public lifecycle setter. The engine must admit current approvals, task/review
-evidence and journal/revision-bound updates; storage alone proves none of them.
+local formats reject version 1. `internalWorkStore` exposes read/validation only.
+The private `workRecordStore.writeLocalRecord(work, record)` persistence seam is imported only
+by the journal store; storage cannot admit an event or select a route.
 
 [`localConfig.ts`](scripts/lib/localConfig.ts) exports `getLocalConfig()` and
 `setLocalConfig(input)` for independent version-2 `local.config.json`, using
@@ -706,7 +705,7 @@ creates local identity only. `local-config` reads the independent config and
 | `item-new` | `newItem` | `-Org -Project -Id -Kind -Type -Title [-ParentId]`: creates the item folder in `tracked`, with its branch name (none for a Feature). `-Kind` is `parent`, `task` or `feature`. Repeating it is harmless. Refuses another item's own task (`ASDF_OWN_TASK`) and an id another org's item already uses (`ASDF_ID_CLASH`). |
 | `item` | `getItem` | `-Id`: the item's state, plus its folder `path`. |
 | `items` | `getItems` | Every item, or only those in `-Stage a,b`, each with its `path`. |
-| `item-set` | `setItem` | `-Id -File`: deep-merges a JSON patch into `state.json`. Refuses `id`, `stage`, `resumeStage` and `stats`. |
+| `item-set` | `setItem` | `-Id -File`: journaled display-only `title` update; all other fields, containers, dotted keys and non-string values fail. |
 | `item-repo` | `setItemRepo` | `-Id -Name [-Org -Project]`: records the workspace, matched by repo name then folder name within optional identity qualifiers. Ambiguity fails explicitly. |
 | `memory-path` | `memoryPath` | `-Org -Project -Repo`: returns the qualified, filesystem-safe memory index path; creates no files. |
 | `phase-instructions` | `phaseInstructions` / `repositoryPhaseInstructions` | `-Phase` and either `-Id` or `-Org -Project -Repo`: reads current before/after instructions by recorded item repo or a qualified configured workspace. Missing legacy files return `exists: false` and empty hooks; invalid files fail explicitly. Executes no instruction and creates no files. |
@@ -739,12 +738,14 @@ creates local identity only. `local-config` reads the independent config and
 | [`util.ts`](scripts/lib/util.ts) | Shared helpers: `AsdfError`, JSON files, timestamps, case-insensitive lookups for JSON that others write, and running git. |
 | [`settings.ts`](scripts/lib/settings.ts) | The settings file and `asdf.config.json`: paths, validation, defaults (including the `feature` type list), and the branch prefix `user/<userName>`. |
 | [`workspaces.ts`](scripts/lib/workspaces.ts) | Reading an Azure DevOps remote URL, and resolving a checkout to its org, project and repo. |
-| [`items.ts`](scripts/lib/items.ts) | Item folders and `state.json`: the stage list, queue priorities, slugs, creation, patches, stage changes, blocker bookkeeping, stats, and recording an item's workspace. |
+| [`items.ts`](scripts/lib/items.ts) | Public compatibility adapters: display-only metadata, source-bound lifecycle results, and explicit registered workspace selection. No raw update export. |
+| [`itemStore.ts`](scripts/lib/itemStore.ts) | Acyclic numeric item lookup, initial creation, slugs, stage constants, and managed-child recognition. No update/reducer API. |
 | [`lock.ts`](scripts/lib/lock.ts) | Legacy command compatibility, worker observation heartbeats and background dispatch reservation checks. No operation lock authorization. |
 | [`execution.ts`](scripts/lib/execution.ts) | Validated per-item execution context, instruction inventory, code-path containment and artifact-path containment. Uses native canonical paths for Windows short-name/junction identity. |
 | [`customInstructions.ts`](scripts/lib/customInstructions.ts) | All 13 named workflow phases and schema-version-1 hooks. Normalizes omitted hooks to empty strings, rejects unknown phases/hooks and unsafe linked paths. Uses full repository identity, not work-item project. |
 | [`queue.ts`](scripts/lib/queue.ts) | The work queue: dispatchable items in stages with a priority, ordered by priority, then time in the stage. |
-| [`signals.ts`](scripts/lib/signals.ts) | Reading comments (HTML or Markdown to text, the `[ASDF]` marker, "approved"), deciding whether the governing item is active, the transition rules, and which of a Feature's PBIs are ready to start. |
+| [`signals.ts`](scripts/lib/signals.ts) | Source-bound provider observation adapter; original command result shape comes from admitted normalized signals. |
+| [`signalRules.ts`](scripts/lib/signalRules.ts) | The single pure legacy transition/approval/comment/assignment/PR/child recognizer, re-exported by signals for compatibility. |
 | [`repoSkills.ts`](scripts/lib/repoSkills.ts) | Finds a repo's review, build and test skills (under `.github/skills`, `.agents/skills` and `.claude/skills`) and agents (under `.github/agents`). |
 | [`sdd.ts`](scripts/lib/sdd.ts) | The SDD folder (`<item>\sdd\`): task briefs, review packages, test runs and the ledger. Ports of Superpowers' workspace scripts. |
 | [`guard.ts`](scripts/lib/guard.ts) | The guard rules. Pure, and it imports only `util.ts`, because the guard hook runs before every shell call. |
@@ -769,7 +770,7 @@ Conventions:
 | `ASDF_OWN_TASK` | `item-new` was given another item's HLD, Review or implementation task. |
 | `ASDF_ID_CLASH` | `item-new` was given an id that another org's item already uses. |
 | `ASDF_NO_WORKSPACE` | `item-repo` found no single workspace for the package. The message lists the configured workspaces. |
-| `ASDF_PATCH_FORBIDDEN_KEY` | `item-set` tried to change `id`, `stage`, `resumeStage` or `stats`. |
+| `ASDF_PATCH_FORBIDDEN_KEY` | An item patch is not registered display text: protected/unknown keys, containers, dotted keys, arrays/null and non-string titles are refused. |
 | `ASDF_STAGE_UNKNOWN`, `ASDF_REASON_REQUIRED` | `stage` got an unknown stage, or `blocked` without `-Reason`. |
 | `ASDF_LOCK_BUSY` | A short atomic file guard is busy or its process metadata cannot be verified. No session owner token is required. |
 | `ASDF_BAD_REF`, `ASDF_TASK_NOT_FOUND` | A git ref doesn't resolve, or the plan has no task with that number. |
@@ -865,8 +866,71 @@ No reducer calls ADO/Git, schedules, dispatches workers or holds a session lock.
 The public operations are open/next/start/report/decide/observe/pause/resume/
 recover/compile/status; exact schemas and receipts are documented in
 [Deterministic engine protocol](README.md#deterministic-engine-protocol).
-Existing non-engine commands remain compatibility surfaces pending their
-shared-owner adaptation, not proof that that later integration already ran.
+Legacy lifecycle/design/live/execution commands now enter this same owner.
+Conversational controller/worker orchestration remains a separate integration.
+
+### Public authority adapters
+
+| Module | Boundary |
+|---|---|
+| [`engineAdapters.ts`](scripts/lib/engineAdapters.ts) | Content-addressed original result capture and stable event envelopes; retries reuse their original revision/body. |
+| [`engineDesign.ts`](scripts/lib/engineDesign.ts) | Source/target-bound publication, question, approval/adoption, feedback receipt/recording/consumption and driver admission. |
+| [`engineRelations.ts`](scripts/lib/engineRelations.ts) | Actual provider child/task roles and separate local WorkRef links; selected Feature profile never implies an ADO container. |
+| [`engineTaskEffects.ts`](scripts/lib/engineTaskEffects.ts) | Actual assigned provider closure/reopening and linked local committed completion. |
+| [`engineWatch.ts`](scripts/lib/engineWatch.ts) | Exact generation/target/backoff admission for existing numeric watch operations. |
+| [`engineExecution.ts`](scripts/lib/engineExecution.ts) | Actual baseline command/log receipts and task-result/ledger participants; execution evidence alone does not advance a stage. |
+| [`workRecordStore.ts`](scripts/lib/workRecordStore.ts) | Narrow private local projection write, below engineStore; identity/version validation only, never event admission. |
+
+The dependency direction is public adapters → engine/admission → journal
+store → private persistence. Read consumers use `itemStore`, not public setters.
+Numeric initial creation remains there; its exports cannot update an item.
+Local initial creation still publishes a complete checked identity atomically.
+The store never calls an item/stage setter, so journal persistence cannot recurse.
+
+Typed `display-update`, `design-operation`, `work-relation`, `task-effect`,
+`blocker-result`, `workspace-binding`, `checkout-binding`, `worktree-reservation`,
+`watch-update` and `execution-record` events share existing event admission,
+reduction, source deduplication and audit-before-commit. Exact source/artifact
+hashes and checkout HEAD/branch/physical identity are rechecked before commit.
+Slow Git/provider/command work is outside short guards. Original numeric record
+and nested versions remain unchanged; new-only sidecars/receipts are version 2.
+
+Profile publications bind the actual completed/reviewed complete artifact target
+to its recorded approval attempt, not just a waiting lifecycle label. An
+unchanged already-approved target keeps its approval. Accepted feedback and
+recognized reopening share the reducer's design-revision owner: governing
+design/review/approval state revises with history retained, without replaying
+completed implementation. A profile question publication must match the actual
+recorded information question.
+
+`stage -File` accepts an exact typed engine event and requires that its recorded
+result produces the requested stage. Missing evidence returns
+`ASDF_ENGINE_TYPED_OPERATION_REQUIRED`, including a same-stage request without
+its original event; no bare success or raw update escape remains.
+`signals -File` requires an actual `provider-observation` envelope. The normalized
+legacy reason/readiness are journaled rather than recomputed from raw PR booleans.
+Completed observations are ordered by actual instants, including timezone offsets.
+
+`design-effect -Operation <operation> -File <receipt>` and
+`work-relations -Role <role> -File <result>` capture actual scoped sources and
+commit the typed result; `task-effect -File <result>` records actual closure,
+reopening or local child completion. These accept `-Id` or `-Work`.
+`local-feedback-receive -Work -File` and `local-feedback-recorded -Work
+-FeedbackId -File` use local receipts, not numeric comments.
+Standalone command names: `local-feedback-receive`, `local-feedback-recorded`,
+`work-relations`, `task-effect`, `design-effect`.
+`design-feedback-consume` accepts the source-bound resolution with actual revised
+outputs and matching completed host capture. It sets the original marker's
+`consumedAt` without approval, duplicate comments or automatic implementation.
+`design-role -Mode -File` uses the captured scoped driver choice with `-Id` or
+`-Work`; numeric callers may use the matching `design-driver.<mode>.json`
+receipt with their established flag syntax. Missing source never selects a driver.
+
+`readDesignFeedback`/`inspectDesignFeedback` and local inspection are pure.
+A valid unapplied original receipt is effective even without a pending marker:
+`next` yields reconcile byte-purely, approval blocks immediately, and observe/
+recover repairs through the same journal. Different/newer receipts are retained.
+Derived compiled-plan cache remains outside authority and recovery participants.
 
 [`engine.test.ts`](tests/engine.test.ts) exercises public CLI, real Git/commands,
 Feature/Express/PR receipts, pure repeated reads and filesystem/process recovery;

@@ -10,7 +10,7 @@ import { recordAutomationEvent } from '../scripts/lib/automationLog.ts';
 import { runCli } from '../scripts/lib/cli.ts';
 import { writeRun, runPath } from '../scripts/lib/sessions.ts';
 import { writeWorkerClaim } from '../scripts/lib/workerLease.ts';
-import { setItemStage } from '../scripts/lib/items.ts';
+import { fixtureStage as setItemStage } from './helpers.ts';
 import { sessionFixture } from './session-fixtures.ts';
 import { newContext, newFolder, REPO, uninitialized } from './helpers.ts';
 

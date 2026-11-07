@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { newItem, setItemStage } from '../scripts/lib/items.ts';
+import { newItem } from '../scripts/lib/items.ts';
+import { fixtureStage as setItemStage } from './helpers.ts';
 import { lockItem } from '../scripts/lib/lock.ts';
 import { getQueue } from '../scripts/lib/queue.ts';
 import { newContext } from './helpers.ts';

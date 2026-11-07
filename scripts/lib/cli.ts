@@ -25,6 +25,10 @@ import { readLiveWatch } from './liveWatch.ts';
 import { beginLiveInteraction, bindLiveSchedule, checkDesignRequest, consumeDesignFeedback, enterLiveCheck,
   finishLiveCheck, observeDesignDriver, prepareLiveWait, publishDesignRequest, readDesignFeedback,
   recordDesignFeedback, recordLiveInteraction, selectLiveChild, stopLiveWatch, suspendLiveWatch } from './liveContinuation.ts';
+import { consumeLocalDesignFeedback, readLocalDesignFeedback, receiveLocalDesignFeedback, recordLocalDesignFeedback, observeLocalDesignDriver } from './liveContinuation.ts';
+import { applyEngineEvent } from './engine.ts';
+import { adapterEvent, captureAdapterSource } from './engineAdapters.ts';
+import { fingerprint } from './engineEvidence.ts';
 
 type Params = Record<string, Json>;
 
@@ -76,13 +80,43 @@ export const COMMANDS: Record<string, Command> = {
     run: (p) => publishDesignRequest(p.Id, p.Owner, p.Expected, p.Version, p.RequestedAt) },
   'design-request-check': { required: ['Id', 'File', 'Version', 'RequestedAt'], optional: ['Owner'], numbers: ['Id', 'Version'], file: 'Expected',
     run: (p) => checkDesignRequest(p.Id, p.Owner, p.Expected, p.Version, p.RequestedAt) },
-  'design-feedback-info': { required: ['Id'], optional: ['Owner'], numbers: ['Id'], run: (p) => readDesignFeedback(p.Id, p.Owner) },
+  'design-feedback-info': { work: true, optional: ['Owner'], run: (p) => {
+    const target = selectedWork(p);
+    return typeof target === 'number' || target.ref.kind === 'ado' ? readDesignFeedback(typeof target === 'number' ? target : target.legacyId!, p.Owner) : readLocalDesignFeedback(target);
+  } },
   'design-feedback-recorded': { required: ['Id', 'InteractionId', 'CommentId'], optional: ['Owner'], numbers: ['Id', 'CommentId'],
     run: (p) => recordDesignFeedback(p.Id, p.Owner, p.InteractionId, p.CommentId) },
-  'design-feedback-consume': { required: ['Id', 'FeedbackId', 'Summary'], optional: ['Owner'], numbers: ['Id'],
-    run: (p) => consumeDesignFeedback(p.Id, p.Owner, p.FeedbackId, p.Summary) },
-  'design-role': { required: ['Id', 'Mode'], optional: ['Owner'], numbers: ['Id'],
-    run: (p) => observeDesignDriver(p.Id, p.Owner, p.Mode) },
+  'design-feedback-consume': { work: true, required: ['FeedbackId', 'Summary'], optional: ['Owner', 'File'], file: 'Resolution',
+    run: (p) => {
+      const target = selectedWork(p), source = p.File ? fingerprint(p.File) : undefined;
+      if (typeof target === 'number' || target.ref.kind === 'ado') return consumeDesignFeedback(typeof target === 'number' ? target : target.legacyId!, p.Owner, p.FeedbackId, p.Summary, source);
+      if (!source) fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'local feedback consumption requires -File with its actual captured resolution');
+      return consumeLocalDesignFeedback(target, p.FeedbackId, p.Summary, source);
+    } },
+  'local-feedback-receive': { required: ['Work', 'File'], file: 'Source', run: p => receiveLocalDesignFeedback(resolveWork(p.Work), fingerprint(p.File)) },
+  'local-feedback-recorded': { required: ['Work', 'FeedbackId', 'File'], file: 'Source', run: p => recordLocalDesignFeedback(resolveWork(p.Work), p.FeedbackId, fingerprint(p.File)) },
+  'work-relations': { work: true, required: ['Role', 'File'], file: 'Source', run: p => {
+    const target = selectedWork(p), work = typeof target === 'number' ? resolveWork(`ado:${getItem(target).org}:${target}`) : target;
+    const source = captureAdapterSource(work, p.Source);
+    return applyEngineEvent(work, adapterEvent(work, 'work-relation', { role: p.Role, source }, `relations-${source.sha256}`));
+  } },
+  'task-effect': { work: true, required: ['File'], file: 'Source', run: p => {
+    const target = selectedWork(p), work = typeof target === 'number' ? resolveWork(`ado:${getItem(target).org}:${target}`) : target;
+    const source = captureAdapterSource(work, p.Source);
+    return applyEngineEvent(work, adapterEvent(work, 'task-effect', { source }, `task-effect-${source.sha256}`));
+  } },
+  'design-effect': { work: true, required: ['Operation', 'File'], file: 'Source', run: p => {
+    const target = selectedWork(p), work = typeof target === 'number' ? resolveWork(`ado:${getItem(target).org}:${target}`) : target;
+    const source = captureAdapterSource(work, p.Source);
+    return applyEngineEvent(work, adapterEvent(work, 'design-operation', { operation: p.Operation, source }, `design-${p.Operation}-${source.sha256}`));
+  } },
+  'design-role': { work: true, required: ['Mode'], optional: ['Owner', 'File'], file: 'Driver',
+    run: (p) => {
+      const target = selectedWork(p), source = p.File ? fingerprint(p.File) : undefined;
+      if (typeof target === 'number' || target.ref.kind === 'ado') return observeDesignDriver(typeof target === 'number' ? target : target.legacyId!, p.Owner, p.Mode, source);
+      if (!source) fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'local design-role requires -File with its actual captured local-design-driver choice');
+      return observeLocalDesignDriver(target, p.Mode, source);
+    } },
   'live-child': { required: ['Id', 'File'], optional: ['Visited'], numbers: ['Id'], file: 'Children',
     run: (p) => selectLiveChild(p.Id, p.Children, p.Visited ? String(p.Visited).split(',').map(Number) : []) },
   'config': { run: () => getConfig() },
@@ -140,8 +174,8 @@ export const COMMANDS: Record<string, Command> = {
   'execution-context': { work: true, optional: ['Owner'], run: (p) => p.Work === undefined ? executionContext(p.Id, p.Owner) : workExecutionContext(resolveWork(p.Work)) },
   'code-path': { work: true, required: ['Path'], optional: ['Owner'], run: (p) => p.Work === undefined ? codePath(p.Id, p.Owner, p.Path) : workCodePath(resolveWork(p.Work), p.Path) },
   'stage': {
-    required: ['Id', 'Stage'], optional: ['Reason', 'WorkItemId', 'Now', 'Owner'], numbers: ['Id', 'WorkItemId'],
-    run: (p) => setItemStage(p.Id, p.Stage, p.Reason, p.WorkItemId, p.Now),
+    required: ['Id', 'Stage'], optional: ['Reason', 'WorkItemId', 'Now', 'Owner', 'File'], numbers: ['Id', 'WorkItemId'], file: 'Event',
+    run: (p) => setItemStage(p.Id, p.Stage, p.Reason, p.WorkItemId, p.Now, p.Event),
   },
   'signals': {
     required: ['Id', 'File'], optional: ['Now', 'Owner'], numbers: ['Id'], file: 'Signals',
@@ -222,7 +256,7 @@ export function parseArgs(name: string, command: Command, tokens: string[]): Par
     params[param] = Number(params[param]);
     if (command.work && param === 'Id' && (!Number.isSafeInteger(params.Id) || params.Id <= 0)) fail('ASDF_BAD_ARGUMENT', '-Id must be a positive safe integer');
   }
-  if (command.file) params[command.file] = readJsonFile(params.File);
+  if (command.file && params.File !== undefined) params[command.file] = readJsonFile(params.File);
   return params;
 }
 
@@ -242,7 +276,7 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
       if (name === 'automation-log' && params.PassId !== request.passId) fail('ASDF_BAD_ARGUMENT', 'automation-log must use the current worker request.passId, not its owner or session ID');
       workerOwner = request.owner;
     }
-    const mutates = ['stage', 'item-set', 'item-repo', 'signals', 'ledger-add', 'task-brief'].includes(name);
+    const mutates = ['ledger-add', 'task-brief'].includes(name);
     let operationApplied = false;
     const invoke = () => {
       const value = command.run(params);
@@ -269,6 +303,7 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
   } catch (error) {
     const code = error instanceof AsdfError ? error.code : 'ASDF_INTERNAL';
     const message = error instanceof Error ? error.message : String(error);
-    return { exitCode: 1, output: JSON.stringify({ error: code, message }) };
+    return { exitCode: 1, output: JSON.stringify({ error: code, message,
+      ...((error as any)?.operationApplied ? { operationApplied: true, result: (error as any).result } : {}) }) };
   }
 }

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { getItem } from './items.ts';
+import { getItem } from './itemStore.ts';
 import { physical } from './localState.ts';
 import { contextPath, getConfig } from './settings.ts';
 import { fail, isObject, same } from './util.ts';

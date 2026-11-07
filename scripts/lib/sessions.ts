@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { readdirSync } from 'node:fs';
 import { artifactPath, atomicJson, check, object, optionalJson, text, time, uuid } from './artifacts.ts';
-import { getItem, STAGE_PRIORITY } from './items.ts';
+import { getItem, STAGE_PRIORITY } from './itemStore.ts';
 import { readWorkerClaim, removeWorkerClaim, withItemGuard } from './workerLease.ts';
 import { fail, now, same, stamp } from './util.ts';
 import { withSettingsGuard } from './settings.ts';

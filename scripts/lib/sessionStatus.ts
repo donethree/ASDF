@@ -1,6 +1,6 @@
 import { renameSync, statSync } from 'node:fs';
 import { atomicJson, atomicText, check, object, optionalJson, text, time } from './artifacts.ts';
-import { getItem, getItems } from './items.ts';
+import { getItem, getItems } from './itemStore.ts';
 import { identity, listRuns, readBinding, runPath, sessionPath,
   type ErrorInfo, type ItemIdentity, type SessionBinding, type WorkerRun } from './sessions.ts';
 import { readWorkerClaim, withItemGuard, workerNeedsRecovery } from './workerLease.ts';

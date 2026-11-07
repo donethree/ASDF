@@ -3,14 +3,15 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { guardDecision } from '../scripts/lib/guard.ts';
-import { getItem, newItem, setItem, setItemRepo, setItemStage } from '../scripts/lib/items.ts';
+import { getItem, newItem, setItemRepo } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { getQueue } from '../scripts/lib/queue.ts';
 import { lockItem } from '../scripts/lib/lock.ts';
 import { findRepoSkills } from '../scripts/lib/repoSkills.ts';
 import { reviewPackage } from '../scripts/lib/sdd.ts';
 import { getConfig, setConfig } from '../scripts/lib/settings.ts';
 import { getTransition } from '../scripts/lib/signals.ts';
-import { git, newContext, newFolder, newItemWorktree, newWorkspace, runCli } from './helpers.ts';
+import { git, newContext, newFolder, newItemWorktree, newWorkspace, runCli, providerSnapshotFixture } from './helpers.ts';
 
 const parent = (id: number, org = 'contoso') =>
   newItem({ org, project: 'Commerce', id, kind: 'parent', type: 'User Story', title: 'Export orders' });
@@ -21,7 +22,7 @@ describe('ownership and PR lifecycle regressions', () => {
     parent(100);
     lockItem(100, 'session-owner');
     const file = join(ctx.context, 'signals.json');
-    writeFileSync(file, JSON.stringify({ workItem: { assignedToMe: true, stateCategory: 'InProgress' } }));
+    writeFileSync(file, JSON.stringify(providerSnapshotFixture(100, { workItem: { assignedToMe: true, stateCategory: 'InProgress' } })));
     const resumed = runCli('signals', '-Id', '100', '-File', file, '-Owner', 'other-owner');
     assert.equal(resumed.code, 0);
     assert.equal(getItem(100).stage, 'new');

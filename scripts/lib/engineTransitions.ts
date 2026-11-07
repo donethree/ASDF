@@ -107,10 +107,19 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
   if (snapshot.plan.executionMode === 'container' && (snapshot.stages.breakdown?.state === 'completed' || !snapshot.stages.breakdown)
     && !snapshot.children?.completed) return { kind: 'wait', subject, revision, stageId: 'close-out',
       reason: 'Await complete, current observations of this container’s actual child deliveries.', question: null };
+  if (snapshot.plan.mode === 'legacy' && context?.lifecycle.stage === 'merged' && snapshot.pr?.status !== 'completed') {
+    return { kind: 'reconcile', subject, revision, operation: 'observe-merged-pr',
+      id: context.delivery.mode === 'pr' ? String(context.delivery.prId) : context.key,
+      arguments: ['-File', '<actual-completed-pr-observation.json>'], reason: 'Confirm the actual recorded PR completion before its assignment-checked close-out.' };
+  }
   for (const stage of stagesOf(snapshot.plan)) {
     const a = snapshot.stages[stage.id];
     if (!a) fail('ASDF_ENGINE_STATE', `missing stage state ${stage.id}`);
     if (['completed', 'skipped'].includes(a.state)) continue;
+    if (stage.id === 'hld-synthesis' && snapshot.localDesignDriver?.mode === 'shared') return {
+      kind: 'wait', subject, revision, stageId: stage.id, question: null,
+      reason: 'Await this human-managed design; record its actual prepared publication or the captured choice to continue it here.',
+    };
     if (stage.decision.value === 'unknown') return { kind: 'blocked', subject, revision,
       reason: `Applicability of ${stage.id} requires evidence for ${stage.decision.missingFacts.join(', ')}.`,
       next: 'engine compile -File <fact-and-plan-revision.json>' };
@@ -174,15 +183,72 @@ export interface AdmittedEvent {
   repositoryBinding?: WorkflowSnapshot['repositoryBinding'];
   hostCapture?: { runId: string; source: FileProof };
   legacyProjection?: Record<string, unknown>; feedback?: WorkflowSnapshot['pendingFeedback'];
+  feedbackConsumption?: { feedbackId: string; source: FileProof };
+  records?: { path: string; value: Record<string, unknown> }[];
+  checkout?: { path: string; physicalPath: string; branch: string; head: string };
+  localRelations?: WorkflowSnapshot['localRelations'];
+  textRecords?: { path: string; text: string }[];
+  taskEffect?: { id: string; value: NonNullable<WorkflowSnapshot['taskEffects']>[string] };
+  localDesignDriver?: WorkflowSnapshot['localDesignDriver'];
+  observationTime?: { scope: string; value: string };
+  legacySignals?: import('./engineTypes.ts').MutationResult['legacySignals'];
+  designPublication?: { stageId: string; target: import('./engineTypes.ts').DecisionTarget };
+  designRevising?: boolean;
+}
+function reviseDesign(snapshot: WorkflowSnapshot): void {
+  const design = stagesOf(snapshot.plan).find(s => s.id === 'hld-synthesis') ?? stagesOf(snapshot.plan).find(s => s.id === 'breakdown');
+  if (design) snapshot.stages[design.id].state = 'revising';
+  for (const id of ['design-review', 'design-approval']) {
+    const before = snapshot.stages[id];
+    if (before) snapshot.stages[id] = { ...emptyAttempt(), number: before.number,
+      history: [...before.history, ...(before.attemptId ? [{ attemptId: before.attemptId, state: before.state, evidence: before.evidence }] : [])] };
+  }
+  delete snapshot.approvals['design-approval'];
+  delete snapshot.approvals.breakdown;
+  snapshot.state = 'active';
 }
 export function reduceEvent(context: WorkContext | null, before: WorkflowSnapshot, admitted: AdmittedEvent): WorkflowSnapshot {
   const { event, at } = admitted;
   const snapshot: WorkflowSnapshot = structuredClone(before);
-  if (snapshot.state === 'completed') fail('ASDF_ENGINE_TERMINAL', 'completed work requires a separate explicit revision/request');
+  if (admitted.observationTime) (snapshot.observationTimes ??= {})[admitted.observationTime.scope] = admitted.observationTime.value;
+  if (snapshot.state === 'completed' && !['display-update', 'watch-update'].includes(event.kind)) fail('ASDF_ENGINE_TERMINAL', 'completed work requires a separate explicit revision/request');
   if (!sameValue(event.subject, snapshot.subject)) fail('ASDF_ENGINE_BINDING', 'event subject differs');
   if (event.expectedRevision !== snapshot.revision || event.graphHash !== graphHash(snapshot.plan)) fail('ASDF_ENGINE_STALE', 'refresh the current subject revision/graph');
   if (admitted.execution) snapshot.execution = admitted.execution;
-  if (event.kind === 'pause') {
+  if (event.kind === 'display-update') {
+    if (!admitted.legacyProjection?.display) fail('ASDF_ENGINE_ADMISSION', 'validated registered display fields are required');
+  } else if (event.kind === 'watch-update') {
+    if (!admitted.records?.length) fail('ASDF_ENGINE_ADMISSION', 'a validated watch update is required');
+  } else if (event.kind === 'design-operation') {
+    if (!admitted.legacyProjection && !admitted.feedbackConsumption) fail('ASDF_ENGINE_ADMISSION', 'a validated typed design result is required');
+    if (admitted.feedback) snapshot.feedbackMarkers[admitted.feedback.feedbackId] = {
+      receipt: admitted.feedback.receipt, targetHash: admitted.feedback.targetHash, consumedAt: null,
+    };
+    if (admitted.feedbackConsumption) {
+      const marker = snapshot.feedbackMarkers[admitted.feedbackConsumption.feedbackId];
+      if (!marker) fail('ASDF_ENGINE_FEEDBACK', 'reconcile the exact original feedback before consumption');
+      marker.consumedAt = at;
+      snapshot.hostCaptures[`feedback:${admitted.feedbackConsumption.feedbackId}`] = admitted.feedbackConsumption.source;
+      snapshot.blocker = null;
+    }
+    if (admitted.taskEffect) (snapshot.taskEffects ??= {})[admitted.taskEffect.id] = admitted.taskEffect.value;
+    if (admitted.localDesignDriver) snapshot.localDesignDriver = admitted.localDesignDriver;
+    if (admitted.legacyProjection?.stage === 'answers-received') snapshot.state = 'active';
+    if (admitted.legacyProjection?.stage === 'awaiting-approval' || admitted.legacyProjection?.stage === 'awaiting-answers') snapshot.state = 'waiting';
+    if (admitted.legacyProjection?.stage === 'approved') snapshot.state = 'active';
+  } else if (event.kind === 'task-effect') {
+    if (!admitted.taskEffect) fail('ASDF_ENGINE_ADMISSION', 'an actual scoped task result is required');
+    (snapshot.taskEffects ??= {})[admitted.taskEffect.id] = admitted.taskEffect.value;
+  } else if (event.kind === 'blocker-result') {
+    snapshot.resumeState = snapshot.state === 'waiting' ? 'waiting' : 'active';
+    snapshot.state = 'blocked'; snapshot.blocker = String((admitted.legacyProjection?.blocker as any)?.reason);
+  } else if (event.kind === 'execution-record') {
+    if (!admitted.records?.length && !admitted.textRecords?.length) fail('ASDF_ENGINE_ADMISSION', 'actual execution result records are required');
+  } else if (event.kind === 'work-relation') {
+    if (!admitted.legacyProjection) fail('ASDF_ENGINE_ADMISSION', 'a validated actual work relation result is required');
+    if (admitted.localRelations) snapshot.localRelations = admitted.localRelations;
+    if (admitted.authority) snapshot.authority = admitted.authority;
+  } else if (event.kind === 'pause') {
     if (!['active', 'waiting', 'blocked'].includes(snapshot.state)) fail('ASDF_ENGINE_TRANSITION', 'this workflow cannot be paused again');
     snapshot.resumeState = snapshot.state === 'waiting' ? 'waiting' : 'active'; snapshot.state = 'paused'; snapshot.pauseReason = event.reason;
   } else if (event.kind === 'resume') {
@@ -235,7 +301,7 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     }
     if (snapshot.state === 'waiting' && !Object.values(snapshot.stages).some(a => ['awaiting-input', 'awaiting-approval'].includes(a.state))
       && !Object.values(snapshot.effects).some(e => ['prepared', 'uncertain'].includes(e.status))) snapshot.state = 'active';
-  } else if (event.kind === 'repository-bind') {
+  } else if (event.kind === 'repository-bind' || event.kind === 'workspace-binding' || event.kind === 'checkout-binding' || event.kind === 'worktree-reservation') {
     if (!admitted.repositoryBinding) fail('ASDF_ENGINE_ADMISSION', 'a verified selected repository is required');
     snapshot.repositoryBinding = admitted.repositoryBinding;
     if (snapshot.plan.mode === 'request') {
@@ -250,12 +316,7 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
       receipt: admitted.feedback.receipt, targetHash: admitted.feedback.targetHash, consumedAt: null,
     };
     snapshot.pendingFeedback = null; snapshot.state = 'active';
-    const design = stagesOf(snapshot.plan).find(s => s.id === 'hld-synthesis');
-    if (design) snapshot.stages[design.id].state = 'revising';
-    for (const id of ['design-review', 'design-approval']) {
-      if (snapshot.stages[id]) snapshot.stages[id] = { ...emptyAttempt(), number: snapshot.stages[id].number, history: snapshot.stages[id].history };
-    }
-    delete snapshot.approvals['design-approval'];
+    reviseDesign(snapshot);
     snapshot.blocker = 'Resolve accepted design feedback before implementation.';
   } else if (event.kind === 'observation') {
     if (!admitted.sourceIdentity || !admitted.sourceHash) fail('ASDF_ENGINE_ADMISSION', 'source-bound observation is required');
@@ -265,6 +326,18 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     snapshot.observationEvents[admitted.sourceIdentity] = event.eventId;
     if (admitted.hostCapture) snapshot.hostCaptures[admitted.hostCapture.runId] = admitted.hostCapture.source;
     if (admitted.pr) snapshot.pr = admitted.pr;
+    if (admitted.pr?.status === 'completed') {
+      // Actual provider completion settles the known delivery, not a fabricated
+      // human vote or permission to replay its merge operation.
+      for (const id of ['pr-review', 'merge']) {
+        const a = snapshot.stages[id];
+        if (a && !['completed', 'skipped'].includes(a.state)) { a.state = 'skipped'; a.evidence.push(admitted.pr.source); a.question = null; }
+      }
+      snapshot.state = 'active';
+    }
+    if (admitted.feedback) snapshot.feedbackMarkers[admitted.feedback.feedbackId] = {
+      receipt: admitted.feedback.receipt, targetHash: admitted.feedback.targetHash, consumedAt: null,
+    };
     if (admitted.children) {
       snapshot.children = admitted.children;
       if (snapshot.plan.mode !== 'request' && snapshot.plan.executionMode === 'container'
@@ -278,7 +351,7 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
       snapshot.error = { code: 'ASDF_ENGINE_OBSERVATION_INCOMPLETE', message: String(admitted.legacyProjection.infrastructureError) };
     } else {
       if (snapshot.error?.code === 'ASDF_ENGINE_OBSERVATION_INCOMPLETE') snapshot.error = null;
-      if (admitted.authority && (!snapshot.authority || admitted.authority.observedAt >= snapshot.authority.observedAt)) snapshot.authority = admitted.authority;
+      if (admitted.authority && (!snapshot.authority || Date.parse(admitted.authority.observedAt) >= Date.parse(snapshot.authority.observedAt))) snapshot.authority = admitted.authority;
     }
     if (admitted.legacyProjection?.stage === 'paused') {
       snapshot.resumeState = snapshot.state === 'waiting' ? 'waiting' : 'active'; snapshot.state = 'paused'; snapshot.pauseReason = 'Current assignment does not permit execution.';
@@ -388,6 +461,19 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
   if (admitted.sourceIdentity && admitted.sourceHash) {
     snapshot.observationIds[admitted.sourceIdentity] = admitted.sourceHash;
     snapshot.observationEvents[admitted.sourceIdentity] = event.eventId;
+  }
+  if (admitted.designRevising || admitted.feedback && event.kind !== 'feedback-reconcile' && event.kind !== 'design-operation') reviseDesign(snapshot);
+  if (event.kind === 'design-operation' && event.operation === 'receive' && admitted.feedback) reviseDesign(snapshot);
+  if (admitted.designPublication) {
+    const { stageId, target } = admitted.designPublication, a = snapshot.stages[stageId];
+    const prior = snapshot.approvals[stageId];
+    if (!prior || !sameValue(prior.target, target)) {
+      const actionId = hashContent(canonical({ eventId: event.eventId, target }));
+      a.state = 'awaiting-approval'; a.number++; a.attemptId = actionId; a.actionId = actionId;
+      a.question = { id: actionId, prompt: 'Decide on the current published design.', choices: ['approve', 'change'], target };
+      delete snapshot.approvals[stageId];
+      snapshot.state = 'waiting';
+    } else snapshot.state = 'active';
   }
   snapshot.revision++; snapshot.updatedAt = at;
   return snapshot;

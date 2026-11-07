@@ -4,16 +4,28 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
 import { canonical, hashContent } from './harness.ts';
 import { inside, physical, atomicJson, stat } from './localState.ts';
-import { workArtifactPath, resolveWork, resolveWorkRepository, type WorkContext } from './work.ts';
+import { workArtifactPath, resolveWork, resolveWorkRepository, internalWorkStore, type WorkContext } from './work.ts';
 import { workCodePath, workExecutionContext, requireBaseline, type WorkExecutionContext } from './execution.ts';
-import { planTaskNumbers, runVerificationCommand, taskDone } from './sdd.ts';
-import { getItem } from './items.ts';
+import { planTaskNumbers, runVerificationCommand } from './sdd.ts';
+import { getItem } from './itemStore.ts';
 import { assertDesignCanAdvance, designRevisionBlocks } from './approval.ts';
 import { inspectDesignFeedback } from './liveContinuation.ts';
-import { getTransition, isMarkedComment } from './signals.ts';
-import { fail } from './util.ts';
+import { admitDesignOperation } from './engineDesign.ts';
+import { verifyCheckoutCandidate } from './sourceBranch.ts';
+import { admitWorkRelation } from './engineRelations.ts';
+import { admitWatchUpdate } from './engineWatch.ts';
+import { validateWorkWorktreeLocation } from './worktreePaths.ts';
+import { branchPrefix } from './settings.ts';
+import { getConfig } from './settings.ts';
+import { getLocalConfig } from './localConfig.ts';
+import { dirname } from 'node:path';
+import { admitExecutionRecord } from './engineExecution.ts';
+import { admitTaskEffect } from './engineTaskEffects.ts';
+import { getTransition, isMarkedComment, readyIfWaiting, governing as observedGoverning } from './signalRules.ts';
+import { fail, git } from './util.ts';
 import { bodyText, digest, parseProof, parseTarget, proofs, record, string, type ActionTicket, type ArtifactProof, type EngineEvent,
   type FileProof, type WorkflowSnapshot } from './engineTypes.ts';
+import { parseDisplayPatch, parseCapturedUser } from './engineTypes.ts';
 import { graphHash, nextFromSnapshot, sameValue, stagesOf, targetFor, type AdmittedEvent } from './engineTransitions.ts';
 import { enginePath, type EngineLocation } from './engineStore.ts';
 
@@ -46,12 +58,7 @@ function proofValue(location: EngineLocation, proof: FileProof): unknown {
 }
 function source(value: unknown, role: 'user' | 'reviewer' | 'process' | 'provider'): Record<string, any> {
   if (role === 'user') {
-    const v = record(value, ['kind', 'sessionId', 'messageId', 'role', 'text', 'observedAt'], 'human source');
-    if (v.kind !== 'host-message' || v.role !== 'user') fail('ASDF_ENGINE_HUMAN_SOURCE', 'use a captured user message, not a worker approval');
-    for (const k of ['sessionId', 'messageId']) string(v[k], k);
-    bodyText(v.text, 'original user message');
-    if (!Number.isFinite(Date.parse(v.observedAt))) fail('ASDF_ENGINE_HUMAN_SOURCE', 'source observation time is required');
-    return v;
+    return parseCapturedUser(value);
   }
   const v = record(value, ['kind', 'runId', 'role', 'status', 'observedAt', 'capture'], 'run source');
   if (v.kind !== 'host-run' || v.role !== role || v.status !== 'completed' || !Number.isFinite(Date.parse(v.observedAt))) fail('ASDF_ENGINE_REVIEW_SOURCE', `use an actual completed ${role} observation`);
@@ -93,6 +100,7 @@ function verifyExecution(work: WorkContext, baseline = true): WorkExecutionConte
 }
 function governing(work: WorkContext, snapshot: WorkflowSnapshot, suppliedLocation?: EngineLocation): void {
   const location: EngineLocation = suppliedLocation ?? { subject: { kind: 'work', key: work.key }, root: work.artifactRoot, work };
+  verifyPublishedDesign(location);
   for (const approval of Object.values(snapshot.approvals)) {
     verifyProof(location, approval.source);
     for (const proof of approval.target.artifacts) verifyArtifact(location, snapshot, proof);
@@ -113,6 +121,15 @@ function governing(work: WorkContext, snapshot: WorkflowSnapshot, suppliedLocati
     }
     if (policy.designApproval === 'required' && !snapshot.approvals['design-approval']) fail('ASDF_ENGINE_APPROVAL_REQUIRED', 'the current complete design requires actual approval');
   }
+}
+function verifyPublishedDesign(location: EngineLocation): void {
+  const work = location.work;
+  if (!work) return;
+  const hld = work.ref.kind === 'ado' ? getItem(work.legacyId!).hld : (internalWorkStore.readLocal(work.key) as any).hld;
+  if (!hld?.manifest) return;
+  const manifest = record(proofValue(location, parseProof(hld.manifest)), ['schemaVersion', 'kind', 'subject', 'version', 'artifacts'], 'published design manifest');
+  if (![1, 2].includes(manifest.schemaVersion) || manifest.kind !== 'design-manifest' || !sameValue(manifest.subject, location.subject)
+    || manifest.version !== hld.version) fail('ASDF_ENGINE_PUBLICATION', 'the actual published manifest no longer matches this design version');
 }
 function currentRange(context: WorkExecutionContext, head: unknown, base: unknown): void {
   if (head !== context.head || typeof base !== 'string' || !/^[0-9a-f]{40,64}$/.test(base)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'receipt must bind the current checkout HEAD and exact range');
@@ -182,10 +199,7 @@ export function executeTestEvidence(work: WorkContext, ticket: ActionTicket, sco
   currentRange(context, context.head, base);
   for (const command of scope === 'final' ? policy.commands : policy.commands.filter(c => c === 'npm test')) {
     const copy = workArtifactPath(work, 'evidence', `${ticket.attemptId}-${scope}-${runId}-${runs.length}-test.log`);
-    const r = scope === 'final' ? runVerificationCommand(work, base, command, copy) : taskDone(work, taskNumber, base, context.codeRoot, command, '');
-    // The SDD log name is legacy-compatible and may be reused. Preserve each
-    // command's immutable content beside the new attempt-bound receipt.
-    if (r.log !== copy) { mkdirSync(join(copy, '..'), { recursive: true }); writeFileSync(copy, readFileSync(r.log)); }
+    const r = runVerificationCommand(work, base, command, copy);
     runs.push({ command, exitCode: r.exitCode, recorded: r.recorded, log: fingerprint(copy) });
     if (r.exitCode !== 0 || !r.recorded) fail('ASDF_ENGINE_TEST_FAILED', `required command failed: ${command}; inspect ${copy}`);
   }
@@ -230,14 +244,21 @@ function verifyPRTarget(work: WorkContext, snapshot: WorkflowSnapshot, context: 
 }
 export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot, event: EngineEvent, at: string): AdmittedEvent {
   const admitted: AdmittedEvent = { event, at };
+  if (event.kind === 'decision' && event.decision === 'approve' && snapshot.pendingFeedback) fail('ASDF_DESIGN_REVISION_PENDING', 'reconcile the original receipt-only feedback before approving');
   if (snapshot.observedChanges.length && ['start', 'decision', 'stage-result'].includes(event.kind)) {
     fail('ASDF_ENGINE_INPUT_STALE', 'adopt the exact changed artifact revision before completing/approving this action');
   }
   if (event.kind === 'plan-revision' || event.kind === 'resume' || event.kind === 'feedback-reconcile') return admitted;
   const work = location.work, ticket = event.kind === 'start' ? event.ticket : ticketFromEvent(snapshot, event);
   if (work) {
-    if (work.repository?.checkout && ['start', 'stage-result', 'effect-result', 'decision', 'observation'].includes(event.kind)) admitted.execution = verifyExecution(work, false);
-    if (work.ref.kind === 'ado' && event.kind === 'start') {
+    if (work.repository?.checkout && ['start', 'stage-result', 'effect-result', 'decision', 'observation', 'design-operation', 'work-relation', 'blocker-result'].includes(event.kind)) admitted.execution = verifyExecution(work, false);
+    if (work.ref.kind === 'ado' && event.kind === 'design-operation') {
+      if (!snapshot.authority?.assignedToMe || !snapshot.authority.eligible) fail('ASDF_ENGINE_ASSIGNMENT_REQUIRED', 'observe the actual current governing assignment/state before this typed design operation');
+      verifyProof(location, snapshot.authority.source);
+    }
+    const externallyCompleted = event.kind === 'start' && event.stageId === 'close-out'
+      && (snapshot.pr?.status === 'completed' || snapshot.plan.mode !== 'request' && snapshot.plan.executionMode === 'container' && snapshot.children?.completed);
+    if (work.ref.kind === 'ado' && event.kind === 'start' && !externallyCompleted) {
       if (!snapshot.authority?.assignedToMe || !snapshot.authority.eligible) fail('ASDF_ENGINE_ASSIGNMENT_REQUIRED', 'observe the current complete governing assignment/state before execution');
       verifyProof(location, snapshot.authority.source);
     }
@@ -246,7 +267,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       if (!snapshot.children?.completed) fail('ASDF_ENGINE_CHILDREN_REQUIRED', 'observe every actual child delivery before container close-out');
       verifyProof(location, snapshot.children.source);
     }
-    if (!container && event.kind === 'start' && ['checkout', 'implementation', 'verification', 'self-review', 'delivery', 'close-out', 'merge', 'pr-review'].includes(event.stageId)) {
+    if (!container && !externallyCompleted && event.kind === 'start' && ['checkout', 'implementation', 'verification', 'self-review', 'delivery', 'close-out', 'merge', 'pr-review'].includes(event.stageId)) {
       verifyExecution(work, event.stageId !== 'checkout'); verifyFacts(location, snapshot);
       if (event.stageId !== 'checkout') governing(work, snapshot, location);
       if (['delivery', 'close-out', 'merge', 'pr-review'].includes(event.stageId)) {
@@ -270,7 +291,15 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 });
     }
   }
-  if (event.kind === 'stage-result') {
+  if (event.kind === 'display-update') {
+    const display = parseDisplayPatch(event.display);
+    admitted.legacyProjection = { stage: work!.lifecycle.stage, display };
+  } else if (event.kind === 'watch-update') {
+    Object.assign(admitted, admitWatchUpdate(location, event, at, verifyProof));
+  } else if (event.kind === 'design-operation') {
+    Object.assign(admitted, admitDesignOperation(location, snapshot, event, at, proofValue, verifyProof,
+      (l, p) => verifyArtifact(l, snapshot, p)));
+  } else if (event.kind === 'stage-result') {
     const stage = stagesOf(snapshot.plan).find(s => s.id === event.stageId);
     if (!stage || !work) fail('ASDF_ENGINE_BINDING', 'stage result needs a real work stage');
     if (work.delivery.mode === 'pr' && ['delivery', 'merge'].includes(stage.id) && event.outcome === 'complete') {
@@ -290,6 +319,12 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       if (snapshot.plan.mode !== 'request' && snapshot.plan.executionMode === 'container' && stage.id === 'close-out') {
         if (!snapshot.children?.completed) fail('ASDF_ENGINE_CHILDREN_REQUIRED', 'complete source-bound child observations are required');
         verifyProof(location, snapshot.children.source);
+        verifyCloseoutEffects(location, snapshot);
+        return admitted;
+      }
+      if (stage.id === 'close-out' && snapshot.pr?.status === 'completed') {
+        verifyProof(location, snapshot.pr.source);
+        verifyCloseoutEffects(location, snapshot);
         return admitted;
       }
       const checks = stage.sensors.filter(s => s.mode === 'blocking');
@@ -347,6 +382,71 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
         verifyExecution(work); governing(work, snapshot, location);
       }
     }
+  } else if (event.kind === 'task-effect') {
+    Object.assign(admitted, admitTaskEffect(location, snapshot, event.source, proofValue(location, event.source)));
+  } else if (event.kind === 'blocker-result') {
+    if (!work) fail('ASDF_ENGINE_BINDING', 'a blocker requires actual work');
+    const v = record(proofValue(location, event.source), ['schemaVersion', 'kind', 'subject', 'reason', 'workItemId', 'commentId', 'postedAt', 'source'], 'actual blocker publication');
+    const source = record(v.source, ['kind', 'id', 'observedAt', 'complete'], 'actual blocker result');
+    if (v.schemaVersion !== 2 || v.kind !== 'blocker-publication' || !sameValue(v.subject, snapshot.subject)
+      || source.kind !== (work.ref.kind === 'ado' ? 'provider-result' : 'host-result') || !source.id || source.complete !== true
+      || !Number.isFinite(Date.parse(source.observedAt)) || !Number.isFinite(Date.parse(v.postedAt))
+      || work.ref.kind === 'ado' && (!Number.isSafeInteger(v.workItemId) || v.workItemId <= 0 || !Number.isSafeInteger(v.commentId) || v.commentId <= 0)) fail('ASDF_ENGINE_EVIDENCE', 'record the actual blocker comment/target/cutoff');
+    bodyText(v.reason, 'actual blocker reason');
+    admitted.legacyProjection = { stage: 'blocked', reason: v.reason, blocker: { reason: v.reason, workItemId: v.workItemId ?? null, commentAt: v.postedAt } };
+  } else if (event.kind === 'execution-record') {
+    Object.assign(admitted, admitExecutionRecord(location, event, at, proofValue, verifyProof));
+  } else if (event.kind === 'work-relation') {
+    Object.assign(admitted, admitWorkRelation(location, snapshot, event, proofValue(location, event.source)));
+  } else if (event.kind === 'worktree-reservation') {
+    if (!work?.repository || work.ref.kind === 'ado' && getItem(work.legacyId!).kind === 'feature') fail('ASDF_ENGINE_REPOSITORY', 'select an actual implementation repository before reserving a worktree');
+    const parent = work.ref.kind === 'ado' ? getConfig().worktreeRoot : getLocalConfig()?.worktreeRoot;
+    if (!parent || dirname(event.path) !== parent || event.path.length > 13 || stat(event.path)) fail('ASDF_WORKTREE_PATH_TOO_LONG', 'reserve an unused short child of the configured worktree root');
+    const root = validateWorkWorktreeLocation(work, event.path);
+    const prefix = branchPrefix();
+    if (!prefix) fail('ASDF_BRANCH_POLICY', 'configure an explicit user branch prefix');
+    const branch = work.ref.kind === 'ado' ? getItem(work.legacyId!).repo.branch : `${prefix}/${work.ref.uuid}`;
+    const existing = work.repository.checkout;
+    if (existing && existing.codeRoot !== event.path) fail('ASDF_ENGINE_REPOSITORY', 'reconcile the recorded checkout before replacing its reservation');
+    admitted.repositoryBinding = { repository: { ...work.repository, checkout: {
+      codeRoot: event.path, physicalPath: root, branch, reason: 'Reserved location; not a created checkout', recordedAt: at, head: null,
+    } }, source: null };
+    admitted.legacyProjection = { stage: work.lifecycle.stage, repo: { worktreePath: event.path } };
+  } else if (event.kind === 'checkout-binding') {
+    if (!work?.repository) fail('ASDF_CHECKOUT_RECORD', 'select the actual repository before recording a checkout');
+    const v = record(proofValue(location, event.source), ['schemaVersion', 'kind', 'workKey', 'observed', 'fallback'], 'actual checkout observation');
+    const actual = verifyCheckoutCandidate(work, event.path, event.reason);
+    if (v.schemaVersion !== 2 || v.kind !== 'checkout-observation' || v.workKey !== work.key || !sameValue(v.observed, actual)) fail('ASDF_CHECKOUT_RECORD', 'checkout result differs from its actual Git observation');
+    const repository = { ...work.repository, checkout: { codeRoot: actual.codeRoot, physicalPath: actual.physicalPath,
+      branch: actual.branch, head: actual.head, reason: actual.reason, recordedAt: at } };
+    admitted.repositoryBinding = { repository, source: event.source };
+    admitted.checkout = { path: actual.codeRoot, physicalPath: actual.physicalPath, branch: actual.branch, head: actual.head };
+    admitted.legacyProjection = { stage: work.lifecycle.stage, repo: { worktreePath: actual.codeRoot, branch: actual.branch,
+      checkoutMode: actual.checkoutMode, sourceFallback: v.fallback ?? null,
+      checkoutRecord: { reason: actual.reason, recordedAt: at, head: actual.head } } };
+    if (v.fallback) {
+      const f = record(v.fallback, ['reason', 'baseRef', 'baseCommit', 'previousBranch', 'previousHead', 'worktreePath'], 'actual source fallback');
+      if (work.ref.kind !== 'ado' || actual.checkoutMode !== 'source' || f.reason !== event.reason
+        || git(actual.codeRoot, ['rev-parse', '--verify', `refs/remotes/${f.baseRef}^{commit}`]).out.trim() !== f.baseCommit
+        || !/^[0-9a-f]{40,64}$/.test(f.previousHead)) fail('ASDF_SOURCE_FALLBACK', 'fallback must retain its actual fetched base and previous checkout result');
+    }
+    const common = git(actual.codeRoot, ['rev-parse', '--git-common-dir']);
+    const config = resolve(actual.codeRoot, common.out.trim(), 'config');
+    location.readSet?.set(config, fingerprint(config).sha256);
+  } else if (event.kind === 'workspace-binding') {
+    if (!work || work.ref.kind !== 'ado') fail('ASDF_ENGINE_REPOSITORY', 'numeric item-repo binds an actual configured ADO workspace');
+    const repository = resolveWorkRepository(event.workspacePath);
+    if (repository.identity.provider !== 'ado') fail('ASDF_ENGINE_REPOSITORY', 'numeric work requires an ADO workspace');
+    const state = getItem(work.legacyId!);
+    if (state.repo?.worktreePath && state.repo.clonePath !== repository.workspacePath) fail('ASDF_ENGINE_REPOSITORY', 'reconcile the recorded checkout before changing its repository');
+    const v = record(proofValue(location, event.source), ['schemaVersion', 'kind', 'workKey', 'workspacePath'], 'workspace selection');
+    if (v.schemaVersion !== 2 || v.kind !== 'workspace-selection' || v.workKey !== work.key || v.workspacePath !== event.workspacePath) fail('ASDF_ENGINE_REPOSITORY', 'use the actual typed workspace selection');
+    admitted.repositoryBinding = { repository, source: event.source };
+    const common = git(event.workspacePath, ['rev-parse', '--git-common-dir']);
+    const config = resolve(event.workspacePath, common.out.trim(), 'config');
+    location.readSet?.set(config, fingerprint(config).sha256);
+    admitted.legacyProjection = { stage: work.lifecycle.stage, repo: { name: repository.identity.name, org: repository.identity.org,
+      project: repository.identity.project, clonePath: repository.workspacePath } };
   } else if (event.kind === 'repository-bind') {
     const request = snapshot.plan.mode === 'request' ? snapshot.plan : null;
     if (request ? request.tracking !== 'local' || request.workspacePath !== null || request.resolvedWork !== null
@@ -367,6 +467,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       if (stat(path)) location.readSet?.set(path, fingerprint(path).sha256);
     }
   } else if (event.kind === 'decision') {
+    if (event.decision === 'approve') verifyPublishedDesign(location);
     if (event.stageId === 'pr-review' && event.decision === 'approve') {
       const v = record(proofValue(location, event.source), ['schemaVersion', 'kind', 'subject', 'questionId', 'targetHash', 'repository',
         'prId', 'head', 'status', 'mergeConflicts', 'build', 'reviewers', 'policies', 'threads', 'source'], 'PR approval');
@@ -435,7 +536,11 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     if (!work || (work.ref.kind === 'ado' ? v.target?.org?.toLowerCase() !== work.ref.org || v.target?.id !== work.ref.id
       : work.delivery.mode !== 'pr' || !sameValue(v.target?.repository, work.delivery.repository) || v.target?.prId !== work.delivery.prId)) fail('ASDF_ENGINE_OBSERVATION', 'provider target differs from selected work/PR');
     admitted.sourceIdentity = canonical({ target: v.target, revision: v.revision }); admitted.sourceHash = event.source.sha256;
-    if (!v.complete) return { ...admitted, legacyProjection: { infrastructureError: 'Required provider reads were incomplete; no business state was inferred.' } };
+    if (!v.complete) return { ...admitted, legacyProjection: { stage: work.lifecycle.stage, infrastructureError: 'Required provider reads were incomplete; no business state was inferred.' } };
+    const observationScope = canonical(v.target);
+    const previousTime = snapshot.observationTimes?.[observationScope] ?? snapshot.authority?.observedAt;
+    if (previousTime && Date.parse(v.observedAt) < Date.parse(previousTime)) return { ...admitted, legacyProjection: { stage: work.lifecycle.stage } };
+    admitted.observationTime = { scope: observationScope, value: v.observedAt };
     const state = work.ref.kind === 'ado' ? getItem(work.legacyId!) : {
       stage: work.lifecycle.stage, resumeStage: work.lifecycle.resumeStage, ado: { prId: work.delivery.mode === 'pr' ? work.delivery.prId : null }, hld: {},
     };
@@ -485,7 +590,20 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     }
     if (v.signals.hld && (v.signals.hld.id !== state.ado?.hldId || !Array.isArray(v.signals.hld.comments)
       || v.signals.hld.comments.some((c: any) => !Number.isSafeInteger(c.id) || c.id <= 0))) fail('ASDF_ENGINE_OBSERVATION', 'design observation needs its real target/comment identities');
-    const t = getTransition(state, signals, at);
+    let effectiveState = state;
+    if (snapshot.pendingFeedback && work.ref.kind === 'ado') {
+      const view = inspectDesignFeedback(work.legacyId!);
+      const r = view.interaction;
+      if (view.repair && r) {
+        verifyProof(location, snapshot.pendingFeedback.receipt);
+        admitted.feedback = snapshot.pendingFeedback;
+        effectiveState = { ...state, hld: { ...state.hld, pendingFeedback: { feedbackId: r.interactionId, target: r.target,
+          receivedAt: r.receivedAt, source: 'session', recordedAt: r.status === 'recorded' ? at : null, consumedAt: null, delegatedAt: null } } };
+      }
+    }
+    const t = getTransition(effectiveState, signals, at);
+    admitted.designRevising = t.stage === 'answers-received' && t.patch?.hld?.closedAt === null;
+    admitted.legacySignals = { reason: t.reason, ...readyIfWaiting(effectiveState, t, signals) };
     if (v.signals.pbis !== undefined) {
       if (work.ref.kind !== 'ado' || state.kind !== 'feature' || !Array.isArray(v.signals.pbis) || !v.signals.pbis.length) fail('ASDF_ENGINE_CHILDREN_REQUIRED', 'child delivery observation needs this actual Feature and a complete nonempty child snapshot');
       const ids: number[] = [];
@@ -496,6 +614,10 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
           || !['Proposed', 'InProgress', 'Resolved', 'Completed', 'Removed'].includes(child.stateCategory)) fail('ASDF_ENGINE_CHILDREN_REQUIRED', 'verify actual unique child identities/parent relations/categories');
         ids.push(child.id); completed &&= ['Completed', 'Removed'].includes(child.stateCategory);
       }
+      const recordedIds = (state.ado?.pbis ?? []).map((child: any) => child.id);
+      if (recordedIds.length && (ids.length !== recordedIds.length || recordedIds.some((id: number) => !ids.includes(id)))) {
+        fail('ASDF_ENGINE_CHILDREN_REQUIRED', 'refresh every recorded actual child; a subset cannot confirm container readiness');
+      }
       admitted.children = { source: event.source, ids, completed };
     }
     if (v.signals.workItem) {
@@ -504,14 +626,19 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
         || !['Proposed', 'InProgress', 'Resolved', 'Completed', 'Removed'].includes(own.stateCategory)) {
         fail('ASDF_ENGINE_OBSERVATION', 'governing reads require this exact work identity, assignment and state category');
       }
-      const category = state.kind === 'task' && own.parentId ? v.signals.parent?.stateCategory : own.stateCategory;
+      if (state.kind === 'task' && own.parentId === undefined) fail('ASDF_ENGINE_OBSERVATION', 'read the actual governing Task parent identity, including null for a standalone Task');
+      const governing = observedGoverning(state, signals);
       admitted.authority = { source: event.source, observedAt: v.observedAt, assignedToMe: own.assignedToMe,
-        eligible: (state.kind === 'task' && !own.parentId ? ['Proposed', 'InProgress', 'Resolved'] : ['InProgress', 'Resolved']).includes(category) };
+        eligible: governing?.active ?? false };
     }
     // Legacy compatibility uses the shared ordering/meaning owner. New routes
     // require their content-bound gate; a legacy approved boolean cannot settle it.
     if (t.stage === 'approved' && snapshot.plan.mode !== 'legacy') fail('ASDF_ENGINE_TARGET_CHANGED', 'bind the provider decision to the current engine design manifest');
-    admitted.legacyProjection = t.stage ? { stage: t.stage, ...t.patch } : {};
+    admitted.legacyProjection = t.stage ? { stage: t.stage, reason: t.reason, ...t.patch } : { stage: state.stage };
+    if (effectiveState !== state) admitted.legacyProjection = { ...admitted.legacyProjection, stage: 'answers-received',
+      hld: { ...effectiveState.hld, ...(admitted.legacyProjection?.hld as object) } };
+    const pending = t.patch?.hld?.pendingFeedback;
+    if (pending) admitted.feedback = { receipt: event.source, feedbackId: pending.feedbackId, targetHash: hashContent(canonical(pending.target)) };
   } else if (event.kind === 'effect-result') {
     const v = record(proofValue(location, event.source), ['schemaVersion', 'kind', 'subject', 'effectId', 'operation', 'outcome', 'returnedId', 'result', 'source'], 'effect receipt');
     const e = snapshot.effects[event.effectId];
@@ -549,6 +676,28 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     } else if (event.outcome === 'confirmed') fail('ASDF_ENGINE_PROVIDER_ADAPTER_REQUIRED', 'this external operation requires its strict returned-identity adapter; no success is inferred');
   }
   return admitted;
+}
+function verifyCloseoutEffects(location: EngineLocation, snapshot: WorkflowSnapshot): void {
+  const work = location.work;
+  if (work?.ref.kind !== 'ado') return;
+  const state = getItem(work.legacyId!);
+  const required = new Set<number>([state.id, ...(state.ado?.implIds ?? []),
+    ...(state.ado?.reviewId ? [state.ado.reviewId] : []),
+    ...(state.ado?.hldOwned && state.ado.hldId !== state.id ? [state.ado.hldId] : [])]);
+  let rootSettled = false;
+  if (snapshot.authority) {
+    const v = proofValue(location, snapshot.authority.source) as any;
+    const own = v.kind === 'provider-observation' ? v.signals?.workItem : v.workItem;
+    rootSettled = own?.id === state.id && (own.assignedToMe === false || ['Completed', 'Removed'].includes(own.stateCategory));
+  }
+  for (const id of required) {
+    if (id === state.id && rootSettled) continue;
+    const result = snapshot.taskEffects?.[String(id)];
+    if (!result || result.transport !== 'ado' || result.assignedToMe && !['Completed', 'Removed'].includes(result.stateCategory)) {
+      fail('ASDF_ENGINE_TASK_EFFECT_REQUIRED', `record the actual closure or unassigned observation for task/item ${id} through task-effect before close-out`);
+    }
+    verifyProof(location, result.source);
+  }
 }
 export function verifyCompletedEvidence(location: EngineLocation, snapshot: WorkflowSnapshot, stageId: string): void {
   const a = snapshot.stages[stageId];
@@ -591,10 +740,11 @@ export function admitCheckReceipt(location: EngineLocation, proof: FileProof, ti
   runCapture(location, captured, ticket, `check:${checkId}`, v.head, v.base, outputs,
     { outcome: v.outcome, findings: v.findings, coverage: v.coverage });
 }
-export function legacyFeedback(location: EngineLocation): WorkflowSnapshot['pendingFeedback'] {
+export function legacyFeedback(location: EngineLocation, snapshot?: WorkflowSnapshot): WorkflowSnapshot['pendingFeedback'] {
   if (location.work?.ref.kind !== 'ado') return null;
   const view = inspectDesignFeedback(location.work.legacyId!);
   if (!view.repair || !view.interaction) return null;
+  if (snapshot?.feedbackMarkers[view.interaction.interactionId]?.consumedAt) return null;
   const path = workArtifactPath(location.work, 'live-interactions', `${view.interaction.interactionId}.json`);
   return { receipt: fingerprint(path), feedbackId: view.interaction.interactionId,
     targetHash: hashContent(canonical(view.interaction.target)) };
@@ -608,6 +758,10 @@ export function inspectLocalDesignFeedback(location: EngineLocation, snapshot: W
   const directive = nextFromSnapshot(location.work, { ...snapshot, pendingFeedback: null });
   const target = snapshot.approvals['design-approval']?.target
     ?? snapshot.stages['design-approval']?.question?.target
+    ?? (() => {
+      const marker = Object.values(snapshot.feedbackMarkers).at(-1);
+      return marker ? parseTarget((proofValue(location, marker.receipt) as any).target) : null;
+    })()
     ?? (directive.kind === 'ask' ? directive.target : null);
   const candidates = readdirSync(directory).filter(name => /^[0-9a-f-]{36}\.json$/.test(name)).map(name => {
     const proof = fingerprint(enginePath(location, 'live-interactions', name));
@@ -617,8 +771,8 @@ export function inspectLocalDesignFeedback(location: EngineLocation, snapshot: W
       || !Number.isFinite(Date.parse(v.receivedAt)) || !(v.consumedAt === null || Number.isFinite(Date.parse(v.consumedAt)))) fail('ASDF_ENGINE_FEEDBACK', 'invalid local-keyed feedback receipt');
     source(v.source, 'user');
     return { v, proof, target: parseTarget(v.target) };
-  }).filter(({ v, target: t }) => target && sameValue(t, target) && v.consumedAt === null)
-    .sort((a, b) => a.v.receivedAt.localeCompare(b.v.receivedAt) || a.v.feedbackId.localeCompare(b.v.feedbackId));
+  }).filter(({ v, target: t }) => target && sameValue(t, target) && v.consumedAt === null && !snapshot.feedbackMarkers[v.feedbackId]?.consumedAt)
+    .sort((a, b) => Date.parse(a.v.receivedAt) - Date.parse(b.v.receivedAt) || a.v.feedbackId.localeCompare(b.v.feedbackId));
   const current = candidates.at(-1);
   if (!current) return { pending: null, repair: false };
   const pending = { feedbackId: current.v.feedbackId, receipt: current.proof, targetHash: current.target.hash };

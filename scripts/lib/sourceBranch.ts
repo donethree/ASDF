@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve } from 'node:path';
 import { executionContext, workspaceContext, verifyWorkRepository, verifyCheckoutSeparation, workCheckoutUser, workExecutionContext } from './execution.ts';
-import { setItem } from './items.ts';
+import { applyEngineEvent } from './engine.ts';
+import { adapterEvent, captureAdapterSource } from './engineAdapters.ts';
 import { physical, stat } from './localState.ts';
 import { branchPrefix, withSettingsGuard } from './settings.ts';
 import { AsdfError, fail, git, now, same, stamp } from './util.ts';
@@ -11,8 +12,16 @@ import { internalWorkStore, refreshWork, resolveWork, withLocalWorkGuard, type W
 // Records the checkout the repository's own README procedure created, or an existing branch to adopt.
 // Nothing is switched, reset or moved: ASDF records what is there after checking it can be pushed.
 export function recordCheckout(id: number, owner: string, path: string, reason: string) {
-  return withSettingsGuard(() => withItemGuard(id, () => {
-    const { state, repo, workspaceReadRoot } = workspaceContext(id, owner);
+  const work = resolveWork(`ado:${workspaceContext(id, owner).state.org}:${id}`);
+  recordWorkCheckout(work, path, reason);
+  return executionContext(id, owner);
+}
+
+export function verifyCheckoutCandidate(work: WorkContext, path: string, reason: string) {
+  const current = refreshWork(work);
+  if (current.ref.kind === 'ado') {
+    const id = current.legacyId!;
+    const { state, repo, workspaceReadRoot } = workspaceContext(id, '');
     if (typeof reason !== 'string' || !reason.trim()) fail('ASDF_CHECKOUT_RECORD', 'say how this checkout was created');
     if (typeof path !== 'string' || !isAbsolute(path)) fail('ASDF_CHECKOUT_RECORD', 'use the absolute checkout folder');
     let actual;
@@ -33,20 +42,10 @@ export function recordCheckout(id: number, owner: string, path: string, reason: 
     const shared = workCheckoutUser(resolveWork(`ado:${state.org}:${id}`), root);
     if (shared !== null) fail('ASDF_CHECKOUT_IN_USE', `unfinished work ${shared} also uses ${path}`);
     const commit = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
-    setItem(id, { repo: { worktreePath: resolve(path), branch,
-      checkoutMode: relative(workspaceReadRoot, root) === '' ? 'source' : 'worktree', sourceFallback: null,
-      checkoutRecord: { reason: reason.trim(), recordedAt: stamp(now()), head: commit.code === 0 ? commit.out.trim() : null } } });
-    return executionContext(id, owner);
-  }));
-}
-
-export function recordWorkCheckout(work: WorkContext, path: string, reason: string) {
-  const current = refreshWork(work);
-  if (current.ref.kind === 'ado') {
-    recordCheckout(current.legacyId!, '', path, reason);
-    return workExecutionContext(resolveWork(current.key));
+    if (commit.code !== 0) fail('ASDF_CHECKOUT_RECORD', 'the checkout needs a committed HEAD before recording it');
+    return { codeRoot: resolve(path), physicalPath: root, branch, reason: reason.trim(), head: commit.out.trim(),
+      checkoutMode: relative(workspaceReadRoot, root) === '' ? 'source' as const : 'worktree' as const };
   }
-  return withLocalWorkGuard(current, () => {
     const record = internalWorkStore.readLocal(current.key);
     if (!record.repository) fail('ASDF_CHECKOUT_RECORD', 'select an explicit configured Git workspace before recording a checkout');
     if (typeof path !== 'string' || !isAbsolute(path) || typeof reason !== 'string' || !reason.trim()) {
@@ -64,11 +63,20 @@ export function recordWorkCheckout(work: WorkContext, path: string, reason: stri
     if (other !== null) fail('ASDF_CHECKOUT_IN_USE', `unfinished work ${other} also uses ${path}`);
     const head = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']);
     if (head.code !== 0) fail('ASDF_CHECKOUT_RECORD', 'the checkout needs a committed baseline before execution');
-    record.repository.checkout = { codeRoot: resolve(path), physicalPath: root, branch, reason: reason.trim(),
-      recordedAt: stamp(now()), head: head.out.trim() };
-    internalWorkStore.writeLocal(record);
-    return workExecutionContext(resolveWork(current.key));
-  });
+    return { codeRoot: resolve(path), physicalPath: root, branch, reason: reason.trim(), head: head.out.trim(),
+      checkoutMode: root === record.repository.workspacePhysicalPath ? 'source' as const : 'worktree' as const };
+}
+
+export function recordWorkCheckout(work: WorkContext, path: string, reason: string) {
+  return commitCheckout(work, path, reason);
+}
+function commitCheckout(work: WorkContext, path: string, reason: string, fallback?: Record<string, unknown>) {
+  const current = refreshWork(work);
+  const observed = verifyCheckoutCandidate(current, path, reason);
+  const source = captureAdapterSource(current, { schemaVersion: 2, kind: 'checkout-observation',
+    workKey: current.key, observed, ...(fallback ? { fallback } : {}) });
+  applyEngineEvent(current, adapterEvent(current, 'checkout-binding', { path, reason, source }, `checkout-${source.sha256}`));
+  return workExecutionContext(resolveWork(current.key));
 }
 
 // Local work adopts a repository-created checkout. A missing origin is not a
@@ -87,7 +95,7 @@ export function workSourceFallback(work: WorkContext, baseRef: string, reason: s
 
 // Moves the configured source checkout onto the item branch when a separate worktree cannot be initialized.
 export function sourceFallback(id: number, owner: string, baseRef: string, reason: string) {
-  return withSettingsGuard(() => withItemGuard(id, () => {
+  {
     const { state, repo, workspaceReadRoot } = workspaceContext(id, owner);
     if (repo.checkoutMode === 'source') return executionContext(id, owner);
     if (typeof baseRef !== 'string' || !/^[A-Za-z0-9][\w./-]*$/.test(baseRef) || baseRef.includes('..') || !reason.trim()) {
@@ -152,8 +160,8 @@ export function sourceFallback(id: number, owner: string, baseRef: string, reaso
       }
       fail('ASDF_SOURCE_FALLBACK', switched.error.trim());
     }
-    setItem(id, { repo: { checkoutMode: 'source', worktreePath: repo.clonePath,
-      sourceFallback: { reason, baseRef, baseCommit, previousBranch, previousHead, worktreePath: detachedWorktree } } });
+    commitCheckout(resolveWork(`ado:${state.org}:${id}`), repo.clonePath, reason,
+      { reason, baseRef, baseCommit, previousBranch, previousHead, worktreePath: detachedWorktree });
     return executionContext(id, owner);
-  }));
+  }
 }

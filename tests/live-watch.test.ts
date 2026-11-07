@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { beforeEach, describe, it } from 'node:test';
 import { artifactPath } from '../scripts/lib/artifacts.ts';
-import { newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { newItem } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { isLocked, lockItem } from '../scripts/lib/lock.ts';
 import { getQueueReport } from '../scripts/lib/queue.ts';
 import { isLiveReserved, readLiveWatch, validateLiveKey, writeLiveWatch, type LiveWatch } from '../scripts/lib/liveWatch.ts';
@@ -27,7 +28,7 @@ describe('live reservations', () => {
       lastSuccessfulCheckAt: START.toISOString(), expiresAt: minute(15).toISOString() };
   });
   it('reserves background dispatch without restricting session operations', () => {
-    writeLiveWatch(42, watch);
+    writeFileSync(artifactPath(42, 'live-watch.json'), JSON.stringify(watch));
     assert.equal(isLocked(42, minute(5)), true);
     assert.equal(lockItem(42, 'automatic', minute(5)).acquired, true);
     assert.equal(lockItem(42, 'poll', minute(5), watch).acquired, true);
@@ -35,7 +36,7 @@ describe('live reservations', () => {
   });
   it('rejects foreign identities and stale generations', () => {
     assert.throws(() => writeLiveWatch(42, { ...watch, item: { ...watch.item, org: 'other' } }), { code: 'ASDF_LIVE_INVALID' });
-    writeLiveWatch(42, watch);
+    writeFileSync(artifactPath(42, 'live-watch.json'), JSON.stringify(watch));
     assert.throws(() => validateLiveKey(42, { ...watch, generation: 2 }), { code: 'ASDF_LIVE_STALE' });
     assert.throws(() => lockItem(42, 'poll', minute(5), { ...watch, generation: 2 }), { code: 'ASDF_LIVE_STALE' });
   });
@@ -60,7 +61,7 @@ describe('live reservations', () => {
       const file = artifactPath(42, 'live-watch.json');
       writeFileSync(file, JSON.stringify({ ...watch, schemaVersion }));
       assert.equal(readLiveWatch(42)?.schemaVersion, schemaVersion);
-      writeLiveWatch(42, { ...watch, schemaVersion: schemaVersion === 1 ? 2 : 1, status: 'checking' });
+      enterLiveCheck(42, watch, '', minute(5));
       assert.equal(readLiveWatch(42)?.schemaVersion, schemaVersion);
       writeFileSync(file, JSON.stringify({ ...watch, schemaVersion, item: { ...watch.item, id: '42' } }));
       assert.throws(() => readLiveWatch(42), { code: 'ASDF_LIVE_INVALID' });
@@ -86,7 +87,7 @@ describe('live reservations', () => {
     lockItem(42, owner, START);
     writeWorkerClaim(42, { schemaVersion: 1, itemId: 42, runId: owner, owner, sessionId: randomUUID(), host: 'test',
       runnerPid: process.pid, childPid: null, phase: 'running', heartbeatAt: START.toISOString() });
-    writeLiveWatch(42, watch);
+    writeFileSync(artifactPath(42, 'live-watch.json'), JSON.stringify(watch));
     const claimFile = artifactPath(42, 'session', 'active-run.json');
     const before = readFileSync(claimFile, 'utf8');
     assert.equal(enterLiveCheck(42, watch, 'poll', minute(16)).acquired, true);

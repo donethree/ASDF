@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { designTarget, pendingDesignRevision } from '../scripts/lib/approval.ts';
 import { getTransition, isApprovalText } from '../scripts/lib/signals.ts';
-import { getItem, newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { getItem, newItem, setItemStage } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage } from './helpers.ts';
 import { newContext } from './helpers.ts';
 
 const requested = '2026-10-23T17:00:00Z';
@@ -33,13 +34,14 @@ describe('shared approval safety', () => {
     newItem({ id: 42, org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', title: 'Design' });
     const pending = { feedbackId: 'feedback-1', target: designTarget(state), receivedAt: later, source: 'session', recordedAt: null };
     setItem(42, { ado: state.ado, hld: { ...state.hld, pendingFeedback: pending } });
-    setItemStage(42, 'awaiting-approval');
+    fixtureStage(42, 'awaiting-approval');
     assert.equal(pendingDesignRevision(getItem(42))?.feedbackId, 'feedback-1');
     assert.equal(getTransition(getItem(42), { workItem: active, hld: { stateCategory: 'Completed', stateChangedAt: later } }).stage, 'answers-received');
     for (const next of ['approved', 'implementing', 'self-review', 'pr-ready']) {
       assert.throws(() => setItemStage(42, next), { code: 'ASDF_DESIGN_REVISION_PENDING' });
     }
-    assert.doesNotThrow(() => setItemStage(42, 'merged'));
+    assert.throws(() => setItemStage(42, 'merged'), { code: 'ASDF_ENGINE_TYPED_OPERATION_REQUIRED' });
+    assert.equal(getTransition({ ...getItem(42), ado: { ...getItem(42).ado, prId: 99 } }, { pr: { status: 'completed' } }).stage, 'merged');
   });
   it('does not approve a Feature by completing its fallback design item', () => {
     const feature = { ...state, kind: 'feature', ado: { hldId: 42, hldOwned: false } };

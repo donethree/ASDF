@@ -5,12 +5,13 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { beforeEach, describe, it } from 'node:test';
-import { itemPath, newItem, setItemStage } from '../scripts/lib/items.ts';
+import { itemPath, newItem } from '../scripts/lib/items.ts';
+import { fixtureStage as setItemStage } from './helpers.ts';
 import { heartbeat, isLocked, lockItem, unlockItem } from '../scripts/lib/lock.ts';
 import { getQueueReport } from '../scripts/lib/queue.ts';
 import { invokeSignals } from '../scripts/lib/signals.ts';
 import { readWorkerClaim, removeWorkerClaim, withItemGuard, writeWorkerClaim, type WorkerClaim } from '../scripts/lib/workerLease.ts';
-import { REPO, newContext, runCli } from './helpers.ts';
+import { REPO, newContext, runCli, providerSnapshotFixture } from './helpers.ts';
 
 const START = new Date('2026-10-20T08:00:00Z');
 const LATER = new Date('2026-10-20T12:00:00Z');
@@ -42,7 +43,7 @@ describe('worker ownership', () => {
 
   it('applies fresh assignment signals without a worker owner token', () => {
     writeWorkerClaim(42, claim);
-    assert.equal(invokeSignals(42, { workItem: { assignedToMe: false } }, LATER).to, 'paused');
+    assert.equal(invokeSignals(42, providerSnapshotFixture(42, { workItem: { assignedToMe: false, stateCategory: 'InProgress' } }, LATER.toISOString()), LATER).to, 'paused');
     assert.equal(readWorkerClaim(42)?.runId, owner);
   });
 
@@ -50,9 +51,11 @@ describe('worker ownership', () => {
     writeWorkerClaim(42, claim);
     const path = join(itemPath(42)!, 'session', 'active-run.json');
     const before = readFileSync(path, 'utf8');
-    const result = runCli('stage', '-Id', '42', '-Stage', 'implementing');
+    const display = join(itemPath(42)!, 'display.json');
+    writeFileSync(display, JSON.stringify({ title: 'Manual display update' }));
+    const result = runCli('item-set', '-Id', '42', '-File', display);
     assert.equal(result.code, 0, JSON.stringify(result.json));
-    assert.equal(invokeSignals(42, { workItem: { assignedToMe: false } }, LATER).to, 'paused');
+    assert.equal(invokeSignals(42, providerSnapshotFixture(42, { workItem: { assignedToMe: false, stateCategory: 'InProgress' } }, LATER.toISOString()), LATER).to, 'paused');
     assert.equal(readFileSync(path, 'utf8'), before);
     assert.deepEqual(getQueueReport(LATER).items.map(x => x.id), [43]);
   });

@@ -44,12 +44,18 @@ export interface WorkflowSnapshot {
   stages: Record<string, StageAttempt>; artifacts: Record<string, ArtifactProof>;
   approvals: Record<string, { target: DecisionTarget; questionId: string; source: FileProof; at: string }>;
   effects: Record<string, EffectRecord>; observationIds: Record<string, string>; observationEvents: Record<string, string>;
+  observationTimes?: Record<string, string>;
   authority: { source: FileProof; observedAt: string; assignedToMe: boolean; eligible: boolean } | null;
   execution: WorkExecutionContext | null;
   feedbackMarkers: Record<string, { receipt: FileProof; targetHash: string; consumedAt: string | null }>;
   pr: PRProof | null;
   children: { source: FileProof; ids: number[]; completed: boolean } | null;
-  repositoryBinding: { repository: WorkRepository; source: FileProof } | null;
+  localRelations?: { source: FileProof; children: import('./work.ts').WorkRef[] };
+  taskEffects?: Record<string,
+    | { transport: 'ado'; ref: import('./work.ts').WorkRef; role: 'root' | 'hld' | 'review' | 'implementation'; stateCategory: string; assignedToMe: boolean; source: FileProof; observedAt?: string }
+    | { transport: 'local'; ref: import('./work.ts').WorkRef; role: 'root' | 'child'; state: 'completed'; source: FileProof; observedAt?: string }>;
+  localDesignDriver?: { mode: 'owned' | 'shared'; target: DecisionTarget; source: FileProof };
+  repositoryBinding: { repository: WorkRepository; source: FileProof | null } | null;
   hostCaptures: Record<string, FileProof>;
   pauseReason: string | null; blocker: string | null; error: { code: string; message: string } | null;
   pendingRecovery: string | null; pendingFeedback: { receipt: FileProof; feedbackId: string; targetHash: string } | null;
@@ -82,6 +88,8 @@ export interface EventBinding {
   stageId: string; attemptId: string; actionId: string;
 }
 export type EngineEvent =
+  | (EventBinding & { kind: 'display-update'; display: unknown })
+  | (EventBinding & { kind: 'design-operation'; operation: 'receive' | 'record' | 'consume' | 'driver' | 'publish' | 'question' | 'close' | 'adopt'; source: FileProof })
   | (EventBinding & { kind: 'start'; ticket: ActionTicket })
   | (EventBinding & { kind: 'stage-result'; outcome: 'complete' | 'ready-for-approval' | 'input-required' | 'failed' | 'skip';
       outputs: FileProof[]; evidence: FileProof[]; question?: Question; failure?: { kind: 'infrastructure' | 'check' | 'business'; reason: string; source: FileProof }; reason?: string })
@@ -89,6 +97,14 @@ export type EngineEvent =
   | (EventBinding & { kind: 'effect-result'; effectId: string; outcome: 'confirmed' | 'uncertain' | 'not-applied'; returnedId: string | number | null; source: FileProof })
   | (EventBinding & { kind: 'observation'; source: FileProof })
   | (EventBinding & { kind: 'repository-bind'; workspacePath: string; source: FileProof })
+  | (EventBinding & { kind: 'workspace-binding'; workspacePath: string; source: FileProof })
+  | (EventBinding & { kind: 'checkout-binding'; path: string; reason: string; source: FileProof })
+  | (EventBinding & { kind: 'work-relation'; role: 'hld' | 'review' | 'implementation' | 'children' | 'parent'; source: FileProof })
+  | (EventBinding & { kind: 'watch-update'; operation: 'prepare' | 'bind' | 'enter' | 'finish' | 'suspend' | 'stop'; watch: unknown; previous: FileProof | null })
+  | (EventBinding & { kind: 'worktree-reservation'; path: string })
+  | (EventBinding & { kind: 'execution-record'; operation: 'baseline-start' | 'baseline-result' | 'task-result'; source: FileProof })
+  | (EventBinding & { kind: 'blocker-result'; source: FileProof })
+  | (EventBinding & { kind: 'task-effect'; source: FileProof })
   | (EventBinding & { kind: 'plan-revision'; selection: Selection })
   | (EventBinding & { kind: 'pause'; reason: string; source: FileProof })
   | (EventBinding & { kind: 'resume' })
@@ -96,12 +112,26 @@ export type EngineEvent =
 export interface MutationResult {
   operationApplied: true; revision: number; transitionId: string;
   ticket?: ActionTicket; directive?: Directive;
+  legacySignals?: { reason: string | null; ready?: number[] };
 }
 export function invalid(message: string): never { return fail('ASDF_ENGINE_INVALID', message); }
 export function record(value: unknown, allowed: readonly string[], label: string): Record<string, any> {
   if (!isObject(value)) invalid(`${label}: expected an object`);
   for (const key of Object.keys(value)) if (!allowed.includes(key)) invalid(`${label}: unknown field ${key}`);
   return value;
+}
+export function parseDisplayPatch(value: unknown): Record<string, string> {
+  if (!isObject(value)) fail('ASDF_BAD_ARGUMENT', 'item-set requires an object containing registered display fields only');
+  for (const key of Object.keys(value)) if (key !== 'title') fail('ASDF_PATCH_FORBIDDEN_KEY', `${key} is protected or unregistered; use its source-bound typed engine operation, not item-set`);
+  if (Object.hasOwn(value, 'title')) bodyText(value.title, 'display title');
+  return value as Record<string, string>;
+}
+export function parseCapturedUser(value: unknown): Record<string, any> {
+  const v = record(value, ['kind', 'sessionId', 'messageId', 'role', 'text', 'observedAt'], 'human source');
+  if (v.kind !== 'host-message' || v.role !== 'user') fail('ASDF_ENGINE_HUMAN_SOURCE', 'use the original captured user message');
+  string(v.sessionId, 'session ID'); string(v.messageId, 'message ID'); bodyText(v.text, 'original user message');
+  if (!Number.isFinite(Date.parse(v.observedAt))) fail('ASDF_ENGINE_HUMAN_SOURCE', 'source observation time is required');
+  return v;
 }
 export function string(value: unknown, label: string): string {
   if (typeof value !== 'string' || !value.trim() || /[\u0000-\u001f]/.test(value)) invalid(`${label}: expected a nonempty string`);
@@ -161,9 +191,18 @@ const BINDING = ['schemaVersion', 'eventId', 'subject', 'expectedRevision', 'gra
 export function parseEvent(value: unknown): EngineEvent {
   if (!isObject(value)) invalid('event must be an object');
   const extra: Record<string, string[]> = {
+    'display-update': ['display'],
+    'design-operation': ['operation', 'source'],
+    'checkout-binding': ['path', 'reason', 'source'],
+    'work-relation': ['role', 'source'],
+    'watch-update': ['operation', 'watch', 'previous'],
+    'worktree-reservation': ['path'],
+    'execution-record': ['operation', 'source'],
+    'blocker-result': ['source'],
+    'task-effect': ['source'],
     start: ['ticket'], 'stage-result': ['outcome', 'outputs', 'evidence', 'question', 'failure', 'reason'],
     decision: ['decision', 'source'], 'effect-result': ['effectId', 'outcome', 'returnedId', 'source'],
-    observation: ['source'], 'repository-bind': ['workspacePath', 'source'], 'plan-revision': ['selection'], pause: ['reason', 'source'], resume: [],
+    observation: ['source'], 'repository-bind': ['workspacePath', 'source'], 'workspace-binding': ['workspacePath', 'source'], 'plan-revision': ['selection'], pause: ['reason', 'source'], resume: [],
     'feedback-reconcile': ['receipt'],
   };
   if (!Object.hasOwn(extra, value.kind)) invalid('unknown engine event kind');
@@ -190,10 +229,27 @@ export function parseEvent(value: unknown): EngineEvent {
     string(v.effectId, 'effect ID'); parseProof(v.source);
     if (!(v.returnedId === null || typeof v.returnedId === 'string' && v.returnedId.trim()
       || Number.isSafeInteger(v.returnedId) && v.returnedId > 0)) invalid('invalid returned effect identity');
+  } else if (v.kind === 'watch-update') {
+    if (!['prepare', 'bind', 'enter', 'finish', 'suspend', 'stop'].includes(v.operation)) invalid('unknown live watch operation');
+    if (v.previous !== null) parseProof(v.previous);
+  } else if (v.kind === 'blocker-result' || v.kind === 'task-effect') parseProof(v.source);
+  else if (v.kind === 'execution-record') {
+    if (!['baseline-start', 'baseline-result', 'task-result'].includes(v.operation)) invalid('unknown execution record operation');
+    parseProof(v.source);
+  } else if (v.kind === 'worktree-reservation') string(v.path, 'reserved worktree path');
+  else if (v.kind === 'work-relation') {
+    if (!['hld', 'review', 'implementation', 'children', 'parent'].includes(v.role)) invalid('unknown actual work relation role');
+    parseProof(v.source);
+  } else if (v.kind === 'checkout-binding') {
+    string(v.path, 'checkout path'); string(v.reason, 'checkout reason'); parseProof(v.source);
+  } else if (v.kind === 'design-operation') {
+    if (!['receive', 'record', 'consume', 'driver', 'publish', 'question', 'close', 'adopt'].includes(v.operation)) invalid('unknown typed design operation');
+    parseProof(v.source);
   } else if (v.kind === 'observation' || v.kind === 'pause' || v.kind === 'repository-bind') {
     parseProof(v.source); if (v.kind === 'pause') string(v.reason, 'pause reason');
     if (v.kind === 'repository-bind') string(v.workspacePath, 'workspace path');
   } else if (v.kind === 'plan-revision') parseSelection(v.selection);
+  else if (v.kind === 'workspace-binding') { string(v.workspacePath, 'configured workspace path'); parseProof(v.source); }
   else if (v.kind === 'feedback-reconcile') parseProof(v.receipt);
   return v as EngineEvent;
 }

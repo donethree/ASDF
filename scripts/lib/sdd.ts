@@ -1,10 +1,15 @@
 // SDD workspace helpers: the item folder's sdd/ holds task briefs, review packages, test logs and the ledger.
 // Ports of Superpowers' sdd-workspace, task-brief, review-package, task-start and task-done.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, closeSync, mkdirSync, openSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { executionContext, workExecutionContext, requireBaseline, shellWorkingDirectory } from './execution.ts';
-import { workArtifactPath, type WorkContext, type WorkTarget } from './work.ts';
+import { workArtifactPath, resolveWork, type WorkContext, type WorkTarget } from './work.ts';
 import { fail, git, now, readLines, stamp, writeJson, type Json } from './util.ts';
+import { randomUUID } from 'node:crypto';
+import { getItem } from './itemStore.ts';
+import { applyEngineEvent } from './engine.ts';
+import { adapterEvent, captureAdapterSource } from './engineAdapters.ts';
+import { fingerprint } from './engineEvidence.ts';
 
 function resolveRef(repoPath: string, ref: string): string {
   const result = git(repoPath, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
@@ -78,6 +83,7 @@ export function reviewPackage(id: WorkTarget, repoPath: string, base: string, he
 }
 
 export function ledgerAdd(id: WorkTarget, text: string, at?: string | Date): string {
+  if (/Task \d+: complete/i.test(text)) fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'record actual task completion through task-done/engine execution-record, not ledger-add');
   const line = `- ${stamp(now(at))} ${text}`;
   sddPath(id);
   appendFileSync(artifactPath(id, 'sdd', 'ledger.md'), line + '\n', 'utf8');
@@ -100,9 +106,11 @@ export function runBaseline(id: WorkTarget, owner: string, buildCommand: string,
   // exitCode stays null until the run finishes, so an interrupted run is never mistaken for evidence.
   const record = { owner, ...(typeof id === 'number' ? {} : { workKey: id.key }), codeRoot: context.codeRoot, branch: context.branch, head: context.head,
     buildCommand, testCommand, log, exitCode: null as number | null, passed: false, at: stamp(now()) };
-  writeJson(file, record);
+  const runId = randomUUID();
+  executionRecord(id, 'baseline-start', runId, context, record, []);
   const fd = openSync(log, 'w');
   let exitCode = 0;
+  const runs: { command: string; exitCode: number }[] = [];
   try {
     for (const command of [buildCommand, ...(testCommand === undefined ? [] : [testCommand])]) {
       execution(id, owner, cwd);
@@ -111,6 +119,7 @@ export function runBaseline(id: WorkTarget, owner: string, buildCommand: string,
       if (result.error) writeSync(fd, `${result.error.message}\n`);
       exitCode = result.error ? 1 : (result.status ?? 1);
       writeSync(fd, `\nExit code: ${exitCode}\n`);
+      runs.push({ command, exitCode });
       if (exitCode !== 0) break;
     }
   } finally { closeSync(fd); }
@@ -118,7 +127,7 @@ export function runBaseline(id: WorkTarget, owner: string, buildCommand: string,
   if (after.head !== context.head) fail('ASDF_EXECUTION_CONTEXT', 'baseline command changed HEAD; review repository initialization before continuing');
   record.exitCode = exitCode;
   record.passed = exitCode === 0;
-  writeJson(file, record);
+  executionRecord(id, 'baseline-result', runId, context, record, runs.map(run => ({ ...run, log: capturedExecutionLog(id, runId, log) })));
   // A failing baseline is recorded as known failures; only new failures block later.
   return { exitCode, log, recorded: true, passed: record.passed };
 }
@@ -185,10 +194,26 @@ export function taskDone(id: WorkTarget, taskNumber: number, base: string, repoP
     const h = resolveRef(repoPath, 'HEAD');
     const outcome = exitCode === 0 ? 'pass' : `known baseline failure: ${knownFailure!.trim()}`;
     // The line format both asdf:subagent-driven-development and asdf:executing-plans resume from.
-    ledgerAdd(id, `Task ${taskNumber}: complete (commits ${b.substring(0, 7)}..${h.substring(0, 7)}, tests: ${testCommand} → ${outcome})`);
+    const runId = randomUUID();
+    executionRecord(id, 'task-result', runId, context, { taskNumber, base: b, head: h, testCommand, exitCode, ...(knownFailure ? { knownFailure } : {}) },
+      [{ command: testCommand, exitCode, log: capturedExecutionLog(id, runId, log) }]);
     recorded = true;
   }
   return { exitCode, log, recorded };
+}
+
+function capturedExecutionLog(work: WorkTarget, runId: string, log: string) {
+  const path = workArtifactPath(work, 'evidence', `execution-${runId}.log`);
+  mkdirSync(workArtifactPath(work, 'evidence'), { recursive: true });
+  writeFileSync(path, readFileSync(log));
+  return fingerprint(path);
+}
+function executionRecord(target: WorkTarget, operation: 'baseline-start' | 'baseline-result' | 'task-result', runId: string,
+  context: { codeRoot: string; branch: string; head: string }, record: unknown, runs: unknown[]) {
+  const work = typeof target === 'number' ? resolveWork(`ado:${getItem(target).org}:${target}`) : resolveWork(target.key);
+  const source = captureAdapterSource(work, { schemaVersion: 2, kind: 'execution-observation', operation, workKey: work.key, runId,
+    context: { codeRoot: context.codeRoot, branch: context.branch, head: context.head }, record, runs });
+  return applyEngineEvent(work, adapterEvent(work, 'execution-record', { operation, source }, `${operation}-${runId}`));
 }
 
 export function planTaskNumbers(work: WorkTarget, planPath: string): number[] {

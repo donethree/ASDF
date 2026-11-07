@@ -1,6 +1,6 @@
 import { appendFileSync, lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { STAGES } from './items.ts';
+import { STAGES } from './itemStore.ts';
 import { physical, withDirectoryGuard } from './localState.ts';
 import { contextPath, validateContextPath } from './settings.ts';
 import { fail } from './util.ts';

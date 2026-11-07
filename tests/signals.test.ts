@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { getItem, newItem, setItem, setItemStage } from '../scripts/lib/items.ts';
+import { getItem, newItem } from '../scripts/lib/items.ts';
+import { fixtureItem as setItem, fixtureStage as setItemStage, providerSnapshotFixture } from './helpers.ts';
 import { lockItem } from '../scripts/lib/lock.ts';
 import { getTransition, invokeSignals, isApprovalText, isMarkedComment, plainText, readyPbis } from '../scripts/lib/signals.ts';
 import { newContext } from './helpers.ts';
@@ -187,7 +188,7 @@ describe('Features', () => {
     setItem(50, { ado: PBIS });
     setItemStage(50, 'awaiting-pbis');
     const signals = { workItem: activeWorkItem, pbis: [pbi(4100, 'Completed'), pbi(4121, 'Proposed')] };
-    assert.deepEqual(invokeSignals(50, signals, NOW), { from: 'awaiting-pbis', to: 'awaiting-pbis', reason: null, processed: true, ready: [4121] });
+    assert.deepEqual(invokeSignals(50, providerSnapshotFixture(50, signals, NOW), NOW), { from: 'awaiting-pbis', to: 'awaiting-pbis', reason: null, processed: true, ready: [4121] });
   });
 });
 
@@ -199,14 +200,14 @@ describe('applying signals to an item', () => {
 
   it('moves the item to the stage the rules give', () => {
     trackedItem();
-    assert.deepEqual(invokeSignals(7, { workItem: activeWorkItem }, NOW), { from: 'tracked', to: 'new', reason: 'picked up', processed: true });
+    assert.deepEqual(invokeSignals(7, providerSnapshotFixture(7, { workItem: activeWorkItem }, NOW), NOW), { from: 'tracked', to: 'new', reason: 'picked up', processed: true });
     assert.equal(getItem(7).stage, 'new');
   });
 
   it('applies signals without consulting a legacy operation lock', () => {
     trackedItem();
     lockItem(7, 'other pass', NOW);
-    assert.deepEqual(invokeSignals(7, { workItem: activeWorkItem }, NOW), { from: 'tracked', to: 'new', reason: 'picked up', processed: true });
+    assert.deepEqual(invokeSignals(7, providerSnapshotFixture(7, { workItem: activeWorkItem }, NOW), NOW), { from: 'tracked', to: 'new', reason: 'picked up', processed: true });
     assert.equal(getItem(7).stage, 'new');
   });
 });

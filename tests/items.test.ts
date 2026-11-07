@@ -3,7 +3,11 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
 import { getItem, itemPath, newItem, setItem, setItemStage, slugify } from '../scripts/lib/items.ts';
-import { newContext, type TestContext } from './helpers.ts';
+import { newContext, fixtureItem, fixtureStage, providerSnapshotFixture, governingFixture, questionPublicationFixture, blockerPublicationFixture, proofFixture, type TestContext } from './helpers.ts';
+import { resolveWork } from '../scripts/lib/work.ts';
+import { adapterEvent, captureAdapterSource } from '../scripts/lib/engineAdapters.ts';
+import { applyEngineEvent } from '../scripts/lib/engine.ts';
+import { invokeSignals } from '../scripts/lib/signals.ts';
 
 const NOW = '2026-10-20T12:00:00Z';
 
@@ -62,8 +66,15 @@ describe('items', () => {
 
   it('moves a Feature through its own stages', () => {
     newItem({ org: 'contoso', project: 'Storage', id: 50, kind: 'feature', type: 'Feature', title: 'Move subscription files' });
-    assert.equal(setItemStage(50, 'awaiting-pbis').stage, 'awaiting-pbis');
-    assert.equal(setItemStage(50, 'pbis-done').stage, 'pbis-done');
+    fixtureStage(50, 'approved');
+    const work = resolveWork('ado:contoso:50');
+    const source = captureAdapterSource(work, { schemaVersion: 2, kind: 'provider-relation-result', subject: { kind: 'work', key: work.key },
+      role: 'children', provider: 'ado', observedAt: NOW, complete: true, resultId: 'created-child-51',
+      workItem: { id: 50, assignedToMe: true, stateCategory: 'InProgress' },
+      records: [{ id: 51, org: 'contoso', project: 'Storage', type: 'User Story', parentId: 50, assignedToMe: true }] });
+    applyEngineEvent(work, adapterEvent(work, 'work-relation', { role: 'children', source }));
+    assert.equal(getItem(50).stage, 'awaiting-pbis');
+    assert.equal(invokeSignals(50, providerSnapshotFixture(50, { pbis: [{ id: 51, stateCategory: 'Completed' }] }, NOW)).to, 'pbis-done');
   });
 
   it('rejects an unknown kind', () => {
@@ -83,19 +94,29 @@ describe('items', () => {
     assert.equal(itemPath(123), null);
   });
 
-  it('counts question and PR rounds, and remembers the stage to resume', () => {
+  it('counts actual question publications and remembers the stage to resume', () => {
     newParent(1);
-    setItemStage(1, 'new');
-    setItemStage(1, 'awaiting-answers');
+    fixtureItem(1, { ado: { hldId: 2, hldOwned: true } });
+    governingFixture(1);
+    const work = resolveWork('ado:contoso:1');
+    const source = questionPublicationFixture(1, NOW);
+    const publication = adapterEvent(work, 'design-operation', { operation: 'question', source }, 'actual-round-1');
+    applyEngineEvent(work, publication);
     assert.equal(getItem(1).stats.questionRounds, 1);
-
-    setItemStage(1, 'blocked', 'build broken');
-    const paused = setItemStage(1, 'paused');
+    applyEngineEvent(work, publication);
+    assert.equal(getItem(1).stats.questionRounds, 1);
+    const block = blockerPublicationFixture(1, 'build broken', 1, NOW);
+    applyEngineEvent(work, adapterEvent(work, 'blocker-result', { source: block }));
+    const request = proofFixture(itemPath(1)!, 'pause-request.json', { schemaVersion: 2, kind: 'human-request',
+      subject: { kind: 'work', key: work.key }, request: 'pause', source: { kind: 'host-message', role: 'user',
+        sessionId: 'test-session', messageId: 'pause-1', text: 'Pause this work', observedAt: NOW } });
+    applyEngineEvent(work, adapterEvent(work, 'pause', { reason: 'build broken', source: request }));
+    const paused = getItem(1);
     assert.equal(paused.resumeStage, 'awaiting-answers');
     assert.equal(paused.lastReason, 'build broken');
-
-    assert.equal(setItemStage(1, 'awaiting-answers').resumeStage, null);
-    assert.equal(setItemStage(1, 'pr-feedback').stats.prRounds, 1);
+    applyEngineEvent(work, adapterEvent(work, 'resume', {}));
+    assert.equal(getItem(1).resumeStage, null);
+    assert.equal(getItem(1).stage, 'awaiting-answers');
   });
 
   it('rejects an unknown stage', () => {
@@ -116,11 +137,12 @@ describe('items', () => {
 
   it('records the blocker comment time, work item and reason when blocking', () => {
     newParent(1);
-    setItemStage(1, 'implementing');
-    assert.deepEqual(setItemStage(1, 'blocked', 'no clone', null, NOW).blocker, { workItemId: 1, commentAt: NOW, reason: 'no clone' });
-    assert.equal(setItemStage(1, 'blocked', 'x', 77, NOW).blocker.workItemId, 77);
-    assert.equal(setItemStage(1, 'paused').blocker.reason, 'x');
-    assert.equal(setItemStage(1, 'implementing').blocker.commentAt, null);
+    fixtureStage(1, 'implementing');
+    const work = resolveWork('ado:contoso:1');
+    const event = adapterEvent(work, 'blocker-result', { source: blockerPublicationFixture(1, 'no clone', 1, NOW) });
+    assert.deepEqual(setItemStage(1, 'blocked', 'no clone', null, NOW, event).blocker, { workItemId: 1, commentAt: NOW, reason: 'no clone' });
+    const another = adapterEvent(work, 'blocker-result', { source: blockerPublicationFixture(1, 'x', 77, NOW) });
+    assert.equal(setItemStage(1, 'blocked', 'x', 77, NOW, another).blocker.workItemId, 77);
   });
 
   it('requires a reason to block', () => {
@@ -130,7 +152,7 @@ describe('items', () => {
 
   it('refuses to track a task ASDF created or adopted for another item', () => {
     newParent(1);
-    setItem(1, { ado: { hldId: 501, reviewId: 502, implIds: [503, 504] } });
+    fixtureItem(1, { ado: { hldId: 501, reviewId: 502, implIds: [503, 504] } });
     for (const ownTask of [501, 502, 504]) {
       assert.throws(() => newTask(ownTask, 'HLD: T'), { code: 'ASDF_OWN_TASK' }, String(ownTask));
     }
@@ -138,11 +160,13 @@ describe('items', () => {
     assert.equal(newTask(505, 'Other').stage, 'tracked');
   });
 
-  it('deep-merges patches, and never patches the stage', () => {
+  it('updates display text but rejects authority patches without rewriting containers', () => {
     newParent(1);
-    setItem(1, { ado: { hldId: 12346 } });
+    assert.throws(() => setItem(1, { ado: { hldId: 12346 } }), { code: 'ASDF_PATCH_FORBIDDEN_KEY' });
+    setItem(1, { title: 'Display update' });
     const item = getItem(1);
-    assert.equal(item.ado.hldId, 12346);
+    assert.equal(item.title, 'Display update');
+    assert.equal(item.ado.hldId, null);
     assert.deepEqual(item.ado.implIds, []);
     assert.throws(() => setItem(1, { stage: 'done' }), { code: 'ASDF_PATCH_FORBIDDEN_KEY' });
   });
@@ -152,8 +176,10 @@ describe('items', () => {
       const original = newParent(1);
       const file = join(itemPath(1)!, 'state.json');
       writeFileSync(file, JSON.stringify({ ...original, schemaVersion, history: [{ schemaVersion: 1, title: 'Older request' }] }));
-      setItem(1, { title: 'Renamed', schemaVersion: schemaVersion === 1 ? 2 : 1 });
-      const result = setItemStage(1, 'new');
+      assert.throws(() => setItem(1, { title: 'Renamed', schemaVersion: schemaVersion === 1 ? 2 : 1 }), { code: 'ASDF_PATCH_FORBIDDEN_KEY' });
+      setItem(1, { title: 'Renamed' });
+      invokeSignals(1, providerSnapshotFixture(1, { workItem: { assignedToMe: true, stateCategory: 'InProgress' } }, NOW), NOW);
+      const result = getItem(1);
       assert.equal(result.schemaVersion, schemaVersion);
       assert.equal(result.title, 'Renamed');
       assert.deepEqual(result.history, [{ schemaVersion: 1, title: 'Older request' }]);
