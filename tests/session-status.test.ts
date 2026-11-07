@@ -19,6 +19,7 @@ describe('session observation', () => {
     setItem(42, { ado: { hldId: 43 } });
     setItemStage(42, 'awaiting-answers');
     const first = refreshSessionStatus(42, '2026-10-22T06:00:00Z');
+    assert.equal(first.schemaVersion, 2);
     assert.equal(first.waiting?.targetUrl, 'https://dev.azure.com/contoso/Storage/_workitems/edit/43');
     assert.equal(first.lastSyncedAt, '2026-10-22T06:00:00Z');
     setItemStage(42, 'awaiting-approval');
@@ -30,6 +31,34 @@ describe('session observation', () => {
     setItem(42, { ado: { prId: 50 }, repo: { org: 'fabrikam', project: 'Shared Tools', name: 'A&B' } });
     setItemStage(42, 'pr-open');
     assert.equal(getSessionStatus(42).waiting?.targetUrl, 'https://dev.azure.com/fabrikam/Shared%20Tools/_git/A%26B/pullrequest/50');
+  });
+
+  for (const schemaVersion of [1, 2]) {
+    it(`refreshes version ${schemaVersion} status while retaining nested binding history`, () => {
+      const bindingFile = sessionPath(42, 'binding.json');
+      writeFileSync(bindingFile, JSON.stringify({ ...fixture.binding, schemaVersion: 1 }));
+      const first = refreshSessionStatus(42, '2026-10-22T06:00:00Z');
+      const file = sessionPath(42, 'status.json');
+      writeFileSync(file, JSON.stringify({ ...first, schemaVersion }));
+      setItemStage(42, 'awaiting-answers');
+      const refreshed = refreshSessionStatus(42);
+      assert.equal(refreshed.schemaVersion, schemaVersion);
+      assert.equal(refreshed.binding?.schemaVersion, 1);
+      assert.equal(refreshed.stage, 'awaiting-answers');
+      assert.equal(refreshed.lastSyncedAt, '2026-10-22T06:00:00Z');
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).schemaVersion, schemaVersion);
+    });
+  }
+
+  it('does not overwrite unknown-version status or its readable projection', () => {
+    refreshSessionStatus(42);
+    const file = sessionPath(42, 'status.json');
+    const markdown = readFileSync(sessionPath(42, 'status.md'), 'utf8');
+    writeFileSync(file, JSON.stringify({ schemaVersion: 99, lastSyncedAt: null }));
+    const before = readFileSync(file, 'utf8');
+    assert.throws(() => refreshSessionStatus(42), { code: 'ASDF_SESSION_STATE_INVALID' });
+    assert.equal(readFileSync(file, 'utf8'), before);
+    assert.equal(readFileSync(sessionPath(42, 'status.md'), 'utf8'), markdown);
   });
 
   for (const stage of ['tracked', 'awaiting-parent', 'awaiting-pbis', 'merging', 'blocked', 'paused']) {

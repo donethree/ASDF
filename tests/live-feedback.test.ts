@@ -24,6 +24,7 @@ describe('live design interactions', () => {
     const watch = current();
     const target = designTarget(getItem(42))!;
     const feedback = beginLiveInteraction(42, watch, 'chat', { kind: 'feedback', target, author: 'Reviewer', summary: 'Change the interface' });
+    assert.equal(feedback.schemaVersion, 2);
     assert.equal(getItem(42).stage, 'answers-received');
     assert.throws(() => setItemStage(42, 'approved'), { code: 'ASDF_DESIGN_REVISION_PENDING' });
     assert.throws(() => publishDesignRequest(42, 'chat', target, 2, new Date(Date.now() + 1000).toISOString()), { code: 'ASDF_DESIGN_REVISION_PENDING' });
@@ -47,6 +48,33 @@ describe('live design interactions', () => {
     assert.equal(getItem(42).hld.approvedBy, 'Reviewer (session)');
     assert.equal(recordLiveInteraction(42, watch, 'chat', approval.interactionId, 101).status, 'recorded');
     assert.throws(() => recordLiveInteraction(42, watch, 'chat', approval.interactionId, 102), { code: 'ASDF_LIVE_INVALID' });
+  });
+
+  for (const schemaVersion of [1, 2]) {
+    it(`records version ${schemaVersion} historical interaction receipts without converting them`, () => {
+      const watch = current();
+      const input = { kind: 'approval' as const, target: designTarget(getItem(42))!, author: 'Reviewer', summary: 'Approved' };
+      const receipt = beginLiveInteraction(42, watch, 'chat', input);
+      const file = artifactPath(42, 'live-interactions', `${receipt.interactionId}.json`);
+      fs.writeFileSync(file, JSON.stringify({ ...receipt, schemaVersion }));
+      assert.equal(beginLiveInteraction(42, watch, 'chat', input).schemaVersion, schemaVersion);
+      const recorded = recordLiveInteraction(42, watch, 'chat', receipt.interactionId, 101);
+      assert.equal(recorded.schemaVersion, schemaVersion);
+      assert.equal(recorded.status, 'recorded');
+      assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).schemaVersion, schemaVersion);
+    });
+  }
+
+  it('does not overwrite an unknown-version interaction receipt', () => {
+    const watch = current();
+    const receipt = beginLiveInteraction(42, watch, 'chat',
+      { kind: 'approval', target: designTarget(getItem(42))!, author: 'Reviewer', summary: 'Approved' });
+    const file = artifactPath(42, 'live-interactions', `${receipt.interactionId}.json`);
+    fs.writeFileSync(file, JSON.stringify({ ...receipt, schemaVersion: 99 }));
+    const before = fs.readFileSync(file, 'utf8');
+    assert.throws(() => recordLiveInteraction(42, watch, 'chat', receipt.interactionId, 101), { code: 'ASDF_LIVE_INVALID' });
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.equal(getItem(42).stage, 'awaiting-approval');
   });
   it('refuses proxy approval of another owners shared design', () => {
     setItem(42, { ado: { hldOwned: false } });

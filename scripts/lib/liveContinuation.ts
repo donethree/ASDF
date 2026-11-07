@@ -8,6 +8,7 @@ import { LIVE_INTERVAL_SECONDS, LIVE_MAX_INTERVAL_SECONDS, LIVE_RESERVATION_GRAC
 import { getConfig, withSettingsGuard } from './settings.ts';
 import { withItemGuard } from './workerLease.ts';
 import { fail, isObject, now, same, toList } from './util.ts';
+import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
 
 function interactive(): void {
   if (process.env.ASDF_WORKER_REQUEST) fail('ASDF_LIVE_INTERACTIVE_ONLY', 'unattended workers cannot control live watches');
@@ -39,7 +40,7 @@ export function prepareLiveWait(id: number, owner: string, threadId: string, roo
       && ((!target && !previous.target) || (target && previous.target && sameDesignTarget(target, previous.target))) ? previous : null;
     if (continuing?.status === 'armed' && isLiveReserved(continuing, at)) return continuing;
     const time = now(at);
-    const watch: LiveWatch = { schemaVersion: 1, item: { id, org: item.org, project: item.project },
+    const watch: LiveWatch = { schemaVersion: previous?.schemaVersion ?? 2, item: { id, org: item.org, project: item.project },
       threadId, rootItemId, watchId: previous?.threadId === threadId ? previous.watchId : randomUUID(),
       generation: (previous?.generation ?? 0) + 1, status: 'preparing', waitStage: item.stage, target,
       prId: item.ado?.prId ?? null, scheduleId: null, operationOwner: null,
@@ -130,7 +131,7 @@ export function stopLiveWatch(id: number, key: LiveKey, owner: string): LiveWatc
 }
 
 export type LiveInteraction = {
-  schemaVersion: 1; interactionId: string; itemId: number; key: LiveKey;
+  schemaVersion: RecordVersion; interactionId: string; itemId: number; key: LiveKey;
   kind: 'approval' | 'feedback'; target: DesignTarget; receivedAt: string;
   author: string; summary: string; recordedCommentId: number | null; status: 'pending' | 'recorded';
 };
@@ -148,7 +149,8 @@ function currentTarget(id: number, expected: DesignTarget): DesignTarget {
 }
 function readInteraction(id: number, interactionId: string): LiveInteraction {
   const v = optionalJson(interactionPath(id, interactionId));
-  if (!isObject(v) || v.schemaVersion !== 1 || v.interactionId !== interactionId || v.itemId !== id
+  const schemaVersion = readRecordVersion(v, 'ASDF_LIVE_INVALID', 'live interaction');
+  if (!isObject(v) || v.interactionId !== interactionId || v.itemId !== id
     || !isObject(v.key) || !uuid(v.key.watchId) || !Number.isSafeInteger(v.key.generation)
     || !['approval', 'feedback'].includes(v.kind) || !['pending', 'recorded'].includes(v.status)
     || typeof v.author !== 'string' || typeof v.summary !== 'string'
@@ -156,7 +158,7 @@ function readInteraction(id: number, interactionId: string): LiveInteraction {
     || !(v.recordedCommentId === null || (Number.isSafeInteger(v.recordedCommentId) && v.recordedCommentId > 0))) {
     fail('ASDF_LIVE_INVALID', 'invalid live interaction');
   }
-  return { schemaVersion: 1, interactionId, itemId: id, key: { watchId: v.key.watchId, generation: v.key.generation },
+  return { schemaVersion, interactionId, itemId: id, key: { watchId: v.key.watchId, generation: v.key.generation },
     kind: v.kind, target: validateDesignTarget(v.target), receivedAt: v.receivedAt, author: v.author, summary: v.summary,
     recordedCommentId: v.recordedCommentId, status: v.status };
 }
@@ -209,7 +211,7 @@ export function beginLiveInteraction(id: number, key: LiveKey, owner: string,
     if (input.kind === 'feedback' && !['awaiting-answers', 'awaiting-approval', 'answers-received', 'approved'].includes(item.stage)) {
       fail('ASDF_LIVE_NOT_WAITING', 'this feedback is not for an active design review');
     }
-    const receipt: LiveInteraction = { schemaVersion: 1, interactionId: randomUUID(), itemId: id,
+    const receipt: LiveInteraction = { schemaVersion: 2, interactionId: randomUUID(), itemId: id,
       key: { watchId: key.watchId, generation: key.generation }, kind: input.kind, target, receivedAt: new Date().toISOString(),
       author: input.author, summary: input.summary, recordedCommentId: null, status: 'pending' };
     atomicJson(interactionPath(id, receipt.interactionId), receipt);

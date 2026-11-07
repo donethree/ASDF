@@ -190,6 +190,7 @@ single-item stage routing, rather than duplicating ADO decisions in Node.
 | Module | Responsibility |
 |---|---|
 | [artifacts.ts](scripts/lib/artifacts.ts) | Item-local physical path containment, atomic sidecar writes and record primitives. |
+| [recordVersion.ts](scripts/lib/recordVersion.ts) | Numeric version-1/2 validation and version-preserving write selection; record-specific identity/schema checks remain with their readers. |
 | [workerLease.ts](scripts/lib/workerLease.ts) | Short serialized operation guard and unfinished-worker ownership claim. |
 | [sessions.ts](scripts/lib/sessions.ts) | Typed binding/run/request records, acknowledgement and explicit recovery. |
 | [copilotProcess.ts](scripts/lib/copilotProcess.ts) | Shell-free installed CLI resolution, create/resume arguments and streaming JSONL capture. |

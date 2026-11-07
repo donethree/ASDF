@@ -6,9 +6,10 @@ import { identity, listRuns, readBinding, runPath, sessionPath,
 import { readWorkerClaim, withItemGuard, workerNeedsRecovery } from './workerLease.ts';
 import { fail, same } from './util.ts';
 import { readLiveWatch, type LiveWatch } from './liveWatch.ts';
+import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
 
 export type SessionStatus = {
-  schemaVersion: 1; item: ItemIdentity; title: string; stage: string;
+  schemaVersion: RecordVersion; item: ItemIdentity; title: string; stage: string;
   observedAt: string; lastSyncedAt: string | null; binding: SessionBinding | null; latestRun: WorkerRun | null;
   waiting: { reason: string; targetUrl: string | null } | null;
   transcriptPath: string | null; transcriptExportedAt: string | null;
@@ -30,10 +31,12 @@ export function getSessionStatus(id: number): SessionStatus {
   const claim = readWorkerClaim(id);
   const latestRun = (claim ? runs.find(r => r.request.runId === claim.runId) : runs[0]) ?? null;
   let lastSyncedAt: string | null = null;
+  let schemaVersion: RecordVersion = 2;
   const prior = optionalJson(sessionPath(id, 'status.json'));
   if (prior !== null) {
     const v = object(prior);
-    check(v.schemaVersion === 1 && (v.lastSyncedAt === null || time(v.lastSyncedAt)), 'invalid session status');
+    schemaVersion = readRecordVersion(v, 'ASDF_SESSION_STATE_INVALID', 'session status');
+    check(v.lastSyncedAt === null || time(v.lastSyncedAt), 'invalid session status');
     lastSyncedAt = v.lastSyncedAt;
   }
   const enc = (v: unknown) => encodeURIComponent(String(v));
@@ -65,7 +68,7 @@ export function getSessionStatus(id: number): SessionStatus {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  return { schemaVersion: 1, item: identity(id), title: String(item.title), stage: String(item.stage),
+  return { schemaVersion, item: identity(id), title: String(item.title), stage: String(item.stage),
     observedAt: new Date().toISOString(), lastSyncedAt, binding, latestRun, waiting, transcriptPath, transcriptExportedAt, liveWatch: readLiveWatch(id),
     liveEventsPath: claim ? runPath(id, claim.runId, 'events.jsonl') : null,
     error: claim && workerNeedsRecovery(claim)

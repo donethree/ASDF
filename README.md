@@ -573,6 +573,13 @@ To check that it works, ask Copilot to run `echo ASDF-GUARD-SELFTEST`. It should
 
 Nothing goes into your repos except the code changes on ASDF's branches.
 
+New versioned item, live-watch, interaction and session records use
+`schemaVersion: 2`. Readers also accept legacy version 1; updates preserve each
+existing record's version, including historical requests inside session runs.
+Unsupported versions fail without overwriting the file. Personal settings stay
+at version 1, and `asdf.config.json` stays at version 2. Repository phase
+instructions keep their existing version-1 format.
+
 `worktreeRoot` is selected during manual init and used only for new default
 worktrees. A checkout made by the repo's own procedure, or an existing branch,
 is recorded where it is with `checkout-record`; it only has to hold the item's

@@ -25,6 +25,7 @@ describe('interactive check lifecycle', () => {
   });
   const arm = (start: Date) => {
     const watch = prepareLiveWait(42, 'initial', randomUUID(), 42, start);
+    assert.equal(watch.schemaVersion, 2);
     bindLiveSchedule(42, 'initial', watch, 123, start);
     unlockItem(42, 'initial');
     return watch;
@@ -58,6 +59,22 @@ describe('interactive check lifecycle', () => {
     assert.notEqual(result.json.watchId, previous.watchId);
     assert.throws(() => enterLiveCheck(42, previous, 'retired-timer'), { code: 'ASDF_LIVE_STALE' });
   });
+
+  for (const schemaVersion of [1, 2]) {
+    it(`preserves version ${schemaVersion} across check refresh and new-thread replacement`, () => {
+      const previous = prepareLiveWait(42, 'initial', randomUUID(), 42, start);
+      const file = artifactPath(42, 'live-watch.json');
+      writeFileSync(file, JSON.stringify({ ...previous, schemaVersion }));
+      const bound = bindLiveSchedule(42, 'initial', previous, 123, start);
+      enterLiveCheck(42, bound, 'poll', start);
+      const finished = finishLiveCheck(42, bound, 'poll', true, start);
+      assert.equal(finished.schemaVersion, schemaVersion);
+      const replaced = prepareLiveWait(42, 'replacement', randomUUID(), 42, start);
+      assert.equal(replaced.schemaVersion, schemaVersion);
+      assert.notEqual(replaced.watchId, previous.watchId);
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).schemaVersion, schemaVersion);
+    });
+  }
   it('increases unchanged waits from five to sixty minutes and reuses the capped timer', () => {
     let watch = arm(start);
     let tick = start;

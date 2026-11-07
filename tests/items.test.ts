@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
 import { getItem, itemPath, newItem, setItem, setItemStage, slugify } from '../scripts/lib/items.ts';
@@ -46,6 +46,7 @@ describe('items', () => {
     const folder = join(ctx.context, '12345-add-csv-export');
     for (const part of ['state.json', 'diagrams', 'reviews']) assert.ok(existsSync(join(folder, part)), part);
     assert.equal(item.stage, 'tracked');
+    assert.equal(item.schemaVersion, 2);
     assert.equal(item.stats.stageEnteredAt.tracked, NOW);
     assert.equal(item.ado.hldOwned, false);
     assert.deepEqual(Object.keys(item.repo), ['name', 'org', 'project', 'clonePath', 'worktreePath', 'branch']);
@@ -145,6 +146,21 @@ describe('items', () => {
     assert.deepEqual(item.ado.implIds, []);
     assert.throws(() => setItem(1, { stage: 'done' }), { code: 'ASDF_PATCH_FORBIDDEN_KEY' });
   });
+
+  for (const schemaVersion of [1, 2]) {
+    it(`preserves version ${schemaVersion} and nested payloads when patching and moving an item`, () => {
+      const original = newParent(1);
+      const file = join(itemPath(1)!, 'state.json');
+      writeFileSync(file, JSON.stringify({ ...original, schemaVersion, history: [{ schemaVersion: 1, title: 'Older request' }] }));
+      setItem(1, { title: 'Renamed', schemaVersion: schemaVersion === 1 ? 2 : 1 });
+      const result = setItemStage(1, 'new');
+      assert.equal(result.schemaVersion, schemaVersion);
+      assert.equal(result.title, 'Renamed');
+      assert.deepEqual(result.history, [{ schemaVersion: 1, title: 'Older request' }]);
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).schemaVersion, schemaVersion);
+      assert.equal(newParent(2).schemaVersion, 2);
+    });
+  }
 
   it('fails for an item that is not tracked', () => {
     assert.throws(() => getItem(999), { code: 'ASDF_ITEM_NOT_FOUND' });

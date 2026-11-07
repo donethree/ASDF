@@ -21,6 +21,7 @@ describe('persistent session bindings', () => {
     assert.deepEqual(reserveBinding(42, 'owner'), first);
     assert.match(first.sessionId, /^[a-f0-9-]{36}$/);
     assert.equal(first.provisioning, 'reserved');
+    assert.equal(first.schemaVersion, 2);
     assert.equal(getItem(42).stage, 'new');
     assert.equal(readBinding(42)?.item.id, 42);
     assert.equal(confirmBinding(42, 'owner', first.sessionId).provisioning, 'confirmed');
@@ -34,12 +35,31 @@ describe('persistent session bindings', () => {
     assert.equal(readFileSync(file, 'utf8'), '{broken');
   });
 
+  for (const schemaVersion of [1, 2]) {
+    it(`confirms version ${schemaVersion} bindings without converting them`, () => {
+      const first = reserveBinding(42, 'owner');
+      const file = join(itemPath(42)!, 'session', 'binding.json');
+      writeFileSync(file, JSON.stringify({ ...first, schemaVersion }));
+      assert.equal(confirmBinding(42, 'owner', first.sessionId).schemaVersion, schemaVersion);
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).schemaVersion, schemaVersion);
+    });
+  }
+
   it('does not interpret a JSON null binding as absent history', () => {
     reserveBinding(42, 'owner');
     const file = join(itemPath(42)!, 'session', 'binding.json');
     writeFileSync(file, 'null');
     assert.throws(() => reserveBinding(42, 'owner'), { code: 'ASDF_SESSION_STATE_INVALID' });
     assert.equal(readFileSync(file, 'utf8'), 'null');
+  });
+
+  it('does not overwrite unknown-version bindings during confirmation', () => {
+    const first = reserveBinding(42, 'owner');
+    const file = join(itemPath(42)!, 'session', 'binding.json');
+    writeFileSync(file, JSON.stringify({ ...first, schemaVersion: 99 }));
+    const before = readFileSync(file, 'utf8');
+    assert.throws(() => confirmBinding(42, 'owner', first.sessionId), { code: 'ASDF_SESSION_STATE_INVALID' });
+    assert.equal(readFileSync(file, 'utf8'), before);
   });
 
   it('rejects another item identity and another session confirmation', () => {

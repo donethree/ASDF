@@ -2,6 +2,7 @@ import { artifactPath, atomicJson, optionalJson, uuid } from './artifacts.ts';
 import { validateDesignTarget, type DesignTarget } from './approval.ts';
 import { getItem } from './items.ts';
 import { fail, isObject, now, same } from './util.ts';
+import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
 
 export const LIVE_INTERVAL_SECONDS = 300;
 export const LIVE_MAX_INTERVAL_SECONDS = 3600;
@@ -9,7 +10,7 @@ export const LIVE_RESERVATION_GRACE_SECONDS = 600;
 export const LIVE_WAIT_STAGES = ['awaiting-answers', 'awaiting-approval', 'pr-open', 'merging'] as const;
 export type LiveKey = { watchId: string; generation: number };
 export type LiveWatch = {
-  schemaVersion: 1; item: { id: number; org: string; project: string };
+  schemaVersion: RecordVersion; item: { id: number; org: string; project: string };
   threadId: string; rootItemId: number; watchId: string; generation: number;
   status: 'preparing' | 'armed' | 'checking' | 'working' | 'stopped';
   waitStage: typeof LIVE_WAIT_STAGES[number]; target: DesignTarget | null; prId: number | null;
@@ -19,8 +20,9 @@ export type LiveWatch = {
 const time = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse(v));
 export function parseLiveWatch(value: unknown, item: { id: number; org: string; project: string }): LiveWatch {
   const id = item.id;
+  const schemaVersion = readRecordVersion(value, 'ASDF_LIVE_INVALID', `live watch for item ${id}`);
   const intervalSeconds = isObject(value) && value.intervalSeconds !== undefined ? value.intervalSeconds : LIVE_INTERVAL_SECONDS;
-  if (!isObject(value) || value.schemaVersion !== 1 || !isObject(value.item) || value.item.id !== id
+  if (!isObject(value) || !isObject(value.item) || value.item.id !== id
     || !same(value.item.org, item.org) || !same(value.item.project, item.project)
     || !uuid(value.watchId) || !uuid(value.threadId) || !Number.isSafeInteger(value.generation) || value.generation < 1
     || !Number.isSafeInteger(value.rootItemId) || value.rootItemId < 1
@@ -37,7 +39,7 @@ export function parseLiveWatch(value: unknown, item: { id: number; org: string; 
   let target: DesignTarget | null;
   try { target = value.target === null ? null : validateDesignTarget(value.target); }
   catch { return fail('ASDF_LIVE_INVALID', `invalid watched design for item ${id}`); }
-  return { schemaVersion: 1, item: { id, org: item.org, project: item.project }, threadId: value.threadId, rootItemId: value.rootItemId,
+  return { schemaVersion, item: { id, org: item.org, project: item.project }, threadId: value.threadId, rootItemId: value.rootItemId,
     watchId: value.watchId, generation: value.generation, status: value.status, waitStage: value.waitStage, target,
     prId: value.prId, scheduleId: value.scheduleId, operationOwner: value.operationOwner, intervalSeconds,
     lastSuccessfulCheckAt: value.lastSuccessfulCheckAt, expiresAt: value.expiresAt };
@@ -49,7 +51,9 @@ export function readLiveWatch(id: number): LiveWatch | null {
   return value === null ? null : parseLiveWatch(value, getItem(id));
 }
 export function writeLiveWatch(id: number, value: LiveWatch): void {
-  atomicJson(artifactPath(id, 'live-watch.json'), parseLiveWatch(value, getItem(id)));
+  const watch = parseLiveWatch(value, getItem(id));
+  watch.schemaVersion = readLiveWatch(id)?.schemaVersion ?? 2;
+  atomicJson(artifactPath(id, 'live-watch.json'), watch);
 }
 export function isLiveReserved(watch: LiveWatch | null, at?: Date): boolean {
   return Boolean(watch && ['preparing', 'armed', 'checking'].includes(watch.status) && Date.parse(watch.expiresAt) > now(at).getTime());

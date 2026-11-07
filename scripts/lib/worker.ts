@@ -58,14 +58,14 @@ export async function runWorker(input: { id: number; passId: string }, executabl
       const binding = reserveBinding(id, owner);
       const past = previous.filter(r => r.request.sessionId === binding.sessionId);
       const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-      const request: WorkerRequest = { schemaVersion: 1, backend: 'copilot-cli', item: binding.item,
+      const request: WorkerRequest = { schemaVersion: 2, backend: 'copilot-cli', item: binding.item,
         sessionId: binding.sessionId, runId: owner, owner, passId, expectedStage: state.stage,
         artifactRoot: artifactPath(id), ...(org.mcpServer === undefined ? {} : { mcpServer: org.mcpServer }), pluginRoot,
         cli: { executable: process.execPath, script: resolve(pluginRoot, 'scripts', 'asdf.ts') } };
-      run = { schemaVersion: 1, request, state: 'reserved', cliMode: binding.provisioning === 'confirmed' || past.some(r => r.termination !== 'not-started') ? 'resume' : 'create',
+      run = { schemaVersion: 2, request, state: 'reserved', cliMode: binding.provisioning === 'confirmed' || past.some(r => r.termination !== 'not-started') ? 'resume' : 'create',
         startedAt: new Date().toISOString(), endedAt: null, host: hostname(), runnerPid: process.pid, childPid: null,
         termination: 'not-started', cliExitCode: null, finalStage: null, error: null, observationError: null };
-      writeWorkerClaim(id, { schemaVersion: 1, itemId: id, owner, runId: owner, sessionId: binding.sessionId,
+      writeWorkerClaim(id, { schemaVersion: 2, itemId: id, owner, runId: owner, sessionId: binding.sessionId,
         host: hostname(), runnerPid: process.pid, childPid: null, phase: 'reserved', heartbeatAt: new Date().toISOString() });
       runReserved = true;
       writeRun(id, run);

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { branchPrefix, contextPath, getConfig, withSettingsGuard } from './settings.ts';
 import { fail, isObject, now, oneOf, prop, readJson, same, stamp, toList, writeJson, type Json } from './util.ts';
 import { assertDesignCanAdvance } from './approval.ts';
+import { readRecordVersion, recordVersionForWrite } from './recordVersion.ts';
 
 export const STAGES = [
   'tracked', 'awaiting-parent', 'new', 'awaiting-answers', 'answers-received', 'awaiting-approval', 'approved',
@@ -45,7 +46,9 @@ export function itemPath(id: number): string | null {
 export function getItem(id: number): Json {
   const path = itemPath(id);
   if (!path || !existsSync(join(path, 'state.json'))) fail('ASDF_ITEM_NOT_FOUND', String(id));
-  return readJson(join(path, 'state.json'));
+  const state = readJson(join(path, 'state.json'));
+  readRecordVersion(state, 'ASDF_ITEM_STATE_INVALID', `item ${id}`);
+  return state;
 }
 
 // Every tracked item, or those at one of the given stages.
@@ -61,6 +64,7 @@ export function getItems(stages: string[] = []): Json[] {
     const file = join(context, folder, 'state.json');
     if (!existsSync(file)) continue;
     const state = readJson(file);
+    readRecordVersion(state, 'ASDF_ITEM_STATE_INVALID', file);
     if (stages.length === 0 || oneOf(state.stage, stages)) items.push(state);
   }
   return items;
@@ -126,7 +130,7 @@ function createItem(input: NewItem): Json {
   // A Feature is never built itself, so it has no branch; its PBIs do.
   const branch = prefix && kind !== 'feature' ? `${prefix}/${id}-${slug}` : null;
   const state = {
-    schemaVersion: 1, id, org, project, kind, route: null, size: null, type,
+    schemaVersion: 2, id, org, project, kind, route: null, size: null, type,
     title, slug, stage: 'tracked', resumeStage: null, lastReason: null,
     ado: { parentId: input.parentId ?? null, hldId: null, hldOwned: false, reviewId: null, implIds: [], prId: null, pbis: [] },
     repo: { name: null, org: null, project: null, clonePath: null, worktreePath: null, branch },
@@ -147,7 +151,9 @@ function merge(target: Record<string, Json>, patch: Record<string, Json>): void 
 }
 
 function saveItem(id: number, state: Json): Json {
-  writeJson(join(itemPath(id)!, 'state.json'), state);
+  const file = join(itemPath(id)!, 'state.json');
+  state.schemaVersion = recordVersionForWrite(file, 'ASDF_ITEM_STATE_INVALID');
+  writeJson(file, state);
   return getItem(id);
 }
 

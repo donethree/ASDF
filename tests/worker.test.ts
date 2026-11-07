@@ -32,12 +32,36 @@ describe('persistent item runner', () => {
     };
     assert.equal(first.status, 'completed', `${JSON.stringify(first)}\n${diagnostics(first.runId)}`);
     assert.equal(first.toStage, 'awaiting-answers');
+    const firstRun = listRuns(42)[0];
+    assert.equal(firstRun.schemaVersion, 2);
+    assert.equal(firstRun.request.schemaVersion, 2);
+    assert.equal(JSON.parse(readFileSync(runPath(42, first.runId!, 'request.json'), 'utf8')).schemaVersion, 2);
+    assert.equal(JSON.parse(readFileSync(runPath(42, first.runId!, 'worker-result.json'), 'utf8')).schemaVersion, 2);
+    const bindingFile = sessionPath(42, 'binding.json');
+    const statusFile = sessionPath(42, 'status.json');
+    for (const file of [bindingFile, statusFile]) {
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), schemaVersion: 1 }));
+    }
+    const runFile = runPath(42, first.runId!, 'run.json');
+    const requestFile = runPath(42, first.runId!, 'request.json');
+    const historicalRequest = { ...firstRun.request, schemaVersion: 1 };
+    writeFileSync(requestFile, JSON.stringify(historicalRequest));
+    writeFileSync(runFile, JSON.stringify({ ...firstRun, schemaVersion: 1, request: historicalRequest }));
+    const historicalRunBytes = readFileSync(runFile, 'utf8');
+    const historicalRequestBytes = readFileSync(requestFile, 'utf8');
     setItemStage(42, 'answers-received');
     const second = await runWorker({ id: 42, passId: 'pass-b' }, fakeExecutable('worker'));
     assert.equal(second.status, 'completed', `${JSON.stringify(second)}\n${diagnostics(second.runId)}`);
     assert.equal(second.sessionId, first.sessionId);
     assert.notEqual(second.runId, first.runId);
     assert.equal(second.toStage, 'awaiting-approval');
+    assert.equal(readBinding(42)?.schemaVersion, 1);
+    assert.equal(JSON.parse(readFileSync(statusFile, 'utf8')).schemaVersion, 1);
+    assert.equal(readFileSync(runFile, 'utf8'), historicalRunBytes);
+    assert.equal(readFileSync(requestFile, 'utf8'), historicalRequestBytes);
+    const secondRun = listRuns(42).find(run => run.request.runId === second.runId)!;
+    assert.equal(secondRun.schemaVersion, 2);
+    assert.equal(secondRun.request.schemaVersion, 2);
     assert.equal(readWorkerClaim(42), null);
     const transcript = JSON.parse(readFileSync(sessionPath(42, 'transcript.md'), 'utf8'));
     assert.ok(transcript.args.includes('--resume'));
@@ -171,10 +195,18 @@ describe('persistent item runner', () => {
       const sessionId = readBinding(42)!.sessionId;
       child.kill('SIGKILL');
       await closed;
+      const runFile = runPath(42, runId, 'run.json');
+      const historical = JSON.parse(readFileSync(runFile, 'utf8'));
+      writeFileSync(runFile, JSON.stringify({ ...historical, schemaVersion: 1,
+        request: { ...historical.request, schemaVersion: 1 } }));
       assert.equal(getSessionStatus(42).error?.code, 'ASDF_SESSION_RECOVERY_REQUIRED');
       assert.match(getQueueReport().deferred[0].reason, /recovery/);
       assert.throws(() => recoverSession(42, runId, 'retry', 'stopped'), { code: 'ASDF_SESSION_RECOVERY_REQUIRED' });
       assert.equal(recoverSession(42, runId, 'retry', 'Operator verified the test process has no surviving descendants', true).sessionId, sessionId);
+      const recovered = listRuns(42).find(run => run.request.runId === runId)!;
+      assert.equal(recovered.schemaVersion, 1);
+      assert.equal(recovered.request.schemaVersion, 1);
+      assert.equal(recovered.termination, 'closed');
       assert.equal(readWorkerClaim(42), null);
       const next = await runWorker({ id: 42, passId: 'resume' }, fakeExecutable('worker'));
       assert.equal(next.sessionId, sessionId);

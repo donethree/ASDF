@@ -8,7 +8,7 @@ import { isLocked, lockItem } from '../scripts/lib/lock.ts';
 import { getQueueReport } from '../scripts/lib/queue.ts';
 import { isLiveReserved, readLiveWatch, validateLiveKey, writeLiveWatch, type LiveWatch } from '../scripts/lib/liveWatch.ts';
 import { writeWorkerClaim } from '../scripts/lib/workerLease.ts';
-import { enterLiveCheck } from '../scripts/lib/liveContinuation.ts';
+import { enterLiveCheck, prepareLiveWait } from '../scripts/lib/liveContinuation.ts';
 import { newContext } from './helpers.ts';
 
 const START = new Date('2026-10-23T18:00:00Z');
@@ -53,6 +53,27 @@ describe('live reservations', () => {
       writeFileSync(artifactPath(42, 'live-watch.json'), JSON.stringify({ ...watch, intervalSeconds }));
       assert.throws(() => readLiveWatch(42), { code: 'ASDF_LIVE_INVALID' });
     }
+  });
+
+  for (const schemaVersion of [1, 2]) {
+    it(`validates version ${schemaVersion} watches without weakening numeric identities`, () => {
+      const file = artifactPath(42, 'live-watch.json');
+      writeFileSync(file, JSON.stringify({ ...watch, schemaVersion }));
+      assert.equal(readLiveWatch(42)?.schemaVersion, schemaVersion);
+      writeLiveWatch(42, { ...watch, schemaVersion: schemaVersion === 1 ? 2 : 1, status: 'checking' });
+      assert.equal(readLiveWatch(42)?.schemaVersion, schemaVersion);
+      writeFileSync(file, JSON.stringify({ ...watch, schemaVersion, item: { ...watch.item, id: '42' } }));
+      assert.throws(() => readLiveWatch(42), { code: 'ASDF_LIVE_INVALID' });
+    });
+  }
+
+  it('refuses to replace an unknown-version watch', () => {
+    const file = artifactPath(42, 'live-watch.json');
+    writeFileSync(file, JSON.stringify({ ...watch, schemaVersion: 99 }));
+    const before = readFileSync(file, 'utf8');
+    assert.throws(() => prepareLiveWait(42, 'owner', randomUUID(), 42), { code: 'ASDF_LIVE_INVALID' });
+    assert.throws(() => writeLiveWatch(42, watch), { code: 'ASDF_LIVE_INVALID' });
+    assert.equal(readFileSync(file, 'utf8'), before);
   });
   it('does not use a stopped or working watch as a permanent idle claim', () => {
     assert.equal(isLiveReserved(watch, minute(14)), true);
