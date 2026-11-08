@@ -52,6 +52,10 @@ The actual terminal JSON must match the invocation's `responseContract`:
 StageReturn for domain work, ReviewReturn for a review-only station. A
 background acknowledgement is not a terminal result; unsupported completion
 capture remains unresolved. Run `controller reconcile` to consume the capture.
+For a known final reply with malformed JSON or required fields, reconcile
+retains the original text and reports its capture-sourced failed attempt.
+That failure is not review/check success or a not-applied effect; partial
+outputs and actual check runs remain intact.
 
 For task reviews, `controller review-prepare` with actual native capabilities
 supplies its own reviewer instructions, scope, range, outputs and both markers.
@@ -90,6 +94,12 @@ It is not a hidden CLI model launch or a permission grant.
   observe its real terminal result before any new dispatch.
 - `operationApplied:true`: the mutation committed. Read/reconcile owner state
   before any next action; retain the original error and result.
+- `error`/`blocked` with `retry`: present the failure and exact remedy. The
+  person's explicit retry uses `controller respond` with the emitted
+  question ID/target hash and a genuine response capture after this failed
+  attempt's boundary. This is retry, not technical/design approval. Explicit
+  conversation handoff remains possible; earlier or foreign messages cannot
+  authorize the retry.
 - `paused`, `blocked`, `done`, `error`: report the actual state and stop.
   Reviewed local delivery retains its branch; it is not a merge.
 

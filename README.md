@@ -544,6 +544,16 @@ contract still require genuine independent review evidence. Object and valid
 JSON-string task arguments are supported; background acknowledgements do not
 occupy terminal lanes.
 
+Adapter worker/review promises return final `HostReturn` results; an adapter
+that returns only a start must explicitly use `completion: "started"`.
+For a selected synchronous native task, the hook retains the original
+postToolUse payload and final text before interpreting its schema. Malformed
+prose, fenced JSON or missing fields remain unchanged in their capture.
+`controller reconcile` reports a sourced `terminal-return-failure`, not a
+passing stage/review/check or a false not-applied effect. Partial files,
+existing artifacts and actual check runs remain intact. Native task start
+envelopes are retained separately, never as final results.
+
 Use `controller select-session` to associate the explicitly selected subject
 with an actual user-prompt observation, or with the original
 `ASDF_NATIVE_SESSION_START` payload and the person's whole entry. SessionStart
@@ -560,6 +570,14 @@ not an initial, old or unrelated prompt paired with a new timestamp. Exact
 committed decisions replay, legacy held approvals remain valid, and explicit
 selection/handoff remains possible without a routine re-approval. Genuine
 provider approvals and PR votes retain their own source rules.
+
+A failed attempt has its own owner-recorded response boundary and exact
+`retry` target in the error/blocked directive. After addressing the failure,
+an explicit retry uses `controller respond` with that target and a genuine
+newly observed response in the selected conversation. It is not an extra
+technical/design approval. Old, foreign or earlier-attempt messages cannot
+authorize it; explicit conversation handoff and legacy retry sources retain
+their applicable paths.
 
 `controller reconcile` reuses actual captured results. Its `not-invoked` result
 names `controller recover-not-invoked` and the exact action; only original proof
@@ -828,6 +846,10 @@ Other report outcomes are `input-required` (a recorded question), `failed`
 (only an applicable gate), or an evidence-backed applicability `skip`.
 `effect-result` instead carries `effectId`, outcome confirmed/uncertain/not-applied,
 the actual `returnedId` or null, and a source file proof.
+`terminal-return-failure` carries `lane` (worker or the exact selected review
+lane) and the original controller-return `source`. Shared admission verifies
+the invocation, final delivery mode and malformed declared contract; a valid
+return, nonterminal acknowledgement or callback throw cannot use this event.
 `decide` accepts a `decision` event with approve/change/answer/retry/cancel/local/ado
 and its source proof. `observe` accepts an `observation` with its source proof.
 Pause input is `{schemaVersion:2,eventId,expectedRevision,reason,source}`.

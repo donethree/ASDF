@@ -266,6 +266,8 @@ it('repair A fix 1 malformed final review-only worker does not create passing re
   const state = assertMalformed(f, result, text, 'design-review');
   assert.equal(state.artifacts['design-review'], undefined);
   assert.equal(state.stages['design-review'].evidence.some(p => JSON.parse(readFileSync(p.path, 'utf8')).kind === 'review'), false);
+  const capture = observed(f.root, 'Retry the exact malformed review-only reply.');
+  assert.equal(ok(cli(f.root, 'controller', 'respond', responseInput(f, state, 'design-review', result.capture, capture))).directive.kind, 'run-stage');
 });
 
 it('repair A fix 1 malformed final separate task-review callback is captured after real tests and never redispatched', async () => {
@@ -300,8 +302,10 @@ it('repair A fix 1 native synchronous malformed final hook preserves the actual 
     { cwd: REPO, env: process.env, encoding: 'utf8', input: JSON.stringify(payload) }));
   assert.equal(hook.status, 0, hook.stderr);
   const result = ok(cli(f.root, 'controller', 'reconcile', { subject: f.subject }));
-  assertMalformed(f, result, text, 'intake');
+  const state = assertMalformed(f, result, text, 'intake');
   assert.deepEqual(JSON.parse(readFileSync(result.capture.path, 'utf8')).original.payload, payload);
+  const capture = observed(f.root, 'Retry the exact captured native final failure.');
+  assert.equal(ok(cli(f.root, 'controller', 'respond', responseInput(f, state, 'intake', result.capture, capture))).directive.kind, 'run-stage');
 });
 
 it('repair A fix 1 a native start acknowledgement remains nonterminal and cannot authorize a malformed-result failure', () => {
@@ -312,4 +316,66 @@ it('repair A fix 1 a native start acknowledgement remains nonterminal and cannot
   assert.equal(state.stages.intake.state, 'running');
   const dir = p.invocationFile.replace(/\\invocation\.json$/, '');
   assert.equal(existsSync(join(dir, 'worker.return.json')), false);
+});
+
+it('repair A fix 1 shared owner cannot relabel a genuinely valid final capture malformed', async () => {
+  const f = fixture(), p = controller.prepareController(f.subject, undefined, undefined, native);
+  const text = JSON.stringify(stageReturn(f, p.invocation));
+  const capture = controller.captureToolResult(nativePayload(f, p, text))!.proof;
+  const t = p.invocation.ticket;
+  const rejected = cli(f.root, 'engine', 'report', {
+    schemaVersion: 2, eventId: 'controlled-invalid-failure-label', subject: f.subject,
+    expectedRevision: loadWorkflow(resolveWork(f.work!.key)).snapshot.revision, graphHash: t.graphHash,
+    stageId: t.stageId, attemptId: t.attemptId, actionId: t.actionId,
+    kind: 'terminal-return-failure', source: capture, lane: 'worker',
+  });
+  assert.equal(rejected.value.error, 'ASDF_ENGINE_EVIDENCE');
+  assert.equal(loadWorkflow(resolveWork(f.work!.key)).snapshot.stages.intake.state, 'running');
+  const completed = await controller.reconcileController(f.subject);
+  assert.equal(completed.status, 'reported');
+  assert.equal(loadWorkflow(resolveWork(f.work!.key)).snapshot.stages.intake.state, 'completed');
+  assert.equal(JSON.parse(readFileSync(capture.path, 'utf8')).result.text, text);
+});
+
+it('repair A fix 1 an explicitly nonterminal adapter result stays uncertain without redispatch or retry authority', async () => {
+  const f = fixture();
+  let calls = 0;
+  const host = { executeInstructions: async () => {
+    calls++;
+    return { text: 'Actual adapter start, not its final result.', completion: 'started' as const };
+  } };
+  await assert.rejects(controller.runController(f.subject, host), { code: 'ASDF_CONTROLLER_CAPTURE' });
+  const state = loadWorkflow(resolveWork(f.work!.key)).snapshot;
+  assert.equal(state.stages.intake.state, 'running');
+  assert.equal(state.stages.intake.retryQuestion, undefined);
+  const reconciled = await controller.reconcileController(f.subject, host);
+  assert.equal(reconciled.status, 'wait');
+  assert.equal(calls, 1);
+});
+
+it('repair A fix 1 a malformed final cannot silently resume an explicitly paused workflow', async () => {
+  const f = fixture(), p = controller.prepareController(f.subject, undefined, undefined, native);
+  const prompt = observed(f.root, 'Pause this exact work while its worker finishes.');
+  const raw = JSON.parse(readFileSync(prompt.path, 'utf8'));
+  const request = proofFixture(f.work!.artifactRoot, 'actual-pause-request.json', {
+    schemaVersion: 2, kind: 'human-request', subject: f.subject, request: 'pause',
+    source: { kind: 'host-message', role: 'user', sessionId: raw.sessionId, messageId: raw.observerId,
+      messageIdSource: 'observer', capture: prompt, text: raw.payload.prompt, observedAt: raw.observedAt },
+  });
+  const pause = proofFixture(f.work!.artifactRoot, 'pause.json', { schemaVersion: 2, eventId: 'controlled-pause',
+    expectedRevision: loadWorkflow(resolveWork(f.work!.key)).snapshot.revision,
+    reason: 'Actual captured pause request', source: request });
+  const paused = runEngine(['pause', '-Work', f.work!.key, '-File', pause.path]);
+  assert.equal(paused.exitCode, 0, paused.output);
+  const text = 'A genuinely final malformed reply arriving after the pause.';
+  const capture = controller.captureToolResult(nativePayload(f, p, text))!.proof, t = p.invocation.ticket;
+  const rejected = cli(f.root, 'engine', 'report', { schemaVersion: 2, eventId: 'controlled-paused-final',
+    subject: f.subject, expectedRevision: loadWorkflow(resolveWork(f.work!.key)).snapshot.revision, graphHash: t.graphHash,
+    stageId: t.stageId, attemptId: t.attemptId, actionId: t.actionId,
+    kind: 'terminal-return-failure', source: capture, lane: 'worker' });
+  assert.equal(rejected.value.error, 'ASDF_ENGINE_TRANSITION');
+  assert.equal(loadWorkflow(resolveWork(f.work!.key)).snapshot.state, 'paused');
+  assert.equal(runEngine(['resume', '-Work', f.work!.key]).exitCode, 0);
+  const result = await controller.reconcileController(f.subject);
+  assertMalformed(f, result, text, 'intake');
 });

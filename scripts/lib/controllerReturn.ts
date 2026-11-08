@@ -25,7 +25,7 @@ export function nativeTaskReturn(lane: { native?: Invocation['native']; sessionI
   if (typeof args === 'string') {
     try { args = JSON.parse(args); } catch { fail('ASDF_CONTROLLER_CAPTURE', 'actual task argument JSON is invalid'); }
   }
-  if (args?.agent_type !== lane.native.agentType) fail('ASDF_CONTROLLER_CAPTURE', 'the actual native agent differs from the selected executor');
+  if (args?.agent_type !== lane.native.agentType) fail('ASDF_CONTROLLER_CAPTURE', `selected native worker ${lane.native.agentType} differs from actual agent ${args?.agent_type}`);
   const prompt = typeof args?.prompt === 'string' ? args.prompt : '';
   const marker = /^ASDF_INVOCATION=(\{[^\r\n]+\})$/m.exec(prompt);
   const capture = /^ASDF_RESULT_CAPTURE=(\{[^\r\n]+\})$/m.exec(prompt);

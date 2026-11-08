@@ -468,15 +468,6 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
       if (effect.status !== 'prepared') fail('ASDF_ENGINE_EFFECT', 'an observed or uncertain effect cannot be declared uninvoked');
       effect.status = 'not-applied'; effect.source = event.source;
     }
-  } else if (event.kind === 'terminal-return-failure') {
-    const a = admittedBinding(snapshot, event);
-    if (a.state !== 'running' || !admitted.terminalFailure) fail('ASDF_ENGINE_TRANSITION', 'only an admitted final malformed return can fail this running attempt');
-    a.evidence = [...a.evidence, ...admitted.terminalFailure.captures]
-      .filter((p, index, all) => all.findIndex(other => sameValue(p, other)) === index);
-    a.state = 'failed';
-    snapshot.error = { code: 'ASDF_ENGINE_MALFORMED_TERMINAL_RETURN', message: admitted.terminalFailure.reason };
-    snapshot.state = 'active'; snapshot.blocker = null;
-    recordFailedReply(snapshot, event.stageId, event.eventId);
   } else if (event.kind === 'start') {
     if (snapshot.state !== 'active') fail('ASDF_ENGINE_TRANSITION', 'start requires an active workflow');
     const directive = nextFromSnapshot(context, snapshot);
@@ -495,7 +486,15 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
   } else {
     const a = admittedBinding(snapshot, event);
     if (snapshot.state === 'paused') fail('ASDF_ENGINE_TRANSITION', 'resume paused work before applying results');
-    if (event.kind === 'effect-result') {
+    if (event.kind === 'terminal-return-failure') {
+      if (a.state !== 'running' || !admitted.terminalFailure) fail('ASDF_ENGINE_TRANSITION', 'only an admitted final malformed return can fail this running attempt');
+      a.evidence = [...a.evidence, ...admitted.terminalFailure.captures]
+        .filter((p, index, all) => all.findIndex(other => sameValue(p, other)) === index);
+      a.state = 'failed';
+      snapshot.error = { code: 'ASDF_ENGINE_MALFORMED_TERMINAL_RETURN', message: admitted.terminalFailure.reason };
+      snapshot.state = 'active'; snapshot.blocker = null;
+      recordFailedReply(snapshot, event.stageId, event.eventId);
+    } else if (event.kind === 'effect-result') {
       const e = snapshot.effects[event.effectId];
       if (!e || e.actionId !== event.actionId || e.attemptId !== event.attemptId || e.status === 'confirmed') fail('ASDF_ENGINE_EFFECT', 'effect is not the exact unresolved prepared operation');
       e.status = event.outcome; e.source = event.source; e.returnedId = event.returnedId;
