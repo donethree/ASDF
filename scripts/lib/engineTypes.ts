@@ -22,7 +22,10 @@ export type EnginePlan =
       selection: Selection | null; adoTarget: AdoCreationTarget | null; resolvedWork: string | null; canceled: boolean;
       intake?: import('./backlogIntake.ts').IntakeState; intakeRequired?: true };
 export interface DecisionTarget { hash: string; artifacts: FileProof[] }
-export interface Question { id: string; prompt: string; choices: string[]; target: DecisionTarget; answerSchema?: { kind: 'text' } }
+export interface Question {
+  id: string; prompt: string; choices: string[]; target: DecisionTarget; answerSchema?: { kind: 'text' };
+  nativeBoundary?: { sessionId: string; selectionId: string; boundaryId: string };
+}
 export interface StageAttempt {
   state: AttemptState; number: number; attemptId: string | null; actionId: string | null;
   inputs: ArtifactProof[]; outputs: ArtifactProof[]; evidence: FileProof[];
@@ -67,6 +70,7 @@ export interface WorkflowSnapshot {
   rules?: import('./rules.ts').RuleResolution;
   checkRuns?: Record<string, FileProof>;
   sensorDecisions?: Record<string, FileProof>;
+  nativeConversation?: { sessionId: string; selectionId: string; source: FileProof };
 }
 export interface ActionTicket {
   schemaVersion: 2; eventId: string; subject: Subject; expectedRevision: number; graphHash: string;
@@ -98,6 +102,9 @@ export interface EventBinding {
   stageId: string; attemptId: string; actionId: string;
 }
 export type EngineEvent =
+  | (EventBinding & { kind: 'native-conversation'; source: FileProof })
+  | (EventBinding & { kind: 'native-question'; questionId: string; targetHash: string })
+  | (EventBinding & { kind: 'dispatch-not-invoked'; source: FileProof })
   | (EventBinding & { kind: 'intake-preview'; source: FileProof })
   | (EventBinding & { kind: 'input-index'; source: FileProof })
   | (EventBinding & { kind: 'sensor-decision'; source: FileProof })
@@ -211,6 +218,9 @@ const BINDING = ['schemaVersion', 'eventId', 'subject', 'expectedRevision', 'gra
 export function parseEvent(value: unknown): EngineEvent {
   if (!isObject(value)) invalid('event must be an object');
   const extra: Record<string, string[]> = {
+    'native-conversation': ['source'],
+    'native-question': ['questionId', 'targetHash'],
+    'dispatch-not-invoked': ['source'],
     'intake-preview': ['source'],
     'input-index': ['source'],
     'sensor-decision': ['source'],
@@ -236,7 +246,10 @@ export function parseEvent(value: unknown): EngineEvent {
   if (v.schemaVersion !== 2) invalid('engine events require schemaVersion 2');
   string(v.eventId, 'event ID'); integer(v.expectedRevision, 'revision'); parseSubject(v.subject); digest(v.graphHash);
   for (const key of ['stageId', 'attemptId', 'actionId']) string(v[key], key);
-  if (v.kind === 'stage-result') {
+  if (v.kind === 'native-question') {
+    string(v.questionId, 'question ID'); digest(v.targetHash);
+  } else if (v.kind === 'native-conversation' || v.kind === 'dispatch-not-invoked') parseProof(v.source);
+  else if (v.kind === 'stage-result') {
     if (!['complete', 'ready-for-approval', 'input-required', 'failed', 'skip'].includes(v.outcome)) invalid('unknown stage outcome');
     proofs(v.outputs); proofs(v.evidence);
     if (v.sensorInputs !== undefined) {

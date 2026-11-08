@@ -14,7 +14,9 @@ import { independentNodeTests, newFolder, newRepoWithTwoCommits, git, proofFixtu
 import { newItem, itemPath } from '../scripts/lib/itemStore.ts';
 
 let sequence = 0;
+const NATIVE = { agents: ['general-purpose'], skills: [], instructionExecutor: 'general-purpose', terminal: 'synchronous' };
 function cli(root: string, args: string[], input?: unknown) {
+  if (args[0] === 'controller' && args[1] === 'prepare' && !args.includes('-Adapter')) input = { native: NATIVE, ...(input as object) };
   const file = input === undefined ? [] : ['-File', proofFixture(root, `input-${++sequence}.json`, input).path];
   const result = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'asdf.js'), ...args, ...file],
     { cwd: REPO, env: process.env, encoding: 'utf8' }));
@@ -51,6 +53,9 @@ function fixture(profile: 'feature' | 'bugfix' | 'refactor' | 'express', checkou
   const opened = cli(root, ['engine', 'open'], { eventId: `open-${++sequence}`, work: work.key,
     selection: { profile, options: { delivery, facts } } });
   assert.equal(opened.code, 0, JSON.stringify(opened));
+  const selected = cli(root, ['controller', 'select-session'], { subject: { kind: 'work', key: work.key },
+    observation: { sessionId: 'fixture-native', timestamp: Date.now(), cwd: repo, prompt: 'Continue this exact bounded ASDF work.' } });
+  assert.equal(selected.code, 0, JSON.stringify(selected));
   return { root, repo, base, work };
 }
 const ADAPTER = join(REPO, 'tests', 'fixtures', 'controller-host.ts');
@@ -137,7 +142,7 @@ it('documented postToolUse captures general-purpose returns without inventing na
   const result = JSON.stringify({ outcome: 'complete', outputs: [output], evidence: [], indexes: [] });
   const captured = cli(f.root, ['controller', 'capture-tool'], {
     sessionId: 'fixture-native', timestamp: Date.now(), cwd: f.repo, toolName: 'task',
-    toolArgs: { agent_type: 'general-purpose', prompt: `ASDF_RESULT_CAPTURE=${JSON.stringify({ subject: i.ticket.subject, actionId: i.ticket.actionId, lane: 'worker' })}\nRead the supplied current invocation.` },
+    toolArgs: { agent_type: 'general-purpose', prompt: `${p.json.captureMarker}\n${p.json.invocationMarker}\nRead the supplied current invocation.` },
     toolResult: { resultType: 'success', textResultForLlm: result },
   });
   assert.equal(captured.code, 0, JSON.stringify(captured));
@@ -390,6 +395,8 @@ it('the public response binds an actual Feature-container breakdown approval to 
       text: 'Break this container into independent child deliveries.', observedAt: new Date().toISOString() } });
   assert.equal(cli(root, ['engine', 'open'], { eventId: 'open-container', work: subject.key,
     selection: { profile: 'feature', options: { delivery: 'pr', facts: { breakdownRequired: { value: true, evidence: [fact.path] } } } } }).code, 0);
+  assert.equal(cli(root, ['controller', 'select-session'], { subject, observation: { sessionId: 'fixture-native',
+    timestamp: Date.now(), cwd: ctx.src, prompt: 'Work on this selected fixture container.' } }).code, 0);
   const issued = cli(root, ['engine', 'next', '-Work', subject.key]).json.ticket;
   const source = proofFixture(root, 'current-owner.json', providerSnapshotFixture(481,
     { workItem: { assignedToMe: true, stateCategory: 'InProgress' } }));
@@ -415,4 +422,44 @@ it('the public response binds an actual Feature-container breakdown approval to 
   assert.equal(decision.code, 0, JSON.stringify(decision));
   assert.equal(decision.json.directive.kind, 'wait');
   assert.equal(decision.json.directive.stageId, 'close-out');
+});
+
+it('repair A task review uses its own instruction runner and original response contract', async () => {
+  const f = fixture('express'), subject = { kind: 'work', key: f.work.key };
+  const executableHost = (await import('./fixtures/controller-host.ts')).default;
+  for (let n = 0; n < 5; n++) {
+    const d = cli(f.root, ['engine', 'next', '-Work', f.work.key]).json;
+    if (d.stageId === 'implementation') break;
+    const r = cli(f.root, ['controller', 'run', '-Adapter', ADAPTER], { subject, base: f.base });
+    assert.equal(r.code, 0, JSON.stringify(r));
+  }
+  proofFixture(f.root, 'harness.json', { schemaVersion: 2, id: 'team', extends: 'asdf', stageOverrides: {
+    implementation: { mode: 'replace', agent: 'team:implement', skills: ['asdf:executing-plans'] } } });
+  const s = JSON.parse(readFileSync(join(f.work.artifactRoot, 'workflow.json'), 'utf8')), selection = structuredClone(s.plan.selection);
+  selection.options.harness = { selection: 'harness.json', root: f.root };
+  selection.options.capabilities = { agents: { 'team:implement': { available: true } } };
+  assert.equal(cli(f.root, ['engine', 'compile'], { eventId: `task-review-plan-${++sequence}`, work: f.work.key,
+    expectedRevision: s.revision, selection }).code, 0);
+  const p = cli(f.root, ['controller', 'prepare'], { subject, base: f.base, native: { ...NATIVE, agents: ['team:implement'] } }).json;
+  // The domain fixture supplies real files; native transport is controlled input.
+  const returned = await executableHost.executeInstructions(p.invocation);
+  const worker = cli(f.root, ['controller', 'capture-tool'], { sessionId: 'fixture-native', timestamp: Date.now(), cwd: f.repo,
+    toolName: 'task', toolArgs: { agent_type: 'team:implement', prompt: `${p.captureMarker}\n${p.invocationMarker}` },
+    toolResult: { resultType: 'success', textResultForLlm: returned.text } });
+  assert.equal(worker.code, 0, JSON.stringify(worker));
+  const review = cli(f.root, ['controller', 'review-prepare'], { subject, native: NATIVE });
+  assert.equal(review.code, 0, JSON.stringify(review));
+  assert.equal(review.json.invocation.scope, 'task');
+  assert.equal(review.json.invocation.native.agentType, 'general-purpose');
+  assert.equal(review.json.invocation.base, f.base);
+  assert.ok(review.json.invocation.context.some((c: any) => c.kind === 'review-skill' && c.name === 'asdf:requesting-code-review'));
+  const payload = { sessionId: 'fixture-native', timestamp: Date.now(), cwd: f.repo, toolName: 'task',
+    toolArgs: { agent_type: 'team:implement', prompt: `${review.json.captureMarker}\n${review.json.invocationMarker}` },
+    toolResult: { resultType: 'success', textResultForLlm: JSON.stringify({ verdict: 'pass', findings: [], report: '# Actual task review\nNo unresolved fixture findings.\n' }) } };
+  assert.equal(cli(f.root, ['controller', 'capture-tool'], payload).code, 1);
+  const captured = cli(f.root, ['controller', 'capture-tool'], { ...payload, toolArgs: JSON.stringify({ ...payload.toolArgs, agent_type: 'general-purpose' }) });
+  assert.equal(captured.code, 0, JSON.stringify(captured));
+  const completed = cli(f.root, ['controller', 'reconcile'], { subject });
+  assert.equal(completed.code, 0, JSON.stringify(completed));
+  assert.equal(completed.json.directive.stageId, 'verification');
 });

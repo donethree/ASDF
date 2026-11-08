@@ -234,6 +234,8 @@ export interface AdmittedEvent {
   rules?: import('./rules.ts').RuleResolution;
   checkRun?: { runId: string; proof: FileProof };
   sensorDecision?: { id: string; proof: FileProof };
+  nativeConversation?: WorkflowSnapshot['nativeConversation'];
+  nativeBoundary?: NonNullable<import('./engineTypes.ts').Question['nativeBoundary']>;
 }
 function reviseDesign(snapshot: WorkflowSnapshot): void {
   const design = stagesOf(snapshot.plan).find(s => s.id === 'hld-synthesis') ?? stagesOf(snapshot.plan).find(s => s.id === 'breakdown');
@@ -421,6 +423,23 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     }
     if (admitted.legacyProjection?.stage === 'paused') {
       snapshot.resumeState = snapshot.state === 'waiting' ? 'waiting' : 'active'; snapshot.state = 'paused'; snapshot.pauseReason = 'Current assignment does not permit execution.';
+    }
+  } else if (event.kind === 'native-conversation') {
+    if (!admitted.nativeConversation) fail('ASDF_ENGINE_ADMISSION', 'selected conversation needs its actual observation');
+    snapshot.nativeConversation = admitted.nativeConversation;
+    for (const a of Object.values(snapshot.stages)) if (a.question) delete a.question.nativeBoundary;
+  } else if (event.kind === 'native-question') {
+    const a = admittedBinding(snapshot, event);
+    if (!a.question || !admitted.nativeBoundary) fail('ASDF_ENGINE_ADMISSION', 'question presentation needs an admitted boundary');
+    a.question.nativeBoundary = admitted.nativeBoundary;
+  } else if (event.kind === 'dispatch-not-invoked') {
+    const a = admittedBinding(snapshot, event);
+    if (a.state !== 'running') fail('ASDF_ENGINE_TRANSITION', 'only this uninvoked running attempt can be recovered');
+    a.evidence.push(event.source);
+    a.state = 'revising'; snapshot.state = 'active'; snapshot.error = null; snapshot.blocker = null;
+    for (const effect of Object.values(snapshot.effects)) if (effect.actionId === event.actionId) {
+      if (effect.status !== 'prepared') fail('ASDF_ENGINE_EFFECT', 'an observed or uncertain effect cannot be declared uninvoked');
+      effect.status = 'not-applied'; effect.source = event.source;
     }
   } else if (event.kind === 'start') {
     if (snapshot.state !== 'active') fail('ASDF_ENGINE_TRANSITION', 'start requires an active workflow');

@@ -14,6 +14,11 @@ export default {
       recordWorkCheckout(resolveWork(d.context.key), d.context.repository.workspacePath, 'Actual selected fixture source checkout');
       runBaseline(resolveWork(d.context.key), '', 'npm test', 'npm run typecheck');
     }
+    if (['design-review', 'self-review'].includes(d.stageId)) {
+      for (const proof of d.inputs) readFileSync(proof.path);
+      return { text: JSON.stringify({ verdict: 'pass', findings: [],
+        report: '# Controlled selected review\nNo unresolved findings in these exact fixture inputs.\n' }) };
+    }
     const sections: Record<string, string> = {
       scope: '## Scope\nReturn the bounded answer.\n## Acceptance criteria\nR-answer: Answer remains 42.\n',
       hld: '## Intent\nBounded answer.\n## Requirements\nR-answer.\n## Design\nKeep the answer.\n## Compatibility\nExisting callers.\n## Verification\nActual acceptance test.\n',

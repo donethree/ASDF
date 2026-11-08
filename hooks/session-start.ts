@@ -8,13 +8,19 @@ const root = process.env.ASDF_PLUGIN_ROOT || dirname(dirname(fileURLToPath(impor
 const SETUP_COMMAND = `node "${join(root, 'asdf.js')}" --init`;
 const NOT_INITIALIZED = `ASDF is not initialized. Run ${SETUP_COMMAND} manually before any ASDF work.`;
 
-async function captureInput(): Promise<string | null> {
+async function captureInput(): Promise<{ capture: string | null; observation: unknown } | null> {
   if (process.stdin.isTTY) return null;
   try {
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
+    const payload = JSON.parse(input);
+    const { selectedConversation, sessionStartPayload } = await import('../scripts/lib/engineNativeChat.ts');
+    const { getSettings } = await import('../scripts/lib/settings.ts');
+    if (!getSettings()) return null;
+    sessionStartPayload(payload);
+    if (!selectedConversation(payload.sessionId ?? payload.session_id)) return { capture: null, observation: payload };
     const { captureSessionStart } = await import('../scripts/lib/controller.ts');
-    return captureSessionStart(JSON.parse(input)).proof.path;
+    return { capture: captureSessionStart(payload).proof.path, observation: payload };
   } catch {
     return null;
   }
@@ -48,7 +54,8 @@ const lines = [
   `ASDF CLI: node "${join(root, 'scripts', 'asdf.ts')}" <command> (compatibility only)`,
   `ASDF setup: ${SETUP_COMMAND} (run manually in a terminal, not as a skill)`,
   await contextLine(),
-  ...(nativeCapture ? [`ASDF native sessionStart capture: ${nativeCapture} (bind only the explicitly selected work)`] : []),
+  ...(nativeCapture ? [`ASDF_NATIVE_SESSION_START=${JSON.stringify(nativeCapture.observation)}`] : []),
+  ...(nativeCapture?.capture ? [`ASDF native sessionStart capture: ${nativeCapture.capture} (bind only the explicitly selected work)`] : []),
   '',
   bootstrap(),
 ];

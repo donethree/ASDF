@@ -1,0 +1,344 @@
+// Repair A exercises actual admission, selected native captures and hook processes.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { it } from 'node:test';
+import * as controller from '../scripts/lib/controller.ts';
+import { applyEngineEvent, loadWorkflow, runEngine } from '../scripts/lib/engine.ts';
+import { graphHash } from '../scripts/lib/engineTransitions.ts';
+import { fingerprint } from '../scripts/lib/engineEvidence.ts';
+import { setSettings } from '../scripts/lib/settings.ts';
+import { setLocalConfig } from '../scripts/lib/localConfig.ts';
+import { createLocalWork, resolveWork } from '../scripts/lib/work.ts';
+import { independentNodeTests, newFolder, proofFixture, REPO } from './helpers.ts';
+import adapter from './fixtures/controller-host.ts';
+
+let sequence = 0;
+const native = { agents: ['general-purpose'], skills: [], instructionExecutor: 'general-purpose', terminal: 'synchronous' };
+function fixture(profile: 'express' | 'feature' = 'express') {
+  const root = newFolder('repair-a');
+  process.env.ASDF_SETTINGS = join(root, 'settings.json');
+  process.env.COPILOT_HOME = join(root, 'copilot-home');
+  setSettings(join(root, 'context'));
+  setLocalConfig({ schemaVersion: 2, userName: 'jdoe', workspaces: [] });
+  const work = createLocalWork({ title: 'Bounded repair fixture', profile });
+  const subject = { kind: 'work' as const, key: work.key };
+  const facts = Object.fromEntries(Object.entries({
+    breakdownRequired: false, contractAffected: false, nfrAffected: false,
+    outcomeClear: true, acceptanceClear: true, smallIndependent: true, crossRepository: false,
+    contractDesignRequired: false, migrationRequired: false, newDependency: false,
+    nfrDecisionRequired: false, securityDesignRequired: false, repositoryUnderstood: true,
+    verificationUnderstood: true, sourceOfTruthUnderstood: true, governingDesignRequired: false, implementationRequested: true,
+  }).map(([fact, value]) => [fact, { value, evidence: [proofFixture(work.artifactRoot, `fact-${fact}.json`, {
+    schemaVersion: 2, kind: 'fact', workKey: work.key, fact, value,
+    source: { kind: 'host-message', role: 'user', sessionId: 'legacy-fixture', messageId: fact,
+      text: 'Implement the bounded fixture.', observedAt: new Date().toISOString() },
+  }).path] }]));
+  command(root, 'engine', 'open', { eventId: `open-${++sequence}`, work: work.key,
+    selection: { profile, options: { delivery: 'local', facts } } });
+  return { root, work, subject };
+}
+function command(root: string, group: string, operation: string, input: unknown) {
+  const file = proofFixture(root, `command-${++sequence}.json`, input);
+  const r = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'asdf.js'), group, operation, '-File', file.path],
+    { cwd: REPO, env: process.env, encoding: 'utf8' }));
+  const value = JSON.parse(r.stdout || '{}');
+  assert.equal(r.status, 0, JSON.stringify({ value, stderr: r.stderr }));
+  return value;
+}
+function selected(f: ReturnType<typeof fixture>, sessionId = 'repair-session') {
+  // The explicit controller selection carries an actual controlled hook payload.
+  return command(f.root, 'controller', 'select-session', { subject: f.subject, observation: {
+    sessionId, timestamp: 0, cwd: f.root, prompt: 'Start this bounded ASDF work.',
+  } });
+}
+function prepared(f: ReturnType<typeof fixture>) {
+  return (controller.prepareController as any)(f.subject, undefined, adapter, native);
+}
+function taskPayload(f: ReturnType<typeof fixture>, p: any, args: unknown, result: unknown) {
+  return { sessionId: 'repair-session', timestamp: Date.now(), cwd: f.root, toolName: 'task',
+    toolArgs: args, toolResult: { resultType: 'success', textResultForLlm: JSON.stringify(result) } };
+}
+function argsFor(p: any) {
+  return { agent_type: 'general-purpose', prompt: `${p.captureMarker}\n${p.invocationMarker}\nRead every selected context from the exact invocation.` };
+}
+function terminal(f: ReturnType<typeof fixture>) {
+  return { outcome: 'complete', outputs: [proofFixture(f.work.artifactRoot, 'request.json',
+    { schemaVersion: 2, kind: 'scoped-request', scope: 'Only the bounded fixture.' })], evidence: [], indexes: [] };
+}
+
+it('repair A missing executor refuses before any started action', async () => {
+  const f = fixture();
+  await assert.rejects(controller.runController(f.subject), { code: 'ASDF_CONTROLLER_CAPABILITY' });
+  const s = loadWorkflow(resolveWork(f.work.key)).snapshot;
+  assert.equal(s.stages.intake.state, 'pending');
+  assert.equal(s.stages.intake.number, 0);
+  assert.deepEqual(s.effects, {});
+});
+
+it('repair A known not-invoked recovery admits a new attempt but callback uncertainty cannot use it', async () => {
+  const f = fixture();
+  const p = (controller.prepareController as any)(f.subject, undefined, adapter);
+  assert.equal(p.status, 'prepared');
+  const recovered = command(f.root, 'controller', 'recover-not-invoked', { subject: f.subject, actionId: p.invocation.ticket.actionId });
+  assert.equal(recovered.directive.kind, 'run-stage');
+  assert.notEqual(recovered.directive.ticket.actionId, p.invocation.ticket.actionId);
+  const replay = command(f.root, 'controller', 'recover-not-invoked', { subject: f.subject, actionId: p.invocation.ticket.actionId });
+  assert.equal(replay.mutation.transitionId, recovered.mutation.transitionId);
+  await assert.rejects(controller.runController(f.subject, { executeInstructions: async () => { throw new Error('callback may have acted'); } }),
+    /callback may have acted/);
+  const s = loadWorkflow(resolveWork(f.work.key)).snapshot;
+  const source = proofFixture(f.root, 'uncertain-recovery.json', { subject: f.subject, actionId: s.stages.intake.actionId });
+  const r = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'asdf.js'), 'controller', 'recover-not-invoked', '-File', source.path],
+    { cwd: REPO, env: process.env, encoding: 'utf8' }));
+  assert.equal(r.status, 1);
+  assert.equal(JSON.parse(r.stdout).error, 'ASDF_CONTROLLER_INVOCATION_UNCERTAIN');
+  assert.equal(loadWorkflow(resolveWork(f.work.key)).snapshot.stages.intake.state, 'running');
+});
+
+it('repair A JSON-string task args retain their original payload and terminal result', () => {
+  const f = fixture(), p = prepared(f), payload = taskPayload(f, p, JSON.stringify(argsFor(p)), terminal(f));
+  const captured = controller.captureToolResult(payload)!;
+  assert.ok(captured, 'JSON-string arguments must be captured');
+  const raw = JSON.parse(readFileSync(captured.proof.path, 'utf8'));
+  assert.deepEqual(raw.original.payload, payload);
+  assert.equal(raw.result.nativeRunId, undefined);
+  assert.equal(raw.result.nativeMessageId, undefined);
+});
+
+it('repair A background acknowledgement never occupies the terminal lane', () => {
+  const f = fixture(), p = prepared(f);
+  assert.throws(() => controller.captureToolResult(taskPayload(f, p, argsFor(p), { agent_id: 'actual-start-ack', status: 'running' })),
+    /terminal|synchronous|acknowledgement/i);
+  const captured = controller.captureToolResult(taskPayload(f, p, argsFor(p), terminal(f)))!;
+  assert.equal(JSON.parse(readFileSync(captured.proof.path, 'utf8')).result.text.includes('"complete"'), true);
+});
+
+it('repair A native named worker cannot be replaced by a generic executor', () => {
+  const f = fixture();
+  proofFixture(f.root, 'harness.json', { schemaVersion: 2, id: 'team', extends: 'asdf', stageOverrides: {
+    intake: { mode: 'replace', agent: 'team:intake', skills: ['team:intake-skill'] } } });
+  proofFixture(f.root, 'named-skill.md', '# Exact named intake skill\nOnly the bounded selected intake.\n');
+  const s = loadWorkflow(f.work).snapshot;
+  assert.equal(s.plan.mode, 'profile');
+  const selection = structuredClone((s.plan as any).selection);
+  selection.options.harness = { selection: 'harness.json', root: f.root };
+  selection.options.capabilities = { agents: { 'team:intake': { available: true } },
+    skills: { 'team:intake-skill': { available: true, path: 'named-skill.md', root: f.root } } };
+  command(f.root, 'engine', 'compile', { eventId: `replace-${++sequence}`, work: f.work.key, expectedRevision: s.revision, selection });
+  const p = command(f.root, 'controller', 'prepare', { subject: f.subject, native: { ...native, agents: ['team:intake'] } });
+  assert.throws(() => controller.captureToolResult(taskPayload(f, p, argsFor(p), terminal(f))), /team:intake/);
+  const captured = controller.captureToolResult(taskPayload(f, p, { ...argsFor(p), agent_type: 'team:intake' }, terminal(f)));
+  assert.ok(captured);
+});
+
+it('repair A instruction executor must carry the exact selected invocation context', () => {
+  const f = fixture(), p = prepared(f);
+  assert.throws(() => controller.captureToolResult(taskPayload(f, p, { agent_type: 'general-purpose', prompt: p.captureMarker }, terminal(f))),
+    /invocation|context/i);
+  assert.ok(controller.captureToolResult(taskPayload(f, p, argsFor(p), terminal(f))));
+});
+
+it('repair A actual declared review-stage return completes once through the public controller', async () => {
+  const f = fixture('feature');
+  for (let n = 0; n < 6; n++) {
+    const next = JSON.parse(runEngine(['next', '-Work', f.work.key]).output);
+    if (next.stageId === 'design-review') break;
+    const r = await controller.runController(f.subject, { executeInstructions: async i => ({ text: JSON.stringify({
+      outcome: 'complete', evidence: [], indexes: [],
+      outputs: i.directive.outputs.map(o => proofFixture(f.work.artifactRoot, o.relativePath,
+        o.id === 'request' ? { schemaVersion: 2, scope: 'Bounded design fixture.' }
+          : `# ${o.id}\n## Scope\nBounded fixture.\n## Requirements\nR-fixture.\n## Design\nBounded.\n## Verification\nReview the design.\n`)),
+    }) }) });
+    assert.equal(r.status, 'reported');
+  }
+  const before = loadWorkflow(resolveWork(f.work.key)).snapshot;
+  assert.equal(before.stages['design-review'].state, 'pending');
+  const p = prepared(f);
+  const original = { verdict: 'pass', findings: [], report: '# Actual selected design review\nNo unresolved findings in these inputs.\n' };
+  const captured = controller.captureToolResult(taskPayload(f, p, argsFor(p), original))!;
+  const result = command(f.root, 'controller', 'reconcile', { subject: f.subject });
+  assert.equal(result.status, 'reported');
+  assert.equal(p.invocation.responseContract.kind, 'review');
+  assert.equal(result.directive.stageId, 'design-approval');
+  const s = loadWorkflow(resolveWork(f.work.key)).snapshot, evidence = s.stages['design-review'].evidence;
+  const receipt = evidence.map(p => JSON.parse(readFileSync(p.path, 'utf8'))).find(r => r.kind === 'review');
+  assert.ok(receipt);
+  assert.equal(receipt.source.capture.path.includes('review-design-0'), true);
+  assert.equal(readFileSync(s.artifacts['design-review'].path, 'utf8'), original.report);
+  assert.equal(JSON.parse(readFileSync(captured.proof.path, 'utf8')).result.text, JSON.stringify(original));
+  assert.equal(s.stages['design-review'].number, 1);
+});
+
+function question(f: ReturnType<typeof fixture>) {
+  const p = prepared(f), t = p.invocation.ticket;
+  applyEngineEvent(resolveWork(f.work.key), { schemaVersion: 2, eventId: `question-${++sequence}`, subject: f.subject,
+    expectedRevision: t.expectedRevision, graphHash: t.graphHash, stageId: t.stageId, attemptId: t.attemptId,
+    actionId: t.actionId, kind: 'stage-result', outcome: 'input-required', outputs: [], evidence: [],
+    question: { id: `q-${sequence}`, prompt: 'Choose the fixture output.', choices: ['A', 'B'],
+      target: { hash: 'a'.repeat(64), artifacts: [] } } });
+  // Presenting the current question in an already selected conversation does not start work again.
+  return command(f.root, 'controller', 'prepare', { subject: f.subject, native });
+}
+function prompt(f: ReturnType<typeof fixture>, sessionId: string, timestamp = Date.now()) {
+  return controller.captureUserPrompt({ sessionId, timestamp, cwd: f.root, prompt: 'Use A for this exact question.' });
+}
+function respond(f: ReturnType<typeof fixture>, capture: any) {
+  const s = loadWorkflow(resolveWork(f.work.key)).snapshot, a = s.stages.intake;
+  return controller.respondController({ subject: f.subject, questionId: a.question!.id, targetHash: a.question!.target.hash,
+    decision: 'answer', answer: 'A', capture: capture.proof });
+}
+
+it('repair A shared decision owner rejects a pre-question prompt despite a future caller timestamp', () => {
+  const f = fixture();
+  selected(f);
+  const initial = prompt(f, 'repair-session', Date.now() + 86400000)!;
+  question(f);
+  assert.throws(() => respond(f, initial), { code: 'ASDF_ENGINE_HUMAN_SOURCE' });
+  const s = loadWorkflow(resolveWork(f.work.key)).snapshot, a = s.stages.intake;
+  const raw = JSON.parse(readFileSync(initial.proof.path, 'utf8'));
+  const source = proofFixture(f.work.artifactRoot, 'copied-initial.json', raw);
+  const decision = proofFixture(f.work.artifactRoot, 'direct-decision.json', { schemaVersion: 2, kind: 'human-decision',
+    subject: f.subject, questionId: a.question!.id, targetHash: a.question!.target.hash, decision: 'answer', answer: 'A',
+    source: { kind: 'host-message', role: 'user', sessionId: raw.sessionId, messageId: raw.observerId,
+      messageIdSource: 'observer', text: raw.payload.prompt, observedAt: raw.observedAt, capture: source } });
+  assert.throws(() => applyEngineEvent(resolveWork(f.work.key), { schemaVersion: 2, eventId: 'direct-stale-answer',
+    subject: f.subject, expectedRevision: s.revision, graphHash: graphHash(s.plan), stageId: 'intake',
+    attemptId: a.attemptId!, actionId: a.actionId!, kind: 'decision', decision: 'answer', source: decision }),
+  { code: 'ASDF_ENGINE_HUMAN_SOURCE' });
+});
+
+it('repair A fresh response replay and explicit conversation handoff preserve question authority', () => {
+  const f = fixture();
+  selected(f);
+  question(f);
+  assert.equal(prompt(f, 'unrelated-session'), null);
+  const old = prompt(f, 'repair-session')!;
+  selected(f, 'handoff-session');
+  assert.throws(() => respond(f, old), { code: 'ASDF_ENGINE_HUMAN_SOURCE' });
+  const fresh = prompt(f, 'handoff-session', 0)!;
+  const first = respond(f, fresh);
+  const replay = respond(f, fresh);
+  assert.equal(replay.mutation.transitionId, first.mutation.transitionId);
+  assert.equal(loadWorkflow(resolveWork(f.work.key)).snapshot.stages.intake.answers.length, 1);
+});
+
+it('repair A uninitialized and unrelated prompt hooks no-op without durable archives', () => {
+  const f = fixture();
+  const hook = join(REPO, 'hooks', 'user-prompt.ts'), payload = JSON.stringify({ sessionId: 'unrelated', timestamp: 0, cwd: f.root, prompt: 'Unrelated chat.' });
+  const run = () => independentNodeTests(() => spawnSync(process.execPath, [hook], { cwd: REPO, env: process.env, input: payload, encoding: 'utf8' }));
+  let r = run();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  assert.equal(existsSync(join(f.root, 'context', 'host-captures')), false);
+  process.env.ASDF_SETTINGS = join(f.root, 'not-initialized.json');
+  r = run();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  assert.equal(existsSync(process.env.ASDF_SETTINGS), false);
+});
+
+it('repair A explicit selection promotes the original first entry without archiving another conversation', () => {
+  const f = fixture();
+  selected(f);
+  const result = command(f.root, 'controller', 'user-captures', { sessionId: 'repair-session' });
+  assert.equal(result.length, 1);
+  assert.equal(result[0].text, 'Start this bounded ASDF work.');
+  assert.equal(prompt(f, 'unrelated'), null);
+  const root = join(f.work.artifactRoot, 'evidence', 'native-prompts');
+  assert.equal(readdirSync(root).filter(n => n.endsWith('.json')).length, 1);
+});
+
+it('repair A emitted worker question captures a fresh hook response without another prepare or approval', async () => {
+  const f = fixture();
+  selected(f);
+  const result = await controller.runController(f.subject, { executeInstructions: async () => ({ text: JSON.stringify({
+    outcome: 'input-required', outputs: [], evidence: [], indexes: [],
+    question: { id: 'actual-worker-question', prompt: 'Choose A or B.', choices: ['A', 'B'],
+      target: { hash: 'b'.repeat(64), artifacts: [] } },
+  }) }) });
+  assert.equal(result.directive.kind, 'wait');
+  const payload = JSON.stringify({ sessionId: 'repair-session', timestamp: Date.now(), cwd: f.root, prompt: 'Use A.' });
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'user-prompt.ts')],
+    { cwd: REPO, env: process.env, input: payload, encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+  const captures = controller.userCaptures('repair-session');
+  const fresh = captures.find(c => c.text === 'Use A.')!;
+  assert.ok(fresh);
+  assert.equal(respond(f, fresh).directive.stageId, 'intake');
+  assert.equal(loadWorkflow(resolveWork(f.work.key)).snapshot.stages.intake.answers.length, 1);
+});
+
+it('repair A provenance-field omission cannot turn a captured stale native prompt into a legacy answer', () => {
+  const f = fixture();
+  selected(f);
+  const initial = prompt(f, 'repair-session')!;
+  question(f);
+  const s = loadWorkflow(resolveWork(f.work.key)).snapshot, a = s.stages.intake;
+  const raw = JSON.parse(readFileSync(initial.proof.path, 'utf8'));
+  const capture = proofFixture(f.work.artifactRoot, 'omitted-provenance-original.json', raw);
+  const source = proofFixture(f.work.artifactRoot, 'omitted-provenance-decision.json', {
+    schemaVersion: 2, kind: 'human-decision', subject: f.subject, questionId: a.question!.id,
+    targetHash: a.question!.target.hash, decision: 'answer', answer: 'A',
+    source: { kind: 'host-message', role: 'user', sessionId: raw.sessionId, messageId: raw.observerId,
+      text: raw.payload.prompt, observedAt: raw.observedAt, capture },
+  });
+  assert.throws(() => applyEngineEvent(resolveWork(f.work.key), { schemaVersion: 2, eventId: 'omitted-provenance',
+    subject: f.subject, expectedRevision: s.revision, graphHash: graphHash(s.plan), stageId: 'intake',
+    attemptId: a.attemptId!, actionId: a.actionId!, kind: 'decision', decision: 'answer', source }),
+  { code: 'ASDF_ENGINE_HUMAN_SOURCE' });
+});
+
+it('repair A native terminal observation must match the invoking conversation', () => {
+  const f = fixture();
+  selected(f);
+  const p = prepared(f);
+  assert.throws(() => controller.captureToolResult({ ...taskPayload(f, p, argsFor(p), terminal(f)), sessionId: 'other-conversation' }),
+    /conversation|session/i);
+});
+
+it('repair A a missing selected host skill leaves the exact stage pending', async () => {
+  const f = fixture();
+  proofFixture(f.root, 'harness.json', { schemaVersion: 2, id: 'team', extends: 'asdf', stageOverrides: {
+    intake: { mode: 'replace', agent: 'team:intake', skills: ['team:host-skill'] } } });
+  const s = loadWorkflow(f.work).snapshot, selection = structuredClone((s.plan as any).selection);
+  selection.options.harness = { selection: 'harness.json', root: f.root };
+  selection.options.capabilities = { agents: { 'team:intake': { available: true } }, skills: { 'team:host-skill': { available: true } } };
+  command(f.root, 'engine', 'compile', { eventId: 'host-skill-plan', work: f.work.key, expectedRevision: s.revision, selection });
+  await assert.rejects(controller.runController(f.subject, { workers: { 'team:intake': async () => { throw new Error('must not run'); } } }),
+    /team:host-skill/);
+  assert.equal(loadWorkflow(resolveWork(f.work.key)).snapshot.stages.intake.state, 'pending');
+});
+
+it('repair A replaying the same host observation after a question cannot manufacture a fresh response', () => {
+  const f = fixture();
+  const first = selected(f);
+  const raw = JSON.parse(readFileSync(first.capture.path, 'utf8'));
+  question(f);
+  const repeated = controller.captureUserPrompt(raw.payload)!;
+  assert.equal(repeated.proof.sha256, first.capture.sha256);
+  assert.throws(() => respond(f, repeated), { code: 'ASDF_ENGINE_HUMAN_SOURCE' });
+});
+
+it('repair A sessionStart supplies non-durable native context for first plain entry selection', () => {
+  const f = fixture();
+  const sessionStart = { sessionId: 'first-entry-session', timestamp: Date.now(), cwd: f.root, source: 'new' };
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'session-start.ts')],
+    { cwd: REPO, env: process.env, input: JSON.stringify(sessionStart), encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+  assert.ok(JSON.parse(hook.stdout).additionalContext.includes(JSON.stringify(sessionStart)));
+  assert.equal(existsSync(join(f.root, 'context', 'host-captures')), false);
+  const entry = 'Please use ASDF to design this bounded change locally.';
+  const selected = command(f.root, 'controller', 'select-session', { subject: f.subject, sessionStart, entry });
+  const raw = JSON.parse(readFileSync(selected.capture.path, 'utf8'));
+  assert.equal(raw.kind, 'native-selection-entry');
+  assert.deepEqual(raw.sessionStart, sessionStart);
+  assert.equal(raw.entry, entry);
+  const captures = controller.userCaptures('first-entry-session');
+  assert.equal(captures[0].text, entry);
+  assert.equal(captures[0].kind, 'native-selection-entry');
+  assert.throws(() => controller.respondController({ subject: f.subject, questionId: 'not-a-question',
+    targetHash: 'c'.repeat(64), decision: 'approve', answer: 'approve', capture: selected.capture }),
+  { code: 'ASDF_CONTROLLER_CAPTURE' });
+});

@@ -35,6 +35,7 @@ import { loadWorkflow, applyEngineEvent } from './engine.ts';
 import { captureAdapterSource, adapterEvent } from './engineAdapters.ts';
 import { readSnapshot, readTransition, transitions } from './engineStore.ts';
 import { creationPreview, existingPreview, intakeRoots, parseProcess, validateItemObservation, parseItem, type IntakeState } from './backlogIntake.ts';
+import { admitNativeConversation, admitNativeResponse } from './engineNativeChat.ts';
 
 // Only a real in-process execution supplies this admission capability. The
 // committed journal makes its exact receipt reusable across later processes.
@@ -339,6 +340,19 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     fail('ASDF_ENGINE_INPUT_STALE', 'adopt the exact changed artifact revision before completing/approving this action');
   }
   if (event.kind === 'plan-revision' || event.kind === 'resume' || event.kind === 'feedback-reconcile') return admitted;
+  if (event.kind === 'native-conversation' || event.kind === 'native-question') {
+    return { ...admitted, ...admitNativeConversation(location, snapshot, event, p => proofValue(location, p)) };
+  }
+  if (event.kind === 'dispatch-not-invoked') {
+    const path = enginePath(location, 'engine', 'controller', hashContent(event.actionId), 'dispatch.json');
+    const observed = proofValue(location, event.source) as any;
+    if (verifyProof(location, event.source) !== path || observed.schemaVersion !== 2 || observed.kind !== 'controller-dispatch'
+      || observed.state !== 'not-invoked' || !sameValue(observed.subject, snapshot.subject)
+      || observed.actionId !== event.actionId || observed.attemptId !== event.attemptId || observed.stageId !== event.stageId) {
+      fail('ASDF_CONTROLLER_INVOCATION_UNCERTAIN', 'only the original provably not-invoked controller observation can recover this attempt');
+    }
+    return admitted;
+  }
   const work = location.work, ticket = event.kind === 'start' ? event.ticket : ticketFromEvent(snapshot, event);
   if (work) {
     if (work.repository?.checkout && ['start', 'stage-result', 'effect-result', 'decision', 'observation', 'design-operation', 'work-relation', 'blocker-result'].includes(event.kind)) admitted.execution = verifyExecution(work, false);
@@ -661,6 +675,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     if (v.schemaVersion !== 2 || v.kind !== 'human-decision' || !sameValue(v.subject, snapshot.subject) || v.decision !== event.decision) fail('ASDF_ENGINE_HUMAN_SOURCE', 'decision needs an actual matching human source observation');
     const s = source(v.source, 'user');
     const a = snapshot.stages[event.stageId];
+    admitNativeResponse(location, snapshot, event.stageId, s, p => proofValue(location, p));
     if (event.decision !== 'retry' && (!a?.question || v.questionId !== a.question.id || v.targetHash !== a.question.target.hash)) fail('ASDF_ENGINE_TARGET_CHANGED', 'the answer is not for the current recorded question/content');
     if (a?.state === 'awaiting-input' && event.decision === 'approve') fail('ASDF_ENGINE_APPROVAL_REQUIRED', 'use an information answer, not a nonexistent technical-stage approval');
     if (a?.question) for (const p of a.question.target.artifacts) verifyArtifact(location, snapshot, p);

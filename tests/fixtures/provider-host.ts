@@ -1,6 +1,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicJson } from '../../scripts/lib/localState.ts';
+import type { McpCapability } from '../../scripts/lib/providerBridge.ts';
 const scope = { org: 'contoso', project: 'Storage', scope: { kind: 'project', areaPaths: [] } };
 const connection = { id: 'arbitrary-actual-connection', org: 'contoso' };
 const item = { org: 'contoso', project: 'Storage', id: 81, revision: 4, type: 'User Story', title: 'Unowned parent',
@@ -8,7 +9,7 @@ const item = { org: 'contoso', project: 'Storage', id: 81, revision: 4, type: 'U
 export default {
   provider: {
     async discover() {
-      return [
+      const capabilities: Omit<McpCapability, 'connectionId'>[] = [
         { id: 'fixture.process', operation: 'process', parameters: { project: 'project' }, fixed: {} },
         { id: 'fixture.page', operation: 'page', parameters: { project: 'project', level: 'level' }, fixed: {} },
         { id: 'fixture.items', operation: 'items', parameters: { project: 'project', id: 'id' }, fixed: {} },
@@ -19,7 +20,8 @@ export default {
         { id: 'fixture.link', operation: 'link-ado-parent', parameters: { project: 'project', id: 'id', parentId: 'parentId', relation: 'relation' },
           fixed: {}, relation: 'System.LinkTypes.Hierarchy-Reverse' },
         { id: 'fixture.read-effect', operation: 'read-effect', parameters: { project: 'project', id: 'id' }, fixed: {} },
-      ].map(capability => ({ ...capability, connectionId: connection.id }));
+      ];
+      return capabilities.map(capability => ({ ...capability, connectionId: connection.id }));
     },
     async call(capability: any, args: any, root: string) {
       const path = join(root, 'fixture-calls.json'), calls = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};

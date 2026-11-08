@@ -10,7 +10,7 @@ import { runEngine } from './engine.ts';
 import { browseRequest, browsePage, parseProcess, type Connection, type CurrentUser, type ProcessObservation } from './backlogIntake.ts';
 import { canonical, hashContent } from './harness.ts';
 import { fail, AsdfError } from './util.ts';
-import { record, parseProof, type FileProof } from './engineTypes.ts';
+import { record, parseProof, type FileProof, type ActionTicket } from './engineTypes.ts';
 import type { WatchSource } from './watchScopes.ts';
 import type { Invocation } from './controller.ts';
 
@@ -129,6 +129,19 @@ export async function intakeBridge(input: unknown, runtime: McpRuntime): Promise
   const result = runEngine(['observe', '-File', path]);
   if (result.exitCode) throw Object.assign(new Error(result.output), JSON.parse(result.output));
   return { mutation: JSON.parse(result.output), directive: JSON.parse(runEngine(['next', '-Request', v.requestId]).output) };
+}
+export async function preflightProviderEffect(effect: NonNullable<ActionTicket['effect']>, runtime: McpRuntime) {
+  if (effect.subject.kind !== 'request') fail('ASDF_PROVIDER_CAPABILITY', 'this MCP bridge requires an intake request; supply the selected PR host adapter');
+  const snapshot = readSnapshot(requestLocation(effect.subject.id));
+  if (snapshot?.plan.mode !== 'request' || !snapshot.plan.intake) fail('ASDF_INTAKE_REQUEST', 'exact admitted preview required');
+  const p = snapshot.plan.intake.preview;
+  if (!['create-ado-work', 'link-ado-parent'].includes(effect.operation)) fail('ASDF_PROVIDER_CAPABILITY', `unsupported actual operation ${effect.operation}`);
+  const capabilities = (await runtime.discover()).filter(c => c.connectionId === p.connection.id);
+  const capability = select(capabilities, effect.operation as McpCapability['operation'], effect.target.capabilityId);
+  argumentsFor(capability, effect.operation === 'create-ado-work'
+    ? { org: p.destination.org, project: p.destination.project, type: p.type, fields: effect.inputs.fields, parentId: effect.target.parentId }
+    : { org: p.destination.org, project: p.destination.project, id: effect.target.id, parentId: effect.target.parentId, relation: effect.target.relation });
+  if (p.mode === 'create') select(capabilities, 'current-user');
 }
 export async function providerEffectBridge(i: Invocation, reconcile: boolean, runtime: McpRuntime): Promise<FileProof> {
   const effect = i.ticket.effect!;

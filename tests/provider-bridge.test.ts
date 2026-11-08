@@ -12,6 +12,8 @@ import { newItem, itemPath, getItem } from '../scripts/lib/itemStore.ts';
 import { newFolder } from './helpers.ts';
 import { setSettings } from '../scripts/lib/settings.ts';
 import { setLocalConfig } from '../scripts/lib/localConfig.ts';
+import { captureUserPrompt, selectControllerConversation, runController } from '../scripts/lib/controller.ts';
+import providerHost from './fixtures/provider-host.ts';
 let n = 0;
 function fixture() {
   const ctx = newContext(), input = proofFixture(ctx.context, 'open.json', { eventId: `bridge-${++n}`, request: {
@@ -19,6 +21,8 @@ function fixture() {
   const open = runEngine(['open', '-File', input.path]);
   assert.equal(open.exitCode, 0, open.output);
   const id = JSON.parse(open.output).directive.subject.id;
+  selectControllerConversation({ subject: { kind: 'request', id }, observation: { sessionId: 'fixture-session',
+    timestamp: Date.now(), cwd: ctx.src, prompt: 'Continue this selected ASDF request.' } });
   return { ctx, id, root: requestLocation(id).root };
 }
 function cli(f: ReturnType<typeof fixture>, op: string, input: object, adapter = 'provider-host.ts') {
@@ -28,6 +32,9 @@ function cli(f: ReturnType<typeof fixture>, op: string, input: object, adapter =
   return { code: r.status, json: JSON.parse(r.stdout || '{}'), stderr: r.stderr };
 }
 const scope = { org: 'contoso', project: 'Storage', scope: { kind: 'project', areaPaths: [] } };
+function observedPrompt(f: ReturnType<typeof fixture>, prompt: string) {
+  return captureUserPrompt({ sessionId: 'fixture-session', timestamp: Date.now(), cwd: f.ctx.src ?? f.root, prompt })!.proof;
+}
 it('public browse keeps unowned-parent navigation when no authenticated current-user capability exists', () => {
   const f = fixture(), r = cli(f, 'intake', { requestId: f.id, operation: 'browse', scope, levelId: 'requirements' });
   assert.equal(r.code, 0, JSON.stringify(r));
@@ -42,14 +49,11 @@ it('actual discovered wire fields and separately captured principal authorize ex
       areaPath: 'Storage\\Team', iterationPath: 'Storage\\Sprint 1', fields: { 'Custom.Cost': 3 } } });
   assert.equal(r.code, 0, JSON.stringify(r));
   assert.equal(r.json.directive.kind, 'ask');
-  const capture = proofFixture(f.root, 'user.json', { sessionId: 'fixture-session', timestamp: Date.now(), cwd: f.ctx.src,
-    prompt: 'Create exactly the previewed work.' });
-  const user = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'asdf.js'), 'controller', 'capture-user', '-File', capture.path], { cwd: REPO, env: process.env, encoding: 'utf8' }));
-  assert.equal(user.status, 0, user.stderr);
   const prepare = cli(f, 'prepare', { subject: r.json.directive.subject });
   assert.equal(prepare.code, 0, JSON.stringify(prepare));
+  const capture = observedPrompt(f, 'Create exactly the previewed work.');
   const decide = cli(f, 'respond', { subject: r.json.directive.subject, questionId: r.json.directive.questionId,
-    targetHash: r.json.directive.target.hash, decision: 'create', answer: 'create', capture: JSON.parse(user.stdout).proof });
+    targetHash: r.json.directive.target.hash, decision: 'create', answer: 'create', capture });
   assert.equal(decide.code, 0, JSON.stringify(decide));
   const created = cli(f, 'run', { subject: r.json.directive.subject });
   assert.equal(created.code, 0, JSON.stringify(created));
@@ -73,8 +77,7 @@ it('a returned foreign canonical owner preserves its actual ID as uncertain and 
       areaPath: 'Storage\\Team', iterationPath: 'Storage\\Sprint 1', fields: { 'Custom.Cost': 3 } } }, adapter);
   assert.equal(r.code, 0, JSON.stringify(r));
   cli(f, 'prepare', { subject: r.json.directive.subject }, adapter);
-  const capture = proofFixture(f.root, 'original-user.json', { schemaVersion: 2, kind: 'host-user-prompt', observerId: 'fixture-observer',
-    messageIdSource: 'observer', sessionId: 'fixture-session', observedAt: new Date().toISOString(), payload: { prompt: 'Create exactly that owned repair.' } });
+  const capture = observedPrompt(f, 'Create exactly that owned repair.');
   const decision = cli(f, 'respond', { subject: r.json.directive.subject, questionId: r.json.directive.questionId,
     targetHash: r.json.directive.target.hash, decision: 'create', answer: 'create', capture }, adapter);
   assert.equal(decision.code, 0, JSON.stringify(decision));
@@ -97,8 +100,7 @@ it('owned existing v1 selection needs no creation identity and preserves its his
   assert.equal(selected.code, 0, JSON.stringify(selected));
   const d = selected.json.directive;
   assert.equal(cli(f, 'prepare', { subject: d.subject }).code, 0);
-  const capture = proofFixture(f.root, 'owned-selection.json', { schemaVersion: 2, kind: 'host-user-prompt', observerId: 'owned-selection',
-    messageIdSource: 'observer', sessionId: 'fixture-session', observedAt: new Date().toISOString(), payload: { prompt: 'Select this owned existing work.' } });
+  const capture = observedPrompt(f, 'Select this owned existing work.');
   assert.equal(cli(f, 'respond', { subject: d.subject, questionId: d.questionId, targetHash: d.target.hash,
     decision: 'select', answer: 'select', capture }).code, 0);
   const result = cli(f, 'run', { subject: d.subject }, 'provider-no-identity.ts');
@@ -117,8 +119,7 @@ it('an uncertain create is reconciled by its returned ID before the next link an
   assert.equal(selected.code, 0, JSON.stringify(selected));
   const d = selected.json.directive;
   assert.equal(cli(f, 'prepare', { subject: d.subject }, adapter).code, 0);
-  const capture = proofFixture(f.root, 'uncertain-selection.json', { schemaVersion: 2, kind: 'host-user-prompt', observerId: 'uncertain-selection',
-    messageIdSource: 'observer', sessionId: 'fixture-session', observedAt: new Date().toISOString(), payload: { prompt: 'Create exactly this owned repair.' } });
+  const capture = observedPrompt(f, 'Create exactly this owned repair.');
   assert.equal(cli(f, 'respond', { subject: d.subject, questionId: d.questionId, targetHash: d.target.hash,
     decision: 'create', answer: 'create', capture }, adapter).code, 0);
   const first = cli(f, 'run', { subject: d.subject }, adapter);
@@ -156,12 +157,12 @@ it('public enrollment recovery binds fresh facts after canonical creation instea
   const opened = runEngine(['open', '-File', input.path]);
   assert.equal(opened.exitCode, 0, opened.output);
   const id = JSON.parse(opened.output).directive.subject.id, f = { root: requestLocation(id).root, id, ctx: {} } as any;
+  selectControllerConversation({ subject: { kind: 'request', id }, observation: { sessionId: 'fixture-session',
+    timestamp: Date.now(), cwd: root, prompt: 'Continue this exact local design.' } });
   const first = cli(f, 'run', { subject: { kind: 'request', id } });
   assert.equal(first.code, 1);
   const canonical = `local:${id}`;
-  const capture = proofFixture(root, 'canonical-user.json', { schemaVersion: 2, kind: 'host-user-prompt', observerId: 'canonical-user',
-    messageIdSource: 'observer', sessionId: 'fixture-session', observedAt: new Date().toISOString(),
-    payload: { prompt: 'Continue this exact local design; no child deliveries or affected existing contracts/NFRs.' } });
+  const capture = observedPrompt(f, 'Continue this exact local design; no child deliveries or affected existing contracts/NFRs.');
   const recovered = cli(f, 'enroll', { requestId: id, workKey: canonical, values: { breakdownRequired: false, contractAffected: false, nfrAffected: false }, capture });
   assert.equal(recovered.code, 0, JSON.stringify(recovered));
   assert.equal(recovered.json.workKey, canonical);
@@ -180,8 +181,7 @@ it('normalization failure after an actual create retains the returned ID and ori
   assert.equal(selected.code, 0, JSON.stringify(selected));
   const d = selected.json.directive;
   assert.equal(cli(f, 'prepare', { subject: d.subject }, adapter).code, 0);
-  const capture = proofFixture(f.root, 'normalization-selection.json', { schemaVersion: 2, kind: 'host-user-prompt', observerId: 'normalization-selection',
-    messageIdSource: 'observer', sessionId: 'fixture-session', observedAt: new Date().toISOString(), payload: { prompt: 'Create this exact owned repair.' } });
+  const capture = observedPrompt(f, 'Create this exact owned repair.');
   assert.equal(cli(f, 'respond', { subject: d.subject, questionId: d.questionId, targetHash: d.target.hash,
     decision: 'create', answer: 'create', capture }, adapter).code, 0);
   const result = cli(f, 'run', { subject: d.subject }, adapter);
@@ -201,8 +201,7 @@ it('an unexpected actual provider scope stays unresolved instead of confirming a
   assert.equal(selected.code, 0, JSON.stringify(selected));
   const d = selected.json.directive;
   assert.equal(cli(f, 'prepare', { subject: d.subject }, adapter).code, 0);
-  const capture = proofFixture(f.root, 'scope-selection.json', { schemaVersion: 2, kind: 'host-user-prompt', observerId: 'scope-selection',
-    messageIdSource: 'observer', sessionId: 'fixture-session', observedAt: new Date().toISOString(), payload: { prompt: 'Create in this exact destination.' } });
+  const capture = observedPrompt(f, 'Create in this exact destination.');
   assert.equal(cli(f, 'respond', { subject: d.subject, questionId: d.questionId, targetHash: d.target.hash,
     decision: 'create', answer: 'create', capture }, adapter).code, 0);
   assert.equal(cli(f, 'run', { subject: d.subject }, adapter).code, 0);
@@ -212,4 +211,24 @@ it('an unexpected actual provider scope stays unresolved instead of confirming a
   const effect = Object.values(readSnapshot(requestLocation(f.id))!.effects).find(e => e.operation === 'create-ado-work')!;
   assert.equal(effect.status, 'uncertain');
   assert.equal(effect.returnedId, 96);
+});
+
+it('repair A a missing discovered provider effect refuses before preparation or mutation', async () => {
+  const f = fixture();
+  const preview = cli(f, 'intake', { requestId: f.id, operation: 'preview', scope, levelId: 'tasks',
+    draft: { levelId: 'tasks', type: 'Task', title: 'Owned repair', parent: { id: 81 }, assignee: 'owner@example.test',
+      areaPath: 'Storage\\Team', iterationPath: 'Storage\\Sprint 1', fields: { 'Custom.Cost': 3 } } });
+  assert.equal(preview.code, 0, JSON.stringify(preview));
+  const d = preview.json.directive;
+  assert.equal(cli(f, 'prepare', { subject: d.subject }).code, 0);
+  assert.equal(cli(f, 'respond', { subject: d.subject, questionId: d.questionId, targetHash: d.target.hash,
+    decision: 'create', answer: 'create', capture: observedPrompt(f, 'Create this exact controlled fixture.') }).code, 0);
+  const provider = { ...providerHost.provider,
+    discover: async () => (await providerHost.provider.discover()).filter(c => c.operation !== 'create-ado-work'),
+    call: async () => { throw new Error('No provider operation may run without the selected capability'); },
+  };
+  await assert.rejects(runController(d.subject, { provider }), { code: 'ASDF_PROVIDER_CAPABILITY' });
+  const s = readSnapshot(requestLocation(f.id))!;
+  assert.equal(Object.keys(s.effects).length, 0);
+  assert.equal(s.stages['create-work'], undefined);
 });
