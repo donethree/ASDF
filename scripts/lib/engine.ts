@@ -308,12 +308,14 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     // content target. Rebind concurrency, not the person's decision.
     admitted.event = { ...event, expectedRevision: current.revision, graphHash: graphHash(current.plan) };
   }
-  if (event.kind === 'stage-result' && event.expectedRevision < current.revision) {
+  if ((event.kind === 'stage-result' || event.kind === 'terminal-return-failure') && event.expectedRevision < current.revision) {
     const intervening = transitions(location).filter(t => t.status === 'committed' && t.afterRevision > event.expectedRevision);
     const a = current.stages[event.stageId];
     if (!a || a.attemptId !== event.attemptId || a.actionId !== event.actionId || !intervening.length
       || intervening.some(t => {
         const e = t.event as EngineEvent;
+        if (e.kind === 'pause' || e.kind === 'resume') return false;
+        if (event.kind === 'terminal-return-failure') return true;
         if (e.kind === 'native-conversation' || e.kind === 'native-question') return false;
         if (event.stageId === 'checkout' && (e.kind === 'checkout-binding' || e.kind === 'worktree-reservation'
           || e.kind === 'execution-record' && ['baseline-start', 'baseline-result'].includes(e.operation))) return false;

@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { it } from 'node:test';
 import * as controller from '../scripts/lib/controller.ts';
-import { runEngine, loadWorkflow } from '../scripts/lib/engine.ts';
+import { runEngine, loadWorkflow, applyEngineEvent } from '../scripts/lib/engine.ts';
 import { graphHash } from '../scripts/lib/engineTransitions.ts';
 import { hashContent } from '../scripts/lib/harness.ts';
-import { requestLocation, readSnapshot } from '../scripts/lib/engineStore.ts';
+import { requestLocation, readSnapshot, readTransition, workLocation } from '../scripts/lib/engineStore.ts';
 import { createLocalWork, resolveWork } from '../scripts/lib/work.ts';
 import { setSettings } from '../scripts/lib/settings.ts';
 import { setLocalConfig } from '../scripts/lib/localConfig.ts';
@@ -407,3 +407,92 @@ it('repair A fix 1 a genuine retained v2 adapter final recovers without new opti
   const response = observed(f.root, 'Retry the exact retained v2 final failure.');
   assert.equal(ok(cli(f.root, 'controller', 'respond', responseInput(f, state, 'intake', capture, response))).directive.kind, 'run-stage');
 });
+
+async function controllerFinalDuringPause(malformed: boolean) {
+  const f = fixture();
+  let entered!: () => void, release!: () => void, invocation: controller.Invocation | undefined;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const terminal = new Promise<void>(resolve => { release = resolve; });
+  let calls = 0, text = '';
+  const host = { executeInstructions: async (i: controller.Invocation) => {
+    invocation = i; calls++; entered();
+    await terminal;
+    text = malformed ? 'Actual final adapter reply without the declared JSON.' : JSON.stringify(stageReturn(f, i));
+    return { text };
+  } };
+  const pending = controller.runController(f.subject, host)
+    .then(value => ({ value, error: undefined }), error => ({ value: undefined, error }));
+  await Promise.race([started, pending]);
+  assert.ok(invocation, 'the selected real callback must be awaiting its final result');
+  const approvals = loadWorkflow(resolveWork(f.work!.key)).snapshot.approvals;
+  const prompt = observed(f.root, 'Pause the selected work while its adapter is still running.');
+  const raw = JSON.parse(readFileSync(prompt.path, 'utf8'));
+  const source = proofFixture(f.work!.artifactRoot, 'paused-adapter-request.json', {
+    schemaVersion: 2, kind: 'human-request', subject: f.subject, request: 'pause',
+    source: { kind: 'host-message', role: 'user', sessionId: raw.sessionId, messageId: raw.observerId,
+      messageIdSource: 'observer', capture: prompt, text: raw.payload.prompt, observedAt: raw.observedAt },
+  });
+  const pause = proofFixture(f.work!.artifactRoot, 'paused-adapter.json', { schemaVersion: 2,
+    eventId: `adapter-pause-${++sequence}`, expectedRevision: loadWorkflow(resolveWork(f.work!.key)).snapshot.revision,
+    reason: 'Actual pause during awaited callback', source });
+  try {
+    const result = runEngine(['pause', '-Work', f.work!.key, '-File', pause.path]);
+    assert.equal(result.exitCode, 0, result.output);
+  } finally { release(); }
+  const held = await pending;
+  assert.ok(held.error, 'the returned result cannot make progress while work is paused');
+  const state = loadWorkflow(resolveWork(f.work!.key)).snapshot;
+  assert.equal(state.state, 'paused');
+  assert.equal(state.stages.intake.state, 'running');
+  assert.deepEqual(state.approvals, approvals);
+  const directory = join(f.work!.artifactRoot, 'engine', 'controller', hashContent(invocation.ticket.actionId));
+  const capture = fingerprint(join(directory, 'worker.return.json')), report = fingerprint(join(directory, 'report.json'));
+  assert.equal(JSON.parse(readFileSync(capture.path, 'utf8')).result.text, text);
+  const original = JSON.parse(readFileSync(report.path, 'utf8'));
+  assert.equal(original.kind, malformed ? 'terminal-return-failure' : 'stage-result');
+  assert.equal((await controller.reconcileController(f.subject, host)).status, 'paused');
+  assert.equal(loadWorkflow(resolveWork(f.work!.key)).snapshot.revision, state.revision);
+  return { f, host, capture, report, original, approvals, calls: () => calls };
+}
+
+for (const malformed of [false, true]) {
+  const name = malformed ? 'malformed' : 'valid';
+  it(`repair A fix 2 ${name} controller final survives explicit pause/resume with its immutable original report`, async () => {
+    const { f, host, capture, report, original, approvals, calls } = await controllerFinalDuringPause(malformed);
+    const resumed = runEngine(['resume', '-Work', f.work!.key]);
+    assert.equal(resumed.exitCode, 0, resumed.output);
+    const result = await controller.reconcileController(f.subject, host);
+    assert.equal(result.status, 'reported');
+    const state = loadWorkflow(resolveWork(f.work!.key)).snapshot;
+    assert.equal(state.stages.intake.state, malformed ? 'failed' : 'completed');
+    assert.deepEqual(state.approvals, approvals, 'recovery cannot supply a human gate decision');
+    assert.deepEqual(fingerprint(capture.path), capture);
+    assert.deepEqual(fingerprint(report.path), report, 'the saved report must not be rewritten to a newer revision');
+    const location = workLocation(resolveWork(f.work!.key));
+    const committed = readTransition(location, original.eventId)!;
+    assert.equal(committed.status, 'committed');
+    assert.deepEqual(committed.event, original, 'rebase must preserve original committed event authority');
+    const replay = ok(cli(f.root, 'engine', 'report', original));
+    assert.equal(replay.transitionId, result.mutation.transitionId);
+    await controller.reconcileController(f.subject, host);
+    assert.equal(loadWorkflow(resolveWork(f.work!.key)).snapshot.revision, state.revision);
+    assert.equal(calls(), 1);
+  });
+
+  it(`repair A fix 2 ${name} paused controller report stays stale after another owner mutation`, async () => {
+    const { f, host, capture, report, original, calls } = await controllerFinalDuringPause(malformed);
+    const work = resolveWork(f.work!.key), state = loadWorkflow(work).snapshot;
+    applyEngineEvent(work, { schemaVersion: 2, eventId: `other-owner-change-${++sequence}`, subject: f.subject,
+      expectedRevision: state.revision, graphHash: graphHash(state.plan), stageId: 'workflow',
+      attemptId: 'workflow', actionId: 'workflow', kind: 'display-update', display: { title: 'Another actual owner change' } });
+    assert.equal(runEngine(['resume', '-Work', f.work!.key]).exitCode, 0);
+    const revision = loadWorkflow(resolveWork(f.work!.key)).snapshot.revision;
+    await assert.rejects(controller.reconcileController(f.subject, host), { code: 'ASDF_ENGINE_STALE' });
+    assert.equal(loadWorkflow(resolveWork(f.work!.key)).snapshot.revision, revision);
+    assert.equal(loadWorkflow(resolveWork(f.work!.key)).snapshot.stages.intake.state, 'running');
+    assert.equal(readTransition(workLocation(resolveWork(f.work!.key)), original.eventId), null);
+    assert.deepEqual(fingerprint(capture.path), capture);
+    assert.deepEqual(fingerprint(report.path), report);
+    assert.equal(calls(), 1);
+  });
+}
