@@ -58,6 +58,19 @@ function requestNext(snapshot: WorkflowSnapshot): Directive {
   const p = snapshot.plan, subject = snapshot.subject, revision = snapshot.revision;
   if (p.canceled) return { kind: 'done', subject, revision, outcome: 'canceled' };
   if (p.resolvedWork) return { kind: 'done', subject, revision, outcome: 'request-resolved', workKey: p.resolvedWork };
+  if (p.intake && !p.intake.authorized) {
+    const stageId = 'intake-confirmation', a = snapshot.stages[stageId];
+    if (a?.state === 'awaiting-approval') return { kind: 'wait', subject, revision, stageId, reason: 'Choose the exact preview or cancel.', question: a.question };
+    const preview = p.intake.preview;
+    const target = { hash: hashContent(canonical({ subject, preview, source: p.intake.source })), artifacts: [p.intake.source] };
+    const ticket = ticketFor(snapshot, stageId, 'ask', [], target);
+    return { kind: 'ask', subject, revision, directiveId: ticket.directiveId, stageId, ticket,
+      response: { operation: 'decide', arguments: ['-File', '<intake-decision.json>'], kinds: ['decision'] },
+      questionId: ticket.actionId, prompt: `${preview.mode === 'create' ? 'Create' : 'Select'} this exact work?\nDestination: ${preview.destination.label}\nType: ${preview.type}\nTitle: ${preview.title}\nParent: ${preview.parent ? `${preview.parent.id}: ${preview.parent.title}` : preview.existing?.parentId ?? 'none'}\nAssignee: ${preview.assignee}\nArea: ${preview.areaPath}\nIteration: ${preview.iterationPath}\n${Object.entries(preview.fields).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join('\n')}`,
+      choices: [preview.mode === 'create' ? 'create' : 'select', 'cancel'], target };
+  }
+  if (p.tracking === 'ado' && p.intakeRequired && !p.intake) return { kind: 'error', subject, revision,
+    code: 'ASDF_INTAKE_PROCESS_REQUIRED', message: 'Choose a configured destination and preview from its current process observations.' };
   const stageId = p.tracking === null ? 'tracking-choice' : p.selection === null ? 'profile-choice'
     : p.tracking === 'local' && p.selection.options.delivery === 'pr' && !p.workspacePath ? 'repository-choice' : 'create-work';
   const a = snapshot.stages[stageId];
@@ -75,17 +88,28 @@ function requestNext(snapshot: WorkflowSnapshot): Directive {
         : 'Choose an explicit profile through compile.',
       choices: stageId === 'tracking-choice' ? ['local', 'ado', 'cancel'] : ['cancel'], target };
   }
-  if (p.tracking === 'ado' && !p.adoTarget) return { kind: 'error', subject, revision, code: 'ASDF_ENGINE_INTAKE_TARGET_REQUIRED',
+  if (p.tracking === 'ado' && !p.adoTarget && !p.intake) return { kind: 'error', subject, revision, code: 'ASDF_ENGINE_INTAKE_TARGET_REQUIRED',
     message: 'Choose the exact ADO creation target, type, parent, assignee, area and iteration before preparing creation.' };
   if (p.tracking === 'ado' && p.selection!.options.delivery !== 'pr') return { kind: 'error', subject, revision, code: 'ASDF_ENGINE_DELIVERY',
     message: 'The ADO work adapter uses PR delivery; compile the matching explicit selection before creation.' };
   const ticket = ticketFor(snapshot, stageId, 'run-stage', [], null);
   ticket.effect = { schemaVersion: 2, effectId: ticket.actionId, subject, stageId, attemptId: ticket.attemptId, actionId: ticket.actionId,
     operation: p.tracking === 'local' ? 'create-local-work' : 'create-ado-work',
-    target: { requestId: subject.kind === 'request' ? subject.id : null },
+    target: { requestId: subject.kind === 'request' ? subject.id : null,
+      ...(p.tracking === 'local' && subject.kind === 'request' ? { workKey: `local:${subject.id}` } : {}) },
     inputs: { title: p.title, profile: p.selection!.profile, delivery: p.selection!.options.delivery, ...(p.workspacePath ? { workspacePath: p.workspacePath } : {}),
       ...(p.adoTarget ? { adoTarget: p.adoTarget } : {}) },
     reconciliation: { operation: 'observe-returned-identity', requestId: subject.kind === 'request' ? subject.id : null } };
+  if (p.intake) {
+    const i = p.intake, preview = i.preview, step = preview.recipe[i.step];
+    ticket.effect.operation = step.operation;
+    ticket.effect.target = { requestId: subject.kind === 'request' ? subject.id : null, connectionId: preview.connection.id,
+      org: preview.destination.org, project: preview.destination.project, scopeId: preview.destination.id,
+      id: i.returnedId, parentId: step.parentId, relation: step.relation, capabilityId: step.capabilityId };
+    ticket.effect.inputs = { title: preview.title, type: preview.type, kind: preview.kind, fields: step.fields, preview: i.source };
+    ticket.effect.reconciliation = { operation: 'read-exact-intake-effect', connectionId: preview.connection.id,
+      org: preview.destination.org, project: preview.destination.project, id: i.returnedId, effectId: ticket.effect.effectId };
+  }
   return { kind: 'run-stage', subject, revision, directiveId: ticket.directiveId, stageId, ticket, worker: null, bindings: null,
     inputs: [], outputs: [], checks: [], policy: null, operation: ticket.effect.operation, context: null, answers: [], completedTasks: [],
     response: { operation: 'report', arguments: ['-File', '<effect-result.json>'], kinds: ['effect-result'] } };
@@ -182,6 +206,7 @@ function admittedBinding(snapshot: WorkflowSnapshot, event: EngineEvent): StageA
 export interface AdmittedEvent {
   event: EngineEvent; at: string; outputs?: ArtifactProof[]; sourceIdentity?: string; sourceHash?: string;
   answer?: string; approvalAt?: string; plan?: EnginePlan; resolvedWork?: string;
+  intake?: import('./backlogIntake.ts').IntakeState;
   revisedArtifacts?: Record<string, ArtifactProof>;
   revisedIndexes?: Record<string, FileProof>;
   authority?: WorkflowSnapshot['authority'];
@@ -231,7 +256,15 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
   if (event.expectedRevision !== snapshot.revision || event.graphHash !== graphHash(snapshot.plan)) fail('ASDF_ENGINE_STALE', 'refresh the current subject revision/graph');
   if (admitted.execution) snapshot.execution = admitted.execution;
   if (admitted.rules) snapshot.rules = admitted.rules;
-  if (event.kind === 'input-index') {
+  if (event.kind === 'intake-preview') {
+    if (!admitted.intake || snapshot.plan.mode !== 'request') fail('ASDF_ENGINE_ADMISSION', 'a validated process-aware intake preview is required');
+    snapshot.plan.intake = admitted.intake;
+    snapshot.plan.title = admitted.intake.preview.title;
+    snapshot.plan.tracking = 'ado';
+    snapshot.plan.graphHash = hashContent(canonical(snapshot.plan));
+    snapshot.stages['intake-confirmation'] = emptyAttempt();
+    snapshot.state = 'active';
+  } else if (event.kind === 'input-index') {
     if (!admitted.indexes || !Object.keys(admitted.indexes).length) fail('ASDF_ENGINE_ADMISSION', 'a validated accepted-input register is required');
     snapshot.indexes = { ...snapshot.indexes, ...admitted.indexes };
   } else if (event.kind === 'sensor-decision') {
@@ -415,8 +448,16 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         for (const output of admitted.outputs ?? []) snapshot.artifacts[output.id] = output;
         a.outputs = admitted.outputs ?? [];
         a.state = 'completed';
-        if (snapshot.plan.mode === 'request') snapshot.plan.resolvedWork = admitted.resolvedWork ?? null;
-        snapshot.state = snapshot.plan.mode === 'request' ? 'completed' : 'active';
+        if (snapshot.plan.mode === 'request' && snapshot.plan.intake && e.operation !== 'adopt-ado-work') {
+          const i = snapshot.plan.intake;
+          i.returnedId = Number(event.returnedId); i.results.push(event.source); i.step++;
+          a.state = 'revising'; snapshot.state = 'active';
+        } else {
+          if (snapshot.plan.mode === 'request') snapshot.plan.resolvedWork = admitted.resolvedWork ?? null;
+          snapshot.state = snapshot.plan.mode === 'request' ? 'completed' : 'active';
+        }
+      } else if (event.outcome === 'uncertain' && snapshot.plan.mode === 'request' && snapshot.plan.intake && event.returnedId !== null) {
+        snapshot.plan.intake.returnedId = Number(event.returnedId);
       } else if (event.outcome === 'not-applied') { a.state = 'failed'; snapshot.state = 'blocked'; snapshot.blocker = 'External operation was confirmed not applied; an explicit retry is required.'; }
     } else if (event.kind === 'decision') {
       if (event.decision === 'retry') {
@@ -428,6 +469,10 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         if (!a.question.choices.includes(event.decision) && event.decision !== 'answer') fail('ASDF_ENGINE_TRANSITION', 'decision is not allowed for this question');
         if (snapshot.plan.mode === 'request') {
           if (event.decision === 'cancel') { snapshot.plan.canceled = true; snapshot.state = 'completed'; }
+          else if (event.decision === 'create' || event.decision === 'select') {
+            if (!snapshot.plan.intake || event.stageId !== 'intake-confirmation') fail('ASDF_ENGINE_TRANSITION', 'choose the exact recorded intake preview');
+            snapshot.plan.intake.authorized = true; snapshot.state = 'active';
+          }
           else if (event.decision === 'local' || event.decision === 'ado') { snapshot.plan.tracking = event.decision; snapshot.state = 'active'; }
           else fail('ASDF_ENGINE_TRANSITION', 'use compile for an explicit profile selection');
           a.state = 'completed';

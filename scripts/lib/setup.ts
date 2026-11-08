@@ -7,10 +7,72 @@ import { EXAMPLES, SetupBack, SetupCancelled, type SetupIO } from './setupPrompt
 import { configRecord, configText, type OrgConfig, type ProjectIdentity, type ProjectConfig, type WatchSource } from './watchScopes.ts';
 import { AsdfError, fail, same } from './util.ts';
 import { normalizeWorktreeRoot, type Workspace } from './workspaces.ts';
+import { prepareLocalConfig } from './localConfig.ts';
 
 export type SetupResult = { status: 'saved' | 'cancelled'; paths: string[] };
 
 export async function runSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupResult> {
+  io.write('Choose offline setup with :local (no ADO or MCP settings), or enter the context folder to configure ADO.\n> ');
+  const first = await io.readLine();
+  if (first?.trim() === ':local') return runLocalSetup(io, paths);
+  let pending = true;
+  return runAdoSetup({ ...io, readLine: () => {
+    if (pending) { pending = false; return Promise.resolve(first); }
+    return io.readLine();
+  } }, paths);
+}
+
+async function runLocalSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupResult> {
+  try {
+    if (process.env.ASDF_WORKER_REQUEST) fail('ASDF_SETUP_MANUAL_ONLY', 'run node asdf.js --init manually in a separate terminal');
+    let loaded = loadSetup(paths, 'local');
+    const line = async (prompt: string, fallback = '') => {
+      io.write(`${prompt}${fallback ? ` [${fallback}]` : ''}\n> `);
+      const answer = await io.readLine();
+      if (answer === null || answer.trim() === ':cancel') throw new SetupCancelled();
+      return answer.trim() || fallback;
+    };
+    for (;;) {
+      try { loaded = selectContext(loaded, await line('Local context folder (outside every Git repository):', loaded.draft.contextPath)); break; }
+      catch (error) { if (!(error instanceof AsdfError)) throw error; io.write(`Error: ${error.message}\n`); }
+    }
+    for (;;) {
+      const name = await line('Common branch user name (ADO and local values must agree):', loaded.draft.local!.userName);
+      try {
+        loaded.draft.local!.userName = name;
+        prepareSetupSave(loaded);
+        break;
+      } catch (error) { if (!(error instanceof AsdfError)) throw error; io.write(`Error: ${error.message}\n`); }
+    }
+    const local = loaded.draft.local!;
+    for (;;) {
+      const path = await line('Existing local Git checkout (blank to continue without a repository):');
+      if (!path) break;
+      try {
+        const candidate = { ...local, workspaces: [...local.workspaces, path] };
+        const prepared = prepareLocalConfig(candidate, null);
+        local.workspaces = prepared.workspaces;
+      } catch (error) { if (!(error instanceof AsdfError)) throw error; io.write(`Error: ${error.message}\n`); continue; }
+      if (!/^(y|yes)$/i.test(await line('Add another checkout? (y/N)', 'n'))) break;
+    }
+    for (;;) {
+      const preview = prepareSetupSave(loaded);
+      io.write(`Review offline setup\nContext: ${preview.draft.contextPath}\nBranch: user/${local.userName}/\nNo ADO/MCP changes. No legacy templates.\n${preview.writes.map(w => w.path).join('\n')}\n`);
+      const answer = await line('1) Save local configuration\n0) Cancel setup');
+      if (answer === '0') throw new SetupCancelled();
+      if (answer !== '1') continue;
+      const result = saveSetup(preview);
+      io.write('Local configuration saved. Choose local work without ADO/MCP.\n');
+      return { status: 'saved', paths: result.written };
+    }
+  } catch (error) {
+    if (!(error instanceof SetupCancelled)) throw error;
+    io.write('Setup cancelled. No configuration was saved.\n');
+    return { status: 'cancelled', paths: [] };
+  } finally { io.close?.(); }
+}
+
+async function runAdoSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupResult> {
   let loaded: LoadedSetup;
   try {
     if (process.env.ASDF_WORKER_REQUEST) fail('ASDF_SETUP_MANUAL_ONLY', 'run node asdf.js --init manually in a separate terminal');
@@ -207,7 +269,7 @@ export async function runSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupRe
         project.watchScopes = [];
       }
       project.watchScopes.push(source.scope);
-      io.write(`Added ${watchLabel(source)}. Only supported work assigned to you is discovered.\n`);
+      io.write(`Added ${watchLabel(source)} as an explicit backlog destination; no subscription was started.\n`);
     };
     await collection('Backlogs and project watches', 'backlog/watch source', () => watches().map(watchLabel),
       add, async i => { remove(watches()[i]); await add(); }, i => remove(watches()[i]));

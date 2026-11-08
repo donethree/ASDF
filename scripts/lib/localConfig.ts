@@ -45,7 +45,7 @@ export function validateGitIdentity(input: unknown): GitIdentity {
   fail('ASDF_LOCAL_CONFIG_INVALID', 'invalid Git repository identity');
 }
 
-function validateConfig(input: unknown): LocalConfig {
+export function validateLocalConfig(input: unknown): LocalConfig {
   if (!isObject(input) || readRecordVersion(input, 'ASDF_LOCAL_CONFIG_INVALID', 'local config') !== 2) {
     fail('ASDF_LOCAL_CONFIG_INVALID', 'local config requires schemaVersion 2');
   }
@@ -70,33 +70,37 @@ export function getLocalConfig(): LocalConfig | null {
   let input: unknown;
   try { input = JSON.parse(readFileSync(file, 'utf8')); }
   catch { fail('ASDF_LOCAL_CONFIG_INVALID', `cannot read ${file}`); }
-  return validateConfig(input);
+  return validateLocalConfig(input);
+}
+
+export function prepareLocalConfig(input: unknown, ado: string | null): LocalConfig {
+  if (!isObject(input) || readRecordVersion(input, 'ASDF_LOCAL_CONFIG_INVALID', 'local config') !== 2) {
+    fail('ASDF_LOCAL_CONFIG_INVALID', 'local config requires schemaVersion 2');
+  }
+  validateBranchUserName(input.userName, 'ASDF_LOCAL_CONFIG_INVALID');
+  if (ado !== null && ado !== input.userName) fail('ASDF_BRANCH_POLICY', 'ADO and local userName must agree');
+  if (!Array.isArray(input.workspaces)) fail('ASDF_LOCAL_CONFIG_INVALID', 'local config needs explicit workspaces');
+  const seen = new Set<string>();
+  const workspaces = input.workspaces.map((entry: unknown) => {
+    const path = typeof entry === 'string' ? entry : isObject(entry) ? entry.path : undefined;
+    let workspace: GitWorkspace;
+    try { workspace = resolveGitWorkspace(path); }
+    catch (error) { fail('ASDF_LOCAL_CONFIG_INVALID', (error as Error).message); }
+    const key = process.platform === 'win32' ? workspace.physicalPath.toLowerCase() : workspace.physicalPath;
+    if (seen.has(key)) fail('ASDF_LOCAL_CONFIG_INVALID', 'two local workspaces resolve to the same Git checkout');
+    seen.add(key);
+    return workspace;
+  });
+  const config: LocalConfig = { schemaVersion: 2, userName: input.userName, workspaces };
+  if (input.worktreeRoot !== undefined) config.worktreeRoot = validateContextPath(normalizeWorktreeRoot(input.worktreeRoot));
+  return config;
 }
 
 export function setLocalConfig(input: unknown): LocalConfig {
   return withSettingsGuard(() => {
     const file = configPath();
     if (stat(file)) getLocalConfig();
-    if (!isObject(input) || readRecordVersion(input, 'ASDF_LOCAL_CONFIG_INVALID', 'local config') !== 2) {
-      fail('ASDF_LOCAL_CONFIG_INVALID', 'local config requires schemaVersion 2');
-    }
-    validateBranchUserName(input.userName, 'ASDF_LOCAL_CONFIG_INVALID');
-    const ado = adoBranchUserName();
-    if (ado !== null && ado !== input.userName) fail('ASDF_BRANCH_POLICY', 'ADO and local userName must agree');
-    if (!Array.isArray(input.workspaces)) fail('ASDF_LOCAL_CONFIG_INVALID', 'local config needs explicit workspaces');
-    const seen = new Set<string>();
-    const workspaces = input.workspaces.map((entry: unknown) => {
-      const path = typeof entry === 'string' ? entry : isObject(entry) ? entry.path : undefined;
-      let workspace: GitWorkspace;
-      try { workspace = resolveGitWorkspace(path); }
-      catch (error) { fail('ASDF_LOCAL_CONFIG_INVALID', (error as Error).message); }
-      const key = process.platform === 'win32' ? workspace.physicalPath.toLowerCase() : workspace.physicalPath;
-      if (seen.has(key)) fail('ASDF_LOCAL_CONFIG_INVALID', 'two local workspaces resolve to the same Git checkout');
-      seen.add(key);
-      return workspace;
-    });
-    const config: LocalConfig = { schemaVersion: 2, userName: input.userName, workspaces };
-    if (input.worktreeRoot !== undefined) config.worktreeRoot = validateContextPath(normalizeWorktreeRoot(input.worktreeRoot));
+    const config = prepareLocalConfig(input, adoBranchUserName());
     atomicJson(file, config);
     return config;
   });

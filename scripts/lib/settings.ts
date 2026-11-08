@@ -59,7 +59,8 @@ export function setSettings(contextPath: string): Json {
 function saveSettings(contextPath: string): Json {
   const full = validateContextPath(contextPath);
   mkdirSync(full, { recursive: true });
-  const settings = { schemaVersion: 1, contextPath: full };
+  const previous = getSettings();
+  const settings = { ...previous, schemaVersion: previous?.schemaVersion ?? 2, contextPath: full };
   writeJson(settingsPath(), settings);
   return settings;
 }

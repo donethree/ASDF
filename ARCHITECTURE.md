@@ -279,7 +279,15 @@ not change workflow state, approvals or permissions.
 [`asdf.js`](asdf.js) dispatches `--init` to the deterministic numbered wizard.
 It is not a skill and never invokes a model, MCP server, login or ADO request.
 Other arguments retain the existing JSON CLI behavior.
-MCP preparation is required at draft review: `prepareSetupSave` loads and
+Entering `:local` selects offline setup. The local draft uses the shared
+snapshots/concurrency/rollback save path but writes only `local.config.json`
+and the context pointer. It reads only the common ADO branch policy, never
+requires valid ADO business settings or loads MCP configuration. Existing ADO
+and MCP bytes are preserved. Both configuration paths require agreement with
+any existing local/ADO userName. New personal pointers use version 2; updating
+a genuine version-1 pointer retains its original version.
+
+For ADO setup, MCP preparation is required at draft review: `prepareSetupSave` loads and
 snapshots `mcp-config.json` and stages a dedicated `asdf-ado-<org>` remote
 entry for every configured org. These entries expose wit/repos/pipelines,
 with the Insiders header for WIQL. Existing local entries and unrelated data
@@ -298,6 +306,35 @@ harness stage bindings are the sole customization owner.
 | [setupInputs.ts](scripts/lib/setupInputs.ts) | Local URL/identity parsing and existing checkout validation. |
 | [localState.ts](scripts/lib/localState.ts) | Shared atomic file primitives and owner-marked short directory guards. |
 | [setupState.ts](scripts/lib/setupState.ts) | Draft/snapshots, approved local MCP edits, configuration validation and conditional rollback. |
+
+### Normalized backlog intake
+
+[`backlogIntake.ts`](scripts/lib/backlogIntake.ts) consumes explicit
+`asdf-backlog-v2` process, item-read and page observations. Provider connection
+scope, tool capability identities, levels, required fields and parent rules
+are observed facts, not server-name conventions or universal process guesses.
+The browser retains scope/process/breadcrumb/cursor identities and distinguishes
+complete, more and unknown paging. It emits select/create/child-navigation
+actions, without assignment-only discovery. Inaccessible roots remain visible.
+
+`engine observe` accepts `intake-preview` for an already durable request. The
+engine validates contained source proofs and current configured roots, then
+issues `intake-confirmation`; a genuine source-bound create/select/cancel answer
+is required before effects. New direct `adoTarget` requests cannot bypass this
+process contract. Already-recorded older requests retain their existing shape.
+The recipe validates every preview field before its first mutation and separates
+`create-ado-work`, optional `link-ado-parent`, and `adopt-ado-work`. Each has a
+prepared effect identity; intermediate actual IDs survive uncertainty. No title
+matching or sibling enrollment is allowed.
+
+`adoptIntake` performs only local enrollment after confirmed provider results.
+`executeLocalIntake` fulfills an explicitly started local request with the
+request's durable UUID, without ADO or a synthetic parent. New enrollment carries
+its exact `intakeRequestId`, making interrupted replay distinct from an existing
+legacy workflow. Existing work keeps its historical progress and profile.
+Selection uses the shared profile compiler and engine open/plan-revision owner;
+there is no second route/size classifier. Task 9 supplies discovered MCP/host
+invocation and the full controller/prose bridge; no provider client is present.
 | [setupPrompt.ts](scripts/lib/setupPrompt.ts) | Line-oriented terminal IO, cancellation and concrete input examples. |
 | [setup.ts](scripts/lib/setup.ts) | Add/Edit/Remove collection loops, Add-another prompts and final review/save. |
 | [discovery.ts](scripts/lib/discovery.ts) | Escaped scoped discovery queries, independent assignment queries and paging validation. |

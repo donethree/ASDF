@@ -231,6 +231,18 @@ export function resolveWorkRepository(workspacePath: string): WorkRepository {
 }
 
 export function createLocalWork(input: LocalWorkInput): WorkContext {
+  return createLocal(input);
+}
+
+// Internal intake identity seam: the durable engine request selects the UUID,
+// and canonical replay must carry its original request association.
+export function createIntakeLocalWork(input: LocalWorkInput, requestId: string): WorkContext {
+  const ref = parseWorkRef(`local:${requestId}`);
+  if (ref.kind !== 'local') fail('ASDF_WORK_INVALID', 'local request UUID required');
+  return createLocal(input, ref.uuid);
+}
+
+function createLocal(input: LocalWorkInput, requestId?: string): WorkContext {
   return withSettingsGuard(() => {
     if (!isObject(input) || typeof input.title !== 'string' || !input.title.trim()
       || (input.profile !== undefined && !['feature', 'bugfix', 'refactor', 'express'].includes(input.profile))
@@ -251,13 +263,21 @@ export function createLocalWork(input: LocalWorkInput): WorkContext {
         : fail('ASDF_WORK_INVALID', 'PR delivery is supported only for ADO Git repositories')
       : { mode: 'local', deliveryOutcome: null, branch: null, head: null, evidence: [] };
     for (let attempt = 0; attempt < 20; attempt++) {
-      const uuid = randomUUID();
+      const uuid = requestId ?? randomUUID();
       const key = `local:${uuid}`;
       const root = localRoot(key);
-      if (stat(root)) continue;
+      if (stat(root)) {
+        if (!requestId) continue;
+        const prior = readLocal(key) as LocalWorkRecord & { intakeRequestId?: string };
+        if (prior.intakeRequestId !== requestId || prior.title !== input.title.trim() || prior.profile !== (input.profile ?? null)
+          || JSON.stringify(prior.repository) !== JSON.stringify(repository) || JSON.stringify(prior.delivery) !== JSON.stringify(delivery)) {
+          fail('ASDF_WORK_COLLISION', 'recorded local request identity belongs to different work; reconcile it without another creation');
+        }
+        return localContext(prior);
+      }
       const record: LocalWorkRecord = { schemaVersion: 2, key, ref: { kind: 'local', uuid }, title: input.title.trim(),
         profile: input.profile ?? null, repository, delivery, lifecycle: { stage: 'tracked', resumeStage: null }, createdAt: new Date().toISOString(),
-        ...(parent ? { relations: { parent } } : {}) };
+        ...(parent ? { relations: { parent } } : {}), ...(requestId ? { intakeRequestId: requestId } : {}) };
       validateLocal(record, key);
       mkdirSync(dirname(root), { recursive: true });
       // A stopped process may leave staging behind, but never a canonical

@@ -564,7 +564,8 @@ function openRequest(v: Record<string, any>): MutationResult {
     adoTarget = t as import('./engineTypes.ts').AdoCreationTarget;
   }
   const plan: EnginePlan = { mode: 'request', graphHash: hashContent(canonical(r)), title, tracking: r.tracking ?? null,
-    workspacePath: r.workspacePath ?? null, selection: r.selection === undefined ? null : parseSelection(r.selection), adoTarget, resolvedWork: null, canceled: false };
+    workspacePath: r.workspacePath ?? null, selection: r.selection === undefined ? null : parseSelection(r.selection), adoTarget,
+    resolvedWork: null, canceled: false, intakeRequired: true };
   location.readSet = new Map();
   if (plan.selection) validateRequestSelection(location, plan.selection);
   if (r.workspacePath !== undefined) {
@@ -657,7 +658,7 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
     }
     else if (['report', 'decide', 'observe'].includes(operation)) {
       const event = parseEvent(readInput(p.file));
-      if (operation === 'report' ? !['stage-result', 'effect-result', 'design-operation', 'work-relation', 'blocker-result', 'task-effect', 'rule-operation', 'input-index'].includes(event.kind) : operation === 'decide' ? !['decision', 'rule-operation', 'rules-refresh', 'sensor-decision'].includes(event.kind) : !['observation', 'repository-bind', 'design-operation', 'feedback-reconcile', 'work-relation', 'task-effect'].includes(event.kind)) invalid('event kind is incompatible with this operation');
+      if (operation === 'report' ? !['stage-result', 'effect-result', 'design-operation', 'work-relation', 'blocker-result', 'task-effect', 'rule-operation', 'input-index'].includes(event.kind) : operation === 'decide' ? !['decision', 'rule-operation', 'rules-refresh', 'sensor-decision'].includes(event.kind) : !['intake-preview', 'observation', 'repository-bind', 'design-operation', 'feedback-reconcile', 'work-relation', 'task-effect'].includes(event.kind)) invalid('event kind is incompatible with this operation');
       if (event.kind === 'rule-operation' && (operation === 'decide' ? event.operation !== 'approve' && event.operation !== 'revoke' : event.operation === 'approve' || event.operation === 'revoke')) invalid('rule candidates/promotions use report; explicit adoption/revocation uses decide');
       value = applyEngineEvent(event.subject.kind === 'work' ? resolveWork(event.subject.key) : null, event,
         { requestId: event.subject.kind === 'request' ? event.subject.id : undefined });

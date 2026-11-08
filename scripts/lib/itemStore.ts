@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { branchPrefix, contextPath, getConfig, withSettingsGuard } from './settings.ts';
 import { fail, now, oneOf, prop, readJson, same, stamp, toList, writeJson, type Json } from './util.ts';
 import { readRecordVersion } from './recordVersion.ts';
+import { uuid } from './localState.ts';
 
 export const STAGES = [
   'tracked', 'awaiting-parent', 'new', 'awaiting-answers', 'answers-received', 'awaiting-approval', 'approved',
@@ -106,7 +107,14 @@ export function newItem(input: NewItem): Json {
   return withSettingsGuard(() => createItem(input));
 }
 
-function createItem(input: NewItem): Json {
+// Only new intake enrollment carries this association. Existing records keep
+// their historical fields and version; retries cannot adopt another creator.
+export function newIntakeItem(input: NewItem, requestId: string): Json {
+  if (!uuid(requestId)) fail('ASDF_BAD_ARGUMENT', 'exact intake request UUID required');
+  return withSettingsGuard(() => createItem(input, requestId));
+}
+
+function createItem(input: NewItem, intakeRequestId?: string): Json {
   const { org, project, id, type, title } = input;
   const kind = KINDS.find((k) => same(k, input.kind));
   if (!kind) fail('ASDF_BAD_ARGUMENT', `-Kind must be parent, task or feature, not '${input.kind}'`);
@@ -115,6 +123,9 @@ function createItem(input: NewItem): Json {
     // Work item ids are unique per org only, and item folders are named by id.
     if (existing.org && !same(existing.org, org)) {
       fail('ASDF_ID_CLASH', `${id} is already tracked for org ${existing.org}; ASDF can't also track ${org} item ${id}`);
+    }
+    if (intakeRequestId && existing.intakeRequestId !== intakeRequestId) {
+      fail('ASDF_INTAKE_ENROLLMENT_CONFLICT', 'this provider ID was enrolled by another request; preserve it and reconcile the exact work');
     }
   }
   const candidate = { ...(existing ?? input), kind, ado: { ...existing?.ado, parentId: input.parentId ?? existing?.ado?.parentId } };
@@ -128,7 +139,7 @@ function createItem(input: NewItem): Json {
   // A Feature is never built itself, so it has no branch; its PBIs do.
   const branch = prefix && kind !== 'feature' ? `${prefix}/${id}-${slug}` : null;
   const state = {
-    schemaVersion: 2, id, org, project, kind, route: null, size: null, type,
+    schemaVersion: 2, id, org, project, kind, route: null, size: null, type, ...(intakeRequestId ? { intakeRequestId } : {}),
     title, slug, stage: 'tracked', resumeStage: null, lastReason: null,
     ado: { parentId: input.parentId ?? null, hldId: null, hldOwned: false, reviewId: null, implIds: [], prId: null, pbis: [] },
     repo: { name: null, org: null, project: null, clonePath: null, worktreePath: null, branch },

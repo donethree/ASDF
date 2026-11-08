@@ -146,6 +146,17 @@ Setup is **not a skill** and does not use a model, contact ADO, start an MCP ser
 or sign in. It reads local Git metadata and prepares configuration files only.
 Agents and automation tell you to run it manually; they do not launch the wizard.
 
+**Offline/local setup:** enter `:local` at the first prompt. Choose an external
+context folder, a safe branch user name, and optionally register existing Git
+checkouts. Review and Save writes only the context pointer and
+`<context>\local.config.json`. No ADO/MCP configuration is required or changed.
+Existing ADO files are preserved even when their backlog settings are invalid;
+the common branch user name must agree. A non-Git project can begin a design
+without registering a checkout. Normal Git/branch checks still apply before
+implementation. New versioned records use schemaVersion 2; existing version-1
+personal pointers retain their version and other fields.
+
+For ADO setup, enter the context folder at the first prompt.
 The numbered wizard explains every input with fictional examples and offers
 Add/Edit/Remove/Continue. Organizations, projects, repositories and backlogs
 each ask **Add another?** after an accepted entry. Enter one value at a time;
@@ -172,9 +183,10 @@ spaces and commas in a path are literal, not separators.
    spelling of its origin.
 4. **Backlogs/project watches:** paste a team URL such as
    `https://dev.azure.com/contoso/Commerce/_backlogs/backlog/Data%20Movement/Features?showParents=false`.
-   It selects team `Data Movement` across supported work-item types assigned
-   to you. `%20` means a space; `Features` and `showParents=false` are browser
-   view settings, not watch restrictions. A project URL selects the whole
+   It registers team `Data Movement` as an explicit destination, not a
+   membership/assignment filter. `%20` means a space; `Features` and
+   `showParents=false` are browser view settings, not backlog-level identities.
+   A project URL selects the whole
    project, with optional individually entered Area Paths.
 5. **Work-item types and branch user name:** keep the shown defaults or edit
    them. `jdoe` produces branches such as `user/jdoe/12345-add-export`.
@@ -192,12 +204,25 @@ The config is `<context>\asdf.config.json`; its pointer stays in
 `schemaVersion: 2` are supported; version 1 configs are rejected, not migrated.
 Projects require explicit `watchScopes`. Custom `workItemTypes` must include
 `parent`, `task` and `feature` lists; an empty `feature` list disables Feature handling.
-At least one repo and one watch source are required by the existing setup.
+At least one repo and one watch source are required by ADO setup, not local setup.
 Watch settings are retained as explicit menu roots, never subscriptions.
 Adding a repo does not
 subscribe its project, and a backlog does not implicitly choose a code repo.
 An org's `mcpServer` is optional. Existing values remain preference hints;
 a missing or stale hint does not block runtime discovery of another usable server.
+
+The normalized intake library offers configured destinations and **Run locally**.
+Backlog browsing uses actual scoped process levels, supported types, parent
+rules and explicit page/breadcrumb identities. One unavailable scope does not
+remove other destinations or local work. Creation previews show destination,
+type, title, parent, assignee, area, iteration and required/custom fields
+together. Confirmation prepares an engine effect before any provider mutation;
+partial creation retains the actual ID and reconciles before further steps.
+New classification selects a profile/eligible variant through engine open or
+explicit plan revision, never writes `route`/`size` patches, and preserves legacy
+resume. Bugfix/Refactor small and Express remain distinct.
+Actual discovered host-tool invocation and the conversational controller bridge
+are separate integration work; the library itself never calls ADO.
 
 Re-run the same command to edit setup. All valid configuration updates are
 allowed, including context, checkout, organization and branch-user changes,

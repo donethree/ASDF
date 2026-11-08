@@ -7,7 +7,7 @@ import { inside, physical, atomicJson, stat } from './localState.ts';
 import { workArtifactPath, resolveWork, resolveWorkRepository, internalWorkStore, type WorkContext } from './work.ts';
 import { workCodePath, workExecutionContext, requireBaseline, type WorkExecutionContext } from './execution.ts';
 import { planTaskNumbers, runVerificationCommand } from './sdd.ts';
-import { getItem } from './itemStore.ts';
+import { getItem, itemPath } from './itemStore.ts';
 import { assertDesignCanAdvance, designRevisionBlocks } from './approval.ts';
 import { inspectDesignFeedback } from './liveContinuation.ts';
 import { admitDesignOperation } from './engineDesign.ts';
@@ -34,6 +34,7 @@ import { admitRuleOperation, admitRulesRefresh, resolveRules } from './rules.ts'
 import { loadWorkflow, applyEngineEvent } from './engine.ts';
 import { captureAdapterSource, adapterEvent } from './engineAdapters.ts';
 import { readSnapshot, readTransition, transitions } from './engineStore.ts';
+import { creationPreview, existingPreview, intakeRoots, parseProcess, validateItemObservation, parseItem, type IntakeState } from './backlogIntake.ts';
 
 // Only a real in-process execution supplies this admission capability. The
 // committed journal makes its exact receipt reusable across later processes.
@@ -353,7 +354,22 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 });
     }
   }
-  if (event.kind === 'input-index') {
+  if (event.kind === 'intake-preview') {
+    if (work || snapshot.plan.mode !== 'request') fail('ASDF_INTAKE_REQUEST', 'intake preview needs one durable pre-work request');
+    if (Object.values(snapshot.effects).some(e => ['prepared', 'uncertain', 'confirmed'].includes(e.status))) {
+      fail('ASDF_ENGINE_EFFECT_PENDING', 'reconcile the exact started effect before changing intake');
+    }
+    const preview = admitIntakePreview(location, snapshot, event.source, true);
+    const existingPath = preview.existing ? itemPath(preview.existing.id) : null;
+    if (existingPath) {
+      const actual = getItem(preview.existing!.id);
+      if (actual.org !== preview.destination.org || actual.project !== preview.destination.project) fail('ASDF_ID_CLASH', 'selected numeric ID belongs to a different tracked scope');
+      const proof = fingerprint(join(existingPath, 'state.json'));
+      location.readSet?.set(proof.path, proof.sha256);
+    }
+    admitted.intake = { preview, source: event.source, authorized: false, step: 0,
+      returnedId: preview.existing?.id ?? null, results: [], preexistingWork: existingPath !== null };
+  } else if (event.kind === 'input-index') {
     if (!work) fail('ASDF_ENGINE_BINDING', 'input index needs an actual work context');
     admitted.indexes = validateInputIndex({ work, snapshot, ticket, base: '', readSet: location.readSet,
       readArtifact: p => verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 }) }, event.source);
@@ -581,6 +597,10 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       if (stat(path)) captureGitMetadata(location, path);
     }
   } else if (event.kind === 'decision') {
+    if (snapshot.plan.mode === 'request' && snapshot.plan.intake && ['create', 'select'].includes(event.decision)) {
+      const preview = admitIntakePreview(location, snapshot, snapshot.plan.intake.source, true);
+      if (!sameValue(preview, snapshot.plan.intake.preview)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'intake preview changed before selection');
+    }
     if (event.decision === 'approve') verifyPublishedDesign(location);
     if (event.stageId === 'pr-review' && event.decision === 'approve') {
       const v = record(proofValue(location, event.source), ['schemaVersion', 'kind', 'subject', 'questionId', 'targetHash', 'repository',
@@ -762,7 +782,9 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     record(v.source, ['kind', 'id', 'observedAt', 'complete'], 'effect source');
     if (!['provider-result', 'host-result', 'local-result'].includes(v.source.kind) || !v.source.id
       || v.source.complete !== true || !Number.isFinite(Date.parse(v.source.observedAt))) fail('ASDF_ENGINE_EFFECT', 'effect observation is incomplete or unidentified');
-    if (event.outcome === 'confirmed' && e.operation === 'create-local-work') {
+    if (snapshot.plan.mode === 'request' && snapshot.plan.intake) {
+      admitIntakeResult(location, snapshot, event, v, admitted);
+    } else if (event.outcome === 'confirmed' && e.operation === 'create-local-work') {
       const w = resolveWork(String(event.returnedId));
       if (w.ref.kind !== 'local' || w.title !== e.inputs.title || w.profile !== e.inputs.profile
         || w.delivery.mode !== e.inputs.delivery
@@ -789,7 +811,82 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       admitted.pr = { id: r.id, repository: r.repository, sourceHead: r.sourceHead, status: r.status, mergeCommit: r.mergeCommit, source: event.source };
     } else if (event.outcome === 'confirmed') fail('ASDF_ENGINE_PROVIDER_ADAPTER_REQUIRED', 'this external operation requires its strict returned-identity adapter; no success is inferred');
   }
+  if (event.kind === 'start' && snapshot.plan.mode === 'request' && snapshot.plan.intake) {
+    const preview = admitIntakePreview(location, snapshot, snapshot.plan.intake.source, true);
+    if (!sameValue(preview, snapshot.plan.intake.preview)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'intake preview changed before action');
+  }
   return admitted;
+}
+
+function admitIntakePreview(location: EngineLocation, snapshot: WorkflowSnapshot, proof: FileProof, requireRoot: boolean) {
+  const value = record(proofValue(location, proof), ['schemaVersion', 'kind', 'subject', 'process', 'items', 'draft'], 'intake preview source');
+  if (value.schemaVersion !== 2 || value.kind !== 'intake-preview' || !sameValue(value.subject, snapshot.subject)) {
+    fail('ASDF_INTAKE_REQUEST', 'preview must be bound to this exact request');
+  }
+  const process = parseProcess(proofValue(location, parseProof(value.process)));
+  const selected = value.draft?.existing ?? value.draft?.parent;
+  if (selected) {
+    const items = validateItemObservation(proofValue(location, parseProof(value.items)), process);
+    if (!items.some(i => sameValue(i, selected))) fail('ASDF_INTAKE_SCOPE', 'parent/selection differs from the actual source-bound item read');
+  } else if (value.items !== undefined) fail('ASDF_INTAKE_INVALID', 'unexpected item read for a parentless creation');
+  const preview = value.draft?.existing
+    ? (record(value.draft, ['existing'], 'existing selection'), existingPreview(process, value.draft.existing))
+    : creationPreview(process, value.draft);
+  if (requireRoot && !intakeRoots().destinations.some(d => d.id === preview.destination.id)) {
+    fail('ASDF_INTAKE_STALE', 'configured destination changed; choose a current root before mutation');
+  }
+  const selection = snapshot.plan.mode === 'request' ? snapshot.plan.selection : null;
+  if (preview.kind === 'task' && !(preview.existing?.parentId ?? preview.parent?.id)
+    && selection?.profile !== 'express' && selection?.options.variant !== 'small') {
+    fail('ASDF_INTAKE_PARENT', 'complex tracked Tasks/Bugs need their actual governing parent; local work does not');
+  }
+  return preview;
+}
+export function prepareIntakeEnrollment(location: EngineLocation, snapshot: WorkflowSnapshot): import('./backlogIntake.ts').BacklogItem {
+  if (snapshot.plan.mode !== 'request' || !snapshot.plan.intake) fail('ASDF_INTAKE_REQUEST', 'exact intake request required');
+  const intake = snapshot.plan.intake, p = admitIntakePreview(location, snapshot, intake.source, false);
+  if (!sameValue(p, intake.preview) || !intake.authorized || !intake.returnedId
+    || p.recipe[intake.step]?.operation !== 'adopt-ado-work') fail('ASDF_ENGINE_EFFECT_PENDING', 'complete the exact provider recipe before enrollment');
+  const candidate = p.existing ?? record(proofValue(location, intake.results.at(-1)!), ['schemaVersion', 'kind', 'subject', 'effectId',
+    'operation', 'outcome', 'returnedId', 'result', 'source'], 'confirmed recipe result').result;
+  for (const source of intake.results) verifyProof(location, source);
+  const r = parseItem(candidate, p.destination);
+  matchIntakeItem(p, r, intake.returnedId, p.existing?.parentId ?? p.parent?.id ?? null);
+  return r;
+}
+function matchIntakeItem(p: import('./backlogIntake.ts').IntakePreview, r: import('./backlogIntake.ts').BacklogItem,
+  returnedId: unknown, parentId: number | null): void {
+  if (r.id !== returnedId || r.type !== p.type || r.title !== p.title || r.assignee !== p.assignee || !r.assignedToMe
+    || r.areaPath !== p.areaPath || r.iterationPath !== p.iterationPath || r.parentId !== parentId
+    || Object.entries(p.fields).some(([k, v]) => !sameValue(r.fields[k], v))) {
+    fail('ASDF_ENGINE_EFFECT', 'actual owner/fields/relation/ID differs from the authorized recipe step');
+  }
+}
+function admitIntakeResult(location: EngineLocation, snapshot: WorkflowSnapshot,
+  event: Extract<EngineEvent, { kind: 'effect-result' }>, value: Record<string, any>, admitted: AdmittedEvent): void {
+  const intake = (snapshot.plan as Extract<typeof snapshot.plan, { mode: 'request' }>).intake!;
+  const p = admitIntakePreview(location, snapshot, intake.source, false), e = snapshot.effects[event.effectId];
+  if (!sameValue(p, intake.preview) || !intake.authorized || !sameValue(e.inputs.preview, intake.source)
+    || e.operation !== p.recipe[intake.step]?.operation) fail('ASDF_ENGINE_EFFECT', 'effect is not the exact authorized recipe step');
+  if (intake.returnedId !== null && event.returnedId !== intake.returnedId) fail('ASDF_ENGINE_EFFECT', 'reconciliation must use the exact previously returned provider ID');
+  if (event.outcome !== 'confirmed') {
+    if (event.returnedId !== null && (!Number.isSafeInteger(event.returnedId) || Number(event.returnedId) < 1)) {
+      fail('ASDF_ENGINE_EFFECT', 'uncertain provider identities must be actual numeric IDs');
+    }
+    return;
+  }
+  const r = parseItem(value.result, p.destination);
+  const step = p.recipe[intake.step];
+  const parentId = step.operation === 'create-ado-work' ? step.parentId : p.existing?.parentId ?? p.parent?.id ?? null;
+  matchIntakeItem(p, r, event.returnedId, parentId);
+  if (step.operation === 'adopt-ado-work' ? value.source.kind !== 'local-result' : value.source.kind !== 'provider-result') fail('ASDF_ENGINE_EFFECT', 'recipe result needs its actual provider/local source');
+  for (const source of intake.results) verifyProof(location, source);
+  if (step.operation === 'adopt-ado-work') {
+    const work = resolveWork(`ado:${r.org}:${r.id}`), state = getItem(r.id);
+    if (state.project !== r.project || state.kind !== p.kind || state.type !== r.type || state.ado.parentId !== r.parentId
+      || work.title !== r.title) fail('ASDF_ENGINE_EFFECT', 'confirmed provider selection differs from the enrolled identity');
+    admitted.resolvedWork = work.key;
+  }
 }
 function verifyCloseoutEffects(location: EngineLocation, snapshot: WorkflowSnapshot): void {
   const work = location.work;

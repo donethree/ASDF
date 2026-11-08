@@ -920,25 +920,18 @@ it('an ADO Feature container approves breakdown once and waits for actual childr
   assert.equal(existsSync(join(work.artifactRoot, 'hld.md')), false);
   assert.equal(a.loadWorkflow(work).snapshot.stages.implementation, undefined);
 });
-it('a bounded ADO creation confirms the actual returned work identity and exact target fields', async () => {
-  await api(); const ctx = newContext(), root = newFolder();
+it('a new bounded ADO creation requires process observations before a direct target can be prepared', async () => {
+  await api(); newContext(); const root = newFolder();
   const adoTarget = { org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', parentId: null,
     assignee: 'user@example.test', areaPath: 'Storage', iterationPath: 'Storage' };
   const opened = cli(root, 'open', { eventId: 'actual-ado-request', request: { title: 'Confirmed ADO fixture', tracking: 'ado',
     adoTarget, selection: { profile: 'feature', options: { delivery: 'pr' } } } });
   assert.equal(opened.code, 0, JSON.stringify(opened));
-  const d = opened.json.directive, s = cli(root, 'start', d.ticket);
-  assert.equal(s.code, 0);
-  newItem({ org: 'contoso', project: 'Storage', id: 481, kind: 'parent', type: 'User Story', title: 'Confirmed ADO fixture' });
-  const proof = file(join(ctx.context, 'engine-requests', d.subject.id), 'evidence/provider-create.json', {
-    schemaVersion: 2, kind: 'effect-observation', subject: d.subject, effectId: d.ticket.effect.effectId,
-    operation: 'create-ado-work', outcome: 'confirmed', returnedId: 481, result: { ...adoTarget, id: 481, assignedToMe: true },
-    source: { kind: 'provider-result', id: 'actual-provider-create-event', complete: true, observedAt: '2026-11-07T08:00:00Z' },
-  });
-  const r = cli(root, 'report', event(s.json, 'effect-result', { effectId: d.ticket.effect.effectId,
-    outcome: 'confirmed', returnedId: 481, source: proof }));
-  assert.equal(r.code, 0, JSON.stringify(r));
-  assert.equal(cli(root, 'next', undefined, ['-Request', d.subject.id]).json.workKey, 'ado:contoso:481');
+  const d = opened.json.directive;
+  assert.equal(d.kind, 'error');
+  assert.equal(d.code, 'ASDF_INTAKE_PROCESS_REQUIRED');
+  assert.equal(cli(root, 'next', undefined, ['-Request', d.subject.id]).json.kind, 'error');
+  assert.deepEqual((await api()).readSnapshot((await api()).requestLocation(d.subject.id))!.effects, {});
 });
 it('answering a technical input question cannot masquerade as a missing approval or verification receipt', async () => {
   const f = await fixture(), d = next(f), s = start(f, d);

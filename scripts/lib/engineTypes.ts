@@ -19,7 +19,8 @@ export type EnginePlan =
   | { mode: 'profile'; compiled: CompiledPlan; selection: Selection; executionMode?: 'container' }
   | { mode: 'legacy'; graphHash: string; stages: CompiledStage[]; originalLifecycle: WorkLifecycle; completedTasks: number[]; executionMode?: 'container' }
   | { mode: 'request'; graphHash: string; title: string; tracking: null | 'local' | 'ado'; workspacePath: string | null;
-      selection: Selection | null; adoTarget: AdoCreationTarget | null; resolvedWork: string | null; canceled: boolean };
+      selection: Selection | null; adoTarget: AdoCreationTarget | null; resolvedWork: string | null; canceled: boolean;
+      intake?: import('./backlogIntake.ts').IntakeState; intakeRequired?: true };
 export interface DecisionTarget { hash: string; artifacts: FileProof[] }
 export interface Question { id: string; prompt: string; choices: string[]; target: DecisionTarget; answerSchema?: { kind: 'text' } }
 export interface StageAttempt {
@@ -32,7 +33,7 @@ export interface StageAttempt {
 }
 export interface EffectRecord {
   schemaVersion: 2; effectId: string; subject: Subject; actionId: string; stageId: string; attemptId: string;
-  operation: 'create-local-work' | 'create-ado-work' | 'create-pr' | 'merge-pr' | 'publish-design' | 'dispatch-worker' | 'register-schedule';
+  operation: 'create-local-work' | 'create-ado-work' | 'link-ado-parent' | 'adopt-ado-work' | 'create-pr' | 'merge-pr' | 'publish-design' | 'dispatch-worker' | 'register-schedule';
   target: Record<string, unknown>; inputs: Record<string, unknown>; reconciliation: Record<string, unknown>;
   status: 'prepared' | 'uncertain' | 'confirmed' | 'not-applied'; returnedId: string | number | null; source: FileProof | null;
 }
@@ -97,6 +98,7 @@ export interface EventBinding {
   stageId: string; attemptId: string; actionId: string;
 }
 export type EngineEvent =
+  | (EventBinding & { kind: 'intake-preview'; source: FileProof })
   | (EventBinding & { kind: 'input-index'; source: FileProof })
   | (EventBinding & { kind: 'sensor-decision'; source: FileProof })
   | (EventBinding & { kind: 'check-execution'; source: FileProof })
@@ -108,7 +110,7 @@ export type EngineEvent =
   | (EventBinding & { kind: 'start'; ticket: ActionTicket })
   | (EventBinding & { kind: 'stage-result'; outcome: 'complete' | 'ready-for-approval' | 'input-required' | 'failed' | 'skip';
       outputs: FileProof[]; evidence: FileProof[]; sensorInputs?: { indexes: FileProof[] }; question?: Question; failure?: { kind: 'infrastructure' | 'check' | 'business'; reason: string; source: FileProof }; reason?: string })
-  | (EventBinding & { kind: 'decision'; decision: 'approve' | 'change' | 'answer' | 'retry' | 'cancel' | 'local' | 'ado'; source: FileProof })
+  | (EventBinding & { kind: 'decision'; decision: 'approve' | 'change' | 'answer' | 'retry' | 'cancel' | 'local' | 'ado' | 'create' | 'select'; source: FileProof })
   | (EventBinding & { kind: 'effect-result'; effectId: string; outcome: 'confirmed' | 'uncertain' | 'not-applied'; returnedId: string | number | null; source: FileProof })
   | (EventBinding & { kind: 'observation'; source: FileProof })
   | (EventBinding & { kind: 'repository-bind'; workspacePath: string; source: FileProof })
@@ -207,6 +209,7 @@ const BINDING = ['schemaVersion', 'eventId', 'subject', 'expectedRevision', 'gra
 export function parseEvent(value: unknown): EngineEvent {
   if (!isObject(value)) invalid('event must be an object');
   const extra: Record<string, string[]> = {
+    'intake-preview': ['source'],
     'input-index': ['source'],
     'sensor-decision': ['source'],
     'check-execution': ['source'],
@@ -246,7 +249,7 @@ export function parseEvent(value: unknown): EngineEvent {
     }
     if (v.reason !== undefined) string(v.reason, 'reason');
     if ((v.outcome === 'failed') !== (v.failure !== undefined) || (v.outcome === 'input-required') !== (v.question !== undefined)) invalid('incompatible result fields');
-  } else if (v.kind === 'rules-refresh' || v.kind === 'check-execution' || v.kind === 'sensor-decision' || v.kind === 'input-index') parseProof(v.source);
+  } else if (v.kind === 'rules-refresh' || v.kind === 'check-execution' || v.kind === 'sensor-decision' || v.kind === 'input-index' || v.kind === 'intake-preview') parseProof(v.source);
   else if (v.kind === 'rule-operation') {
     if (!['candidate', 'approve', 'promote', 'revoke'].includes(v.operation)) invalid('unknown rule operation');
     parseProof(v.source);
@@ -258,7 +261,7 @@ export function parseEvent(value: unknown): EngineEvent {
       if (v.ruleIds !== undefined) invalid('candidate operations cannot carry rule IDs');
     }
   } else if (v.kind === 'decision') {
-    if (!['approve', 'change', 'answer', 'retry', 'cancel', 'local', 'ado'].includes(v.decision)) invalid('unknown decision');
+    if (!['approve', 'change', 'answer', 'retry', 'cancel', 'local', 'ado', 'create', 'select'].includes(v.decision)) invalid('unknown decision');
     parseProof(v.source);
   } else if (v.kind === 'effect-result') {
     if (!['confirmed', 'uncertain', 'not-applied'].includes(v.outcome)) invalid('invalid effect outcome');

@@ -2,13 +2,15 @@ import { readFileSync, rmSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { atomicText, inside, physical } from './localState.ts';
-import { prepareConfig, settingsPath, validateContextPath, withSettingsGuard } from './settings.ts';
+import { prepareConfig, settingsPath, validateContextPath, validateBranchUserName, withSettingsGuard } from './settings.ts';
+import { prepareLocalConfig, validateLocalConfig, type LocalConfig, type LocalConfigInput } from './localConfig.ts';
 import { configRecord, DEFAULT_TYPES, normalizeConfig, type AsdfConfig } from './watchScopes.ts';
 import { fail, same } from './util.ts';
 
 export type SetupPaths = { settingsFile: string; mcpFile: string; copilotSettingsFile: string };
 export type FileSnapshot = { path: string; content: string | null };
-export type SetupDraft = { contextPath: string; config: AsdfConfig; mcp: Record<string, unknown> | null };
+export type SetupDraft = { contextPath: string; config: AsdfConfig; mcp: Record<string, unknown> | null;
+  mode?: 'ado' | 'local'; local?: LocalConfig | LocalConfigInput };
 export type LoadedSetup = { paths: SetupPaths; snapshots: FileSnapshot[]; originalContext: string | null;
   originalConfig: AsdfConfig | null; draft: SetupDraft; pluginWarnings: string[] };
 export type PlannedWrite = FileSnapshot & { nextContent: string };
@@ -44,9 +46,9 @@ function snapshot(loaded: Pick<LoadedSetup, 'snapshots'>, path: string): FileSna
   }
   return found;
 }
-function contextFile(context: string): string {
+function contextFile(context: string, name = 'asdf.config.json'): string {
   const root = canonical(context);
-  const file = canonical(join(context, 'asdf.config.json'));
+  const file = canonical(join(context, name));
   if (!inside(root, file)) fail('ASDF_SETUP_INVALID', 'context config resolves outside the context folder');
   return file;
 }
@@ -57,24 +59,26 @@ function mcpServers(mcp: Record<string, unknown>): Record<string, unknown> {
 export function loadSetup(paths: SetupPaths = {
   settingsFile: settingsPath(), mcpFile: join(homedir(), '.copilot', 'mcp-config.json'),
   copilotSettingsFile: join(homedir(), '.copilot', 'settings.json'),
-}): LoadedSetup {
+}, mode: 'ado' | 'local' = 'ado'): LoadedSetup {
   paths = { ...paths, settingsFile: canonical(paths.settingsFile), copilotSettingsFile: canonical(paths.copilotSettingsFile) };
   const loaded: LoadedSetup = { paths, snapshots: [], originalContext: null, originalConfig: null,
-    draft: { contextPath: '', mcp: null, config: {
+    draft: { contextPath: '', mcp: null, mode, local: { schemaVersion: 2, userName: userInfo().username, workspaces: [] }, config: {
       schemaVersion: 2, userName: userInfo().username, orgs: [], workItemTypes: structuredClone(DEFAULT_TYPES),
       workspaces: [], lockStaleMinutes: 90, maxQuestionsPerRound: 4,
     } }, pluginWarnings: [] };
   const settings = snapshot(loaded, paths.settingsFile);
   if (settings.content !== null) {
     const value = record(settings.content, settings.path);
-    if (value.schemaVersion !== undefined && value.schemaVersion !== 1 && value.schemaVersion !== '1') fail('ASDF_SETUP_INVALID', 'unsupported personal settings schema; setup will not downgrade it');
+    if (value.schemaVersion !== undefined && ![1, '1', 2].includes(value.schemaVersion as any)) fail('ASDF_SETUP_INVALID', 'unsupported personal settings schema; setup will not downgrade it');
     if (typeof value.contextPath !== 'string' || !isAbsolute(value.contextPath)) fail('ASDF_SETUP_INVALID', 'settings need an absolute contextPath');
     loaded.originalContext = resolve(value.contextPath);
     loaded.draft.contextPath = loaded.originalContext;
     const config = snapshot(loaded, contextFile(loaded.originalContext));
-    if (config.content !== null) loaded.originalConfig = normalizeConfig(record(config.content, config.path));
+    if (config.content !== null && mode === 'ado') loaded.originalConfig = normalizeConfig(record(config.content, config.path));
     if (loaded.originalConfig) loaded.draft.config = structuredClone(loaded.originalConfig);
+    loadLocalDraft(loaded);
   }
+
   const plugins = { path: paths.copilotSettingsFile, content: setupStore.read(paths.copilotSettingsFile) };
   if (plugins.content !== null) {
     const settings = record(plugins.content, plugins.path);
@@ -87,6 +91,23 @@ export function loadSetup(paths: SetupPaths = {
     }
   }
   return loaded;
+}
+
+function branchName(loaded: LoadedSetup): string | null {
+  const config = snapshot(loaded, contextFile(loaded.draft.contextPath));
+  if (config.content === null) return null;
+  const value = record(config.content, config.path);
+  if (value.schemaVersion !== 2) fail('ASDF_BRANCH_POLICY', 'ADO branch policy requires config version 2');
+  validateBranchUserName(value.userName);
+  return value.userName;
+}
+function loadLocalDraft(loaded: LoadedSetup): void {
+  const local = snapshot(loaded, contextFile(loaded.draft.contextPath, 'local.config.json'));
+  if (local.content !== null) loaded.draft.local = validateLocalConfig(record(local.content, local.path));
+  else if (loaded.draft.mode === 'local') {
+    const name = branchName(loaded);
+    if (name) loaded.draft.local!.userName = name;
+  }
 }
 
 export function loadSetupMcp(loaded: LoadedSetup): Record<string, unknown> {
@@ -106,7 +127,8 @@ export function selectContext(loaded: LoadedSetup, path: string): LoadedSetup {
   const next = structuredClone(loaded);
   next.draft.contextPath = validated;
   const config = snapshot(next, contextFile(next.draft.contextPath));
-  if (config.content !== null) next.draft.config = normalizeConfig(record(config.content, config.path));
+  if (config.content !== null && next.draft.mode !== 'local') next.draft.config = normalizeConfig(record(config.content, config.path));
+  loadLocalDraft(next);
   return next;
 }
 
@@ -195,8 +217,16 @@ export function prepareSetupSave(input: LoadedSetup): SetupWritePlan {
   const draft = loaded.draft;
   draft.contextPath = validateContextPath(draft.contextPath);
   const target = snapshot(loaded, contextFile(draft.contextPath));
-  draft.config = prepareConfig(draft.config);
-  prepareRequiredMcp(loaded);
+  const localFile = snapshot(loaded, contextFile(draft.contextPath, 'local.config.json'));
+  if (draft.mode === 'local') {
+    draft.local = prepareLocalConfig(draft.local, branchName(loaded));
+  } else {
+    if (localFile.content !== null && validateLocalConfig(record(localFile.content, localFile.path)).userName !== draft.config.userName) {
+      fail('ASDF_BRANCH_POLICY', 'ADO and local userName must agree');
+    }
+    draft.config = prepareConfig(draft.config);
+    prepareRequiredMcp(loaded);
+  }
   const settings = snapshot(loaded, loaded.paths.settingsFile);
   const writes: PlannedWrite[] = [];
   const plan = (s: FileSnapshot, value: unknown) => {
@@ -209,8 +239,10 @@ export function prepareSetupSave(input: LoadedSetup): SetupWritePlan {
     previous.mcpServers ??= {};
     if (JSON.stringify(previous) !== JSON.stringify(draft.mcp)) plan(file, draft.mcp);
   }
-  plan(target, draft.config);
-  plan(settings, { ...(settings.content === null ? {} : record(settings.content, settings.path)), schemaVersion: 1, contextPath: draft.contextPath });
+  if (draft.mode === 'local') plan(localFile, draft.local);
+  else plan(target, draft.config);
+  const previous = settings.content === null ? {} : record(settings.content, settings.path);
+  plan(settings, { ...previous, schemaVersion: previous.schemaVersion ?? 2, contextPath: draft.contextPath });
   return { loaded, draft, writes };
 }
 
