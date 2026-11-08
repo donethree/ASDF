@@ -243,7 +243,7 @@ selection and local work do not gain an identity-lookup requirement.
 New classification selects a profile/eligible variant through engine open or
 explicit plan revision, never writes `route`/`size` patches, and preserves legacy
 resume. Bugfix/Refactor small and Express remain distinct.
-`controller intake` supplies the actual invocation bridge through an explicitly
+`controller intake` supplies the native invocation bridge through discovered
 provided current-host MCP adapter. It retains original results, observes scope
 and maps literal fields to the discovered schema. No adapter means an explicit
 unavailable capability, not a guessed tool call; local work remains available.

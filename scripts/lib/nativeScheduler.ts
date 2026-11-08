@@ -119,14 +119,19 @@ export async function nativeSchedule(input: unknown): Promise<any> {
     }
   }
   if (!w) fail('ASDF_LIVE_NOT_WAITING', 'prepare the selected watch first');
+  const t = transport(work);
+  if (v.operation === 'check') {
+    const manual = v.timer === undefined;
+    const input = manual ? { kind: 'manual-watch-check', workKey: work.key, sessionId: t.sessionId,
+      key: v.key ?? keyOf(w), revision: loadWorkflow(work).snapshot.revision } : v.timer;
+    return tick(work, t, input, bindings, manual);
+  }
   if (!['schedule-list', 'schedule-create', 'schedule-stop'].every(op => bindings.filter(t => t.operation === op).length === 1)) {
     return manual(work, 'Actual session-local list/create/stop scheduling capability is unavailable. Continue and refresh manually; no daemon was started.');
   }
-  const t = transport(work), subject: Subject = { kind: 'work', key: work.key };
-  if (v.operation === 'check') return tick(work, t, v.timer, bindings);
   if (v.key) assertKey(work, v.key);
   if (v.operation === 'suspend') { w = suspend(work, keyOf(w)); t.inventoryJob = undefined; }
-  if (v.operation === 'stop') { w = stop(work, keyOf(w)); t.inventoryJob = undefined; }
+  if (v.operation === 'stop' && w.status !== 'stopped') { w = stop(work, keyOf(w)); t.inventoryJob = undefined; }
   if (['prepare', 'inventory', 'suspend', 'stop'].includes(v.operation)) {
     if (v.operation === 'inventory' || !t.inventoryJob) t.inventoryJob = `schedule-inventory:${randomUUID()}`;
     save(work, t);
@@ -167,7 +172,8 @@ export async function nativeSchedule(input: unknown): Promise<any> {
       t.inventoryJob = undefined; save(work, t);
       return { continuation: 'reconcile', watch: w, mergeAuthorized: false, reason: 'Exact selected schedule cancellation captured. Refresh the complete host inventory before another action.' };
     }
-    if (w.status === 'stopped') return { continuation: 'manual-only', watch: w, mergeAuthorized: false, reason: 'Selected watch stopped; unrelated schedules were retained.' };
+    if (w.status === 'stopped' || w.status === 'working') return { continuation: 'manual-only', watch: w, mergeAuthorized: false,
+      reason: 'Selected watch stopped/suspended; unrelated schedules were retained. Prepare only when this work is waiting again.' };
     if (shared.exact.length === 1) {
       w = bind(work, key, shared.exact[0].id);
       return { continuation: 'scheduled', watch: w, mergeAuthorized: false };
@@ -201,21 +207,23 @@ async function register(work: WorkContext, t: Transport, bindings: NativeTool[],
     throw e;
   }
 }
-async function tick(work: WorkContext, t: Transport, input: any, bindings: NativeTool[]) {
-  const timer = watchTimer(input?.prompt), identity = hashContent(canonical(input));
+async function tick(work: WorkContext, t: Transport, input: any, bindings: NativeTool[], manual = false) {
+  const timer = manual ? { workKey: work.key, sessionId: t.sessionId, ...input.key } : watchTimer(input?.prompt),
+    identity = hashContent(canonical(input));
   if (t.ticks[identity]) return t.ticks[identity];
   if (!timer || timer.workKey !== work.key || timer.sessionId !== t.sessionId || input.sessionId !== t.sessionId
-    || !t.registrations.some(r => r.prompt === input.prompt)) fail('ASDF_LIVE_STALE', 'only the original selected schedule protocol can trigger this watch');
+    || !manual && !t.registrations.some(r => canonical(watchTimer(r.prompt)) === canonical(timer))) fail('ASDF_LIVE_STALE', 'only the original selected schedule protocol can trigger this watch');
   const key = { watchId: timer.watchId, generation: timer.generation }, w = assertKey(work, key);
-  if (w.scheduleId === null) fail('ASDF_LIVE_STALE', 'bind/reconcile the actual host schedule before checking');
+  if (!manual && w.scheduleId === null) fail('ASDF_LIVE_STALE', 'bind/reconcile the actual host schedule before checking');
   if (work.ref.kind === 'local') enterLocalPRCheck(work, key); else enterLiveCheck(work.legacyId!, key, '');
   const capture = saveNative({ kind: 'work', key: work.key }, `timer-${identity}.json`, {
-    schemaVersion: 2, kind: 'native-watch-timer', workKey: work.key, key, scheduleId: w.scheduleId, payload: input });
+    schemaVersion: 2, kind: manual ? 'native-manual-watch-check' : 'native-watch-timer',
+    workKey: work.key, key, scheduleId: w.scheduleId, payload: input });
   const provider = bindings.filter(b => b.operation === 'observation' || b.operation === 'read-pr');
   let succeeded = false, proof: FileProof | null = null;
   if (provider.length === 1) {
     const result = await nativeRefresh(work, provider[0], `timer-read:${identity}`);
-    if (work.ref.kind === 'local') {
+    if (work.ref.kind === 'local' && result.complete === true) {
       const pr = result.signals.pr;
       proof = saveNative({ kind: 'work', key: work.key }, `timer-pr-${identity}.json`, { schemaVersion: 2,
         kind: 'local-pr-watch-observation', workKey: work.key, key, target: (w as any).target,

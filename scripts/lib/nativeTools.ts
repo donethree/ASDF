@@ -101,7 +101,7 @@ export function registerNativeTools(input: unknown) {
   const ids = new Set<string>();
   for (const t of v.tools as NativeTool[]) {
     record(t, ['id', 'connectionId', 'operation', 'parameters', 'fixed', 'fields', 'fieldFormat', 'assignmentFormats',
-      'parent', 'relation', 'toolName', 'inputSchema', 'reads'], 'discovered native binding');
+      'parent', 'relation', 'relationFormat', 'toolName', 'inputSchema', 'reads'], 'discovered native binding');
     string(t.id, 'opaque capability ID'); string(t.connectionId, 'actual transport ID'); string(t.toolName, 'actual tool name');
     if (ids.has(t.id) || !t.inputSchema || !t.parameters || !t.fixed) fail('ASDF_NATIVE_SCHEMA', 'unique binding and actual wire schema required');
     ids.add(t.id);
@@ -112,6 +112,13 @@ export function registerNativeTools(input: unknown) {
   }
   const value = { schemaVersion: 2, kind: 'native-tool-registry', subject, sessionId: c.sessionId,
     selectionId: c.selectionId, tools: v.tools };
+  if (existsSync(registry(subject))) {
+    const prior = JSON.parse(readFileSync(registry(subject), 'utf8'));
+    if (canonical(prior.tools) !== canonical(v.tools)
+      && Object.values(readSnapshot(chatLocation(subject))!.effects).some(e => ['prepared', 'uncertain'].includes(e.status))) {
+      fail('ASDF_NATIVE_PENDING', 'an exact native effect is unresolved; reconcile with its original tool binding before replacing discovery');
+    }
+  }
   atomicJson(registry(subject), value);
   return { registered: v.tools.length, source: fingerprint(registry(subject)), scopeVerified: false, principalVerified: false };
 }
@@ -150,16 +157,23 @@ export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNulla
     current(call);
     if (!existsSync(path)) {
       const index = activeIndex(c.sessionId);
+      let outstanding: { subject: Subject; callId: string }[] = [];
       if (existsSync(index)) {
         const prior = JSON.parse(readFileSync(index, 'utf8'));
         const pending = readCall(prior.subject, prior.callId);
+        outstanding = (prior.calls ?? [{ subject: prior.subject, callId: prior.callId }]).filter((row: any) => {
+          const old = readCall(row.subject, row.callId);
+          return old.state !== 'normalized';
+        });
         if (pending.state !== 'normalized' && !(pending.effect && mutation?.effectId === pending.effect.effectId
           && jobId.startsWith('reconcile:')) && !(operation === 'schedule-list'
           && ['schedule-create', 'schedule-stop'].includes(pending.operation)
           && canonical(pending.subject) === canonical(subject))) fail('ASDF_NATIVE_PENDING', 'one exact host outcome is unresolved; capture/normalize/reconcile it before another call');
       }
+      if (outstanding.length >= 16) fail('ASDF_NATIVE_PENDING', 'reconcile the selected session unresolved calls before preparing another; unrelated tool results are never scanned');
       atomicJson(path, call);
-      atomicJson(index, { schemaVersion: 2, kind: 'native-pending-index', subject, callId, sessionId: c.sessionId });
+      atomicJson(index, { schemaVersion: 2, kind: 'native-pending-index', subject, callId, sessionId: c.sessionId,
+        calls: [...outstanding, { subject, callId }] });
     }
     if (!call.normalized) throw new NativeToolNeeded(call);
     const raw = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.capture!), 'utf8'));
@@ -266,6 +280,7 @@ export function submitNativeTool(input: unknown) {
     if (call.returnedId && normalizedId !== undefined && normalizedId !== call.returnedId) {
       fail('ASDF_PROVIDER_NORMALIZATION', 'normalized identity differs from the actual retained returned ID; reconcile the original result');
     }
+    if (value.result?.url && !strings(data).includes(value.result.url)) fail('ASDF_PROVIDER_NORMALIZATION', 'use the actual returned relation URL; do not construct it from desired scope');
   }
   const path = callPath(subject, call.callId).replace('.json', '.normalized.json');
   const body = { schemaVersion: 2, kind: 'native-tool-normalization', subject, callId: call.callId, capture, value };
@@ -280,12 +295,16 @@ export function captureNativeTool(input: unknown): { proof: FileProof } | null {
   const selected = selectedConversation(v.sessionId), index = selected && activeIndex(v.sessionId);
   if (!index || !existsSync(index)) return null;
   const pending = JSON.parse(readFileSync(index, 'utf8'));
-  if (canonical(pending.subject) !== canonical(selected!.location.subject)) return null;
-  const call = readCall(pending.subject, pending.callId);
-  current(call);
   let args = v.toolArgs;
   try { if (typeof args === 'string') args = JSON.parse(args); } catch { return null; }
-  if (v.toolName !== call.toolName || canonical(args) !== canonical(call.arguments)) return null;
+  const candidates = (pending.calls ?? [{ subject: pending.subject, callId: pending.callId }])
+    .filter((row: any) => canonical(row.subject) === canonical(selected!.location.subject))
+    .map((row: any) => readCall(row.subject, row.callId))
+    .filter((call: NativeCall) => v.toolName === call.toolName && canonical(args) === canonical(call.arguments));
+  if (!candidates.length) return null;
+  if (candidates.length !== 1) fail('ASDF_NATIVE_BINDING', 'several outstanding calls have identical wire arguments; reconcile their original outcomes without guessing call identity');
+  const call = candidates[0] as NativeCall;
+  current(call);
   const path = callPath(call.subject, call.callId).replace('.json', '.capture.json');
   return withDirectoryGuard(`${path}.guard`, () => {
     const fresh = readCall(call.subject, call.callId);

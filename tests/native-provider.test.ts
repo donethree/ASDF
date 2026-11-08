@@ -8,6 +8,8 @@ import { newContext, proofFixture, independentNodeTests, REPO } from './helpers.
 import { runEngine } from '../scripts/lib/engine.ts';
 import { requestLocation, readSnapshot } from '../scripts/lib/engineStore.ts';
 import { captureUserPrompt, selectControllerConversation } from '../scripts/lib/controller.ts';
+import { newItem, itemPath, getItem } from '../scripts/lib/itemStore.ts';
+import { writeFileSync } from 'node:fs';
 
 let sequence = 0;
 const scope = { org: 'contoso', project: 'Storage', scope: { kind: 'project', areaPaths: [] } };
@@ -119,7 +121,8 @@ function completeIntake(f: ReturnType<typeof fixture>, input: object) {
     if (r.value.status !== 'tool-needed') return r.value;
     const p = r.value.call;
     const value = p.operation === 'process' ? processResult : p.operation === 'current-user' ? principal
-      : { complete: true, items: [parent] };
+      : { complete: true, items: [p.arguments.id === 82 ? { ...parent, id: 82, title: 'Owned existing',
+        assignee: principal.assignment.value, assignedToMe: true } : parent] };
     captured(f, p, actualRaw(value), value);
   }
   assert.fail('bounded native intake did not complete');
@@ -174,9 +177,13 @@ it('repair B native create starts exact effect, retains ID immediately and compl
   assert.equal(created.value.directive.operation, 'link-ado-parent');
   p = command(f.root, 'run', { subject: f.subject });
   assert.equal(p.code, 0, JSON.stringify(p));
-  if (p.value.call.operation === 'current-user') {
-    captured(f, p.value.call, actualRaw(principal), principal);
+  for (let n = 0; p.value.call.operation !== 'link-ado-parent' && n < 4; n++) {
+    const value = p.value.call.operation === 'current-user' ? principal
+      : { complete: true, items: [p.value.call.arguments.id === 96 ? item : parent],
+        assignedIdentity: { scheme: principal.scheme, id: principal.id } };
+    captured(f, p.value.call, actualRaw(value), value);
     p = command(f.root, 'run', { subject: f.subject });
+    assert.equal(p.code, 0, JSON.stringify(p));
   }
   assert.deepEqual(p.value.call.arguments, { action: 'link', project: 'Storage', id: 96, linkToId: 81, linkType: 'System.LinkTypes.Hierarchy-Reverse' });
   captured(f, p.value.call, { ...actualRaw({ ...item, parentId: 81 }), id: 96 },
@@ -246,4 +253,87 @@ it('repair B registration metadata cannot supply organization or a changed princ
     value: { connection, scope, result: processResult } });
   assert.equal(unverified.code, 1);
   assert.equal(unverified.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
+});
+it('repair B uncertain native writes cannot be rebound to another discovered tool after normalization', () => {
+  const f = fixture(), p = createPlan(f);
+  captured(f, p, { ...actualRaw({ id: 96 }), id: 96 }, { outcome: 'uncertain', returnedId: 96, result: null });
+  const changed = command(f.root, 'tools', { subject: f.subject,
+    tools: tools.map(t => t.id === 'create' ? { ...t, toolName: 'different-prefix.write' } : t) });
+  assert.equal(changed.code, 1, JSON.stringify(changed));
+  assert.equal(changed.value.error, 'ASDF_NATIVE_PENDING');
+});
+it('repair B native existing owned selection needs no current-principal capability and preserves v1 route', () => {
+  const f = fixture(tools.filter(t => t.operation !== 'current-user'));
+  newItem({ id: 82, org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', title: 'Owned existing' });
+  const path = join(itemPath(82)!, 'state.json'), historical = JSON.parse(readFileSync(path, 'utf8'));
+  historical.schemaVersion = 1; historical.size = 'one'; historical.route = 'full';
+  writeFileSync(path, JSON.stringify(historical, null, 2) + '\n');
+  const preview = completeIntake(f, { operation: 'preview', scope, levelId: 'requirements', existing: { id: 82 } });
+  const d = preview.directive;
+  assert.equal(command(f.root, 'prepare', { subject: f.subject }).code, 0);
+  const capture = captureUserPrompt({ sessionId: 'native-provider-session', timestamp: Date.now(), cwd: f.ctx.src,
+    prompt: 'Select this existing owned work.' })!.proof;
+  const selected = command(f.root, 'respond', { subject: f.subject, questionId: d.questionId,
+    targetHash: d.target.hash, decision: 'select', answer: 'select', capture });
+  assert.equal(selected.code, 0, JSON.stringify(selected));
+  const adopted = command(f.root, 'run', { subject: f.subject });
+  assert.equal(adopted.code, 0, JSON.stringify(adopted));
+  assert.equal(adopted.value.workKey, 'ado:contoso:82');
+  assert.equal(getItem(82).schemaVersion, 1);
+  assert.equal(getItem(82).route, 'full');
+  assert.equal(getItem(82).size, 'one');
+});
+it('repair B native revision parent link uses original child revision and actual parent URL', () => {
+  const revisionTools = tools.map(t => t.id !== 'link' ? t : { ...t, fixed: { action: 'update' },
+    relationFormat: 'revision-update', parameters: { project: 'project', id: 'id', updates: 'updates' },
+    inputSchema: schema({ action: str, project: str, id: int,
+      updates: { type: 'array', items: schema({ op: str, path: str, value: {} }, ['op', 'path', 'value']) } }, ['action', 'id', 'updates']) });
+  const f = fixture(revisionTools as any), create = createPlan(f);
+  const item = { ...parent, id: 96, type: 'Task', title: 'Owned repair', assignee: principal.assignment.value,
+    assignedToMe: true, fields: { 'Custom.Cost': 3 } };
+  captured(f, create, { ...actualRaw(item), id: 96 }, { item, assignedIdentity: { scheme: principal.scheme, id: principal.id } });
+  assert.equal(command(f.root, 'run', { subject: f.subject }).code, 0);
+  let p = command(f.root, 'run', { subject: f.subject });
+  for (let n = 0; p.value.call.operation !== 'link-ado-parent' && n < 4; n++) {
+    const value = p.value.call.operation === 'current-user' ? principal
+      : { complete: true, items: [p.value.call.arguments.id === 96 ? item : parent],
+        assignedIdentity: { scheme: principal.scheme, id: principal.id },
+        url: `https://dev.azure.com/contoso/Storage/_apis/wit/workItems/${p.value.call.arguments.id}` };
+    captured(f, p.value.call, actualRaw(value), value);
+    p = command(f.root, 'run', { subject: f.subject });
+    assert.equal(p.code, 0, JSON.stringify(p));
+  }
+  assert.deepEqual(p.value.call.arguments, { action: 'update', project: 'Storage', id: 96, updates: [
+    { op: 'Test', path: '/rev', value: 4 },
+    { op: 'Add', path: '/relations/-', value: { rel: 'System.LinkTypes.Hierarchy-Reverse',
+      url: 'https://dev.azure.com/contoso/Storage/_apis/wit/workItems/81' } },
+  ] });
+});
+it('repair B native MCP TextContent retains its actual returned ID before typed normalization', () => {
+  const f = fixture(), p = createPlan(f);
+  const raw = { content: [{ type: 'text', text: JSON.stringify({ ...actualRaw({ id: 96 }), id: 96 }) }], isError: false };
+  const state = captureOnly(f, p, raw);
+  assert.equal(state.returnedId, 96);
+  assert.equal(Object.values(readSnapshot(requestLocation(f.subject.id))!.effects)[0].returnedId, 96);
+});
+it('repair B wrong normalized provider ID is rejected before freezing its projection', () => {
+  const f = fixture(), p = createPlan(f), state = captureOnly(f, p, { ...actualRaw({ id: 96 }), id: 96 });
+  const r = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: { id: 97 } } });
+  assert.equal(r.code, 1, JSON.stringify(r));
+  assert.equal(r.value.error, 'ASDF_PROVIDER_NORMALIZATION');
+});
+it('repair B invented relation URL is rejected against original parent evidence', () => {
+  const f = fixture(), input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
+  let p = command(f.root, 'intake', input);
+  captured(f, p.value.call, actualRaw(processResult), processResult);
+  p = command(f.root, 'intake', input);
+  captured(f, p.value.call, actualRaw(principal), principal);
+  p = command(f.root, 'intake', input);
+  const value = { complete: true, items: [parent], url: 'https://dev.azure.com/contoso/Storage/_apis/wit/workItems/81' };
+  const state = captureOnly(f, p.value.call, actualRaw(value));
+  const r = command(f.root, 'tool-submit', { subject: f.subject, callId: p.value.call.callId, capture: state.capture,
+    value: { connection, scope, result: { ...value, url: 'https://dev.azure.com/contoso/Storage/_apis/wit/workItems/82' } } });
+  assert.equal(r.code, 1, JSON.stringify(r));
+  assert.equal(r.value.error, 'ASDF_PROVIDER_NORMALIZATION');
 });

@@ -792,7 +792,8 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
         || !values.some(value => value === b.repositoryId || value.includes(`/repositories/${b.repositoryId}`))) {
         fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'source/target refs, commits and repository identity must occur in original observations, not metadata');
       }
-      if (snapshot.prTarget && work.delivery.prId && snapshot.prTarget.targetRefName !== b.targetRefName) fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'an existing PR stays bound to its actual target branch');
+      if (snapshot.prTarget && work.delivery.prId && (snapshot.prTarget.targetRefName !== b.targetRefName
+        || snapshot.prTarget.repositoryId !== b.repositoryId)) fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'an existing PR stays bound to its actual repository and target branch');
       return { ...admitted, execution, sourceIdentity: `native-pr-target:${event.source.sha256}`, sourceHash: event.source.sha256,
         prTarget: { connectionId: b.connectionId, repositoryId: b.repositoryId,
         sourceRefName: b.sourceRefName, sourceHead: b.sourceHead, targetRefName: b.targetRefName, targetHead: b.targetHead, source: event.source } };
@@ -1040,7 +1041,7 @@ export function prepareIntakeEnrollment(location: EngineLocation, snapshot: Work
   matchIntakeItem(p, r, intake.returnedId, p.existing?.parentId ?? p.parent?.id ?? null);
   return r;
 }
-function matchIntakeItem(p: import('./backlogIntake.ts').IntakePreview, r: import('./backlogIntake.ts').BacklogItem,
+export function matchIntakeItem(p: import('./backlogIntake.ts').IntakePreview, r: import('./backlogIntake.ts').BacklogItem,
   returnedId: unknown, parentId: number | null): void {
   if (r.id !== returnedId || r.type !== p.type || r.title !== p.title || r.assignee !== p.assignee || !r.assignedToMe
     || r.areaPath !== p.areaPath || r.iterationPath !== p.iterationPath || r.parentId !== parentId

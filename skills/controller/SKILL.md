@@ -19,7 +19,8 @@ evidence. A worker is not an approval or check executor.
 2. No work ID: `engine open -File <request.json>` records the bounded request.
    Its tracking choices are configured backlog destinations or local work.
    An already answered local choice goes directly into `request.tracking`.
-   Use `controller intake` with an actual MCP adapter for hierarchy/preview;
+   Use the [native tool contract](native-tools.md) and `controller intake`
+   for hierarchy/preview, with no user-authored adapter module;
    or `controller run` for the engine's exact local/adoption effect.
 3. Associate the explicitly selected subject with this conversation using
    `controller select-session`. Its source is the original
@@ -33,7 +34,15 @@ evidence. A worker is not an approval or check executor.
    Declare the host's actual capabilities, including the separate task-review
    executor for implementation. It checks capabilities and loads context before
    starting the current action. An adapter can also supply preparation context.
-   `controller run` with an actual host adapter executes one action.
+   `controller run` executes a native provider effect through the discovered
+   tool contract. An optional actual host adapter executes embedded actions.
+
+Native provider and scheduler calls follow [native-tools.md](native-tools.md):
+register actual discovered schemas, prepare/start the exact host call, capture
+its original result and submit its typed projection. Missing principal evidence
+disables creation only. PR source/target preflight uses actual reads before
+mutation; autocomplete is not completion. `controller schedule` inventories
+and binds actual selected-watch IDs; timer protocol is never a human answer.
 
 ## Selected worker and result
 

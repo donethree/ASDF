@@ -12,6 +12,8 @@ import { runBaseline } from '../scripts/lib/sdd.ts';
 import { runEngine, loadWorkflow } from '../scripts/lib/engine.ts';
 import { runController, selectControllerConversation } from '../scripts/lib/controller.ts';
 import stageHost from './fixtures/controller-host.ts';
+import { localPRFixture } from './task7-helpers.ts';
+import { prepareLocalPRWait } from '../scripts/lib/localPRWatch.ts';
 
 let sequence = 0;
 const schema = (properties: object, required: string[]) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -105,7 +107,7 @@ function captured(f: Awaited<ReturnType<typeof fixture>>, p: any, original: unkn
 }
 const raw = (result: any) => ({ ...result, url: 'https://dev.azure.com/contoso/Storage/_apis/git/repositories/repo-guid', project: 'Storage' });
 it('repair B native PR binds actual source and target before creation, reconciles exact ID and never treats autocomplete as merged', async () => {
-  const f = await fixture(), originalNext = JSON.parse(runEngine(['next', '-Work', f.work.key]).output);
+  const f = await fixture();
   const missing = cli(f.root, 'run', { subject: f.subject });
   assert.equal(missing.code, 1);
   assert.deepEqual(loadWorkflow(f.work).snapshot.effects, {}, 'missing target binding must preflight before effect start');
@@ -125,6 +127,15 @@ it('repair B native PR binds actual source and target before creation, reconcile
   assert.equal(bound.value.binding.targetRefName, 'refs/heads/main');
   p = cli(f.root, 'run', { subject: f.subject });
   assert.equal(p.code, 0, JSON.stringify(p));
+  for (let n = 0; p.value.call.operation === 'pr-target' || p.value.call.operation === 'process-source'; n++) {
+    assert.ok(n < 3);
+    assert.deepEqual(loadWorkflow(f.work).snapshot.effects, {}, 'fresh target preflight does not start a mutation');
+    const result = p.value.call.arguments.branchName === 'refs/heads/main' ? { name: 'refs/heads/main', commit: { commitId: f.base } }
+      : { ...target, name: target.sourceRefName, commit: { commitId: f.head } };
+    captured(f, p.value.call, raw(result), p.value.call.operation === 'process-source' ? { complete: true } : target);
+    p = cli(f.root, 'run', { subject: f.subject });
+    assert.equal(p.code, 0, JSON.stringify(p));
+  }
   assert.deepEqual(p.value.call.arguments, { action: 'create', project: 'Storage', repositoryId: 'repo-guid',
     sourceRefName: 'refs/heads/user/jdoe/native-pr', targetRefName: 'refs/heads/main', title: 'Exactly scoped native PR' });
   assert.equal('workItems' in p.value.call.arguments, false);
@@ -148,6 +159,14 @@ it('repair B native PR binds actual source and target before creation, reconcile
   assert.equal(cli(f.root, 'refresh', { subject: f.subject }).code, 0);
   p = cli(f.root, 'run', { subject: f.subject });
   assert.equal(p.code, 0, JSON.stringify(p));
+  for (let n = 0; p.value.call.operation === 'pr-target' || p.value.call.operation === 'process-source'; n++) {
+    assert.ok(n < 3);
+    const result = p.value.call.arguments.branchName === 'refs/heads/main' ? { name: 'refs/heads/main', commit: { commitId: f.base } }
+      : { ...target, name: target.sourceRefName, commit: { commitId: f.head } };
+    captured(f, p.value.call, raw(result), p.value.call.operation === 'process-source' ? { complete: true } : target);
+    p = cli(f.root, 'run', { subject: f.subject });
+    assert.equal(p.code, 0, JSON.stringify(p));
+  }
   assert.equal(p.value.call.operation, 'merge-pr');
   assert.deepEqual(p.value.call.arguments, { action: 'update', autoComplete: true, deleteSourceBranch: false,
     transitionWorkItems: false, project: 'Storage', repositoryId: 'repo-guid', pullRequestId: 404 });
@@ -164,5 +183,30 @@ it('repair B native PR binds actual source and target before creation, reconcile
   const complete = cli(f.root, 'reconcile', { subject: f.subject });
   assert.equal(complete.code, 0, JSON.stringify(complete));
   assert.equal(resolveWork(f.work.key).lifecycle.stage, 'merged');
-  assert.notEqual(originalNext.ticket.actionId, '', 'actual owning engine supplied the original action');
+  const createEffect = Object.values(loadWorkflow(f.work).snapshot.effects).find(e => e.operation === 'create-pr')!;
+  assert.equal((createEffect.target.binding as any).sourceRefName, target.sourceRefName);
+  assert.equal((createEffect.target.binding as any).targetRefName, target.targetRefName);
+});
+it('repair B native PR explicit refresh prepares a new actual target read instead of replaying an old binding', () => {
+  const local = localPRFixture();
+  independentNodeTests(() => runBaseline(local.work, '', 'node --version'));
+  prepareLocalPRWait(local.work, local.threadId, local.key);
+  const subject = { kind: 'work' as const, key: local.key };
+  selectControllerConversation({ subject, observation: { sessionId: 'native-pr-session', timestamp: Date.now(),
+    cwd: local.ctx.workspace, prompt: 'Refresh only this selected actual PR target.' } });
+  const f = { ...local, subject, head: git('-C', local.ctx.workspace, 'rev-parse', 'HEAD') } as any;
+  assert.equal(cli(f.root, 'tools', { subject, tools: tools.filter(t => t.operation === 'pr-target') }).code, 0);
+  const target = { repository: repo, repositoryId: 'repo-guid', sourceRefName: 'refs/heads/user/jdoe/local',
+    sourceHead: f.head, targetRefName: 'refs/heads/main', targetHead: f.head };
+  const input = { subject, targetRefName: target.targetRefName };
+  let r = cli(f.root, 'pr-target', input);
+  captured(f, r.value.call, raw({ name: 'refs/heads/main', commit: { commitId: f.head } }), { complete: true });
+  r = cli(f.root, 'pr-target', input);
+  captured(f, r.value.call, raw(target), target);
+  assert.equal(cli(f.root, 'pr-target', input).code, 0);
+  const refresh = cli(f.root, 'pr-target', { ...input, refresh: true });
+  assert.equal(refresh.code, 0, JSON.stringify(refresh));
+  assert.equal(refresh.value.status, 'tool-needed');
+  assert.notEqual(refresh.value.call.callId, r.value.call.callId);
+  assert.equal(refresh.value.call.operation, 'process-source');
 });

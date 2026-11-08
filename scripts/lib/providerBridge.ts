@@ -4,10 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicJson } from './localState.ts';
-import { fingerprint, verifyProof } from './engineEvidence.ts';
+import { fingerprint, verifyProof, matchIntakeItem } from './engineEvidence.ts';
 import { requestLocation, workLocation, enginePath, readSnapshot } from './engineStore.ts';
 import { runEngine } from './engine.ts';
-import { browseRequest, browsePage, parseProcess, type Connection, type CurrentUser, type ProcessObservation } from './backlogIntake.ts';
+import { browseRequest, browsePage, parseProcess, parseItem, type Connection, type CurrentUser, type ProcessObservation, type IntakePreview } from './backlogIntake.ts';
 import { canonical, hashContent } from './harness.ts';
 import { fail, AsdfError } from './util.ts';
 import { record, parseProof, type FileProof, type ActionTicket } from './engineTypes.ts';
@@ -20,10 +20,11 @@ export interface McpCapability {
   id: string; connectionId: string;
   operation: 'process' | 'page' | 'items' | 'current-user' | 'create-ado-work' | 'link-ado-parent' | 'read-effect' | 'create-pr' | 'merge-pr' | 'pr-target';
   parameters: Partial<Record<'org' | 'project' | 'type' | 'fields' | 'id' | 'parentId' | 'relation' | 'level' | 'cursor' | 'breadcrumb'
-    | 'repository' | 'sourceRef' | 'targetRef' | 'title' | 'description', string>>;
+    | 'repository' | 'sourceRef' | 'targetRef' | 'title' | 'description' | 'updates', string>>;
   fixed: Record<string, unknown>;
   fields?: string[]; fieldFormat?: 'object' | 'name-value-array'; assignmentFormats?: CurrentUser['assignment']['format'][];
   parent?: boolean; relation?: string;
+  relationFormat?: 'link' | 'revision-update';
 }
 export interface McpCall {
   connection: Connection; scope: WatchSource; observedAt: string; nativeCallId?: string; result: unknown; original?: unknown;
@@ -146,9 +147,10 @@ export async function preflightProviderEffect(effect: NonNullable<ActionTicket['
   if (!['create-ado-work', 'link-ado-parent'].includes(effect.operation)) fail('ASDF_PROVIDER_CAPABILITY', `unsupported actual operation ${effect.operation}`);
   const capabilities = (await runtime.discover()).filter(c => c.connectionId === p.connection.id);
   const capability = select(capabilities, effect.operation as McpCapability['operation'], effect.target.capabilityId);
-  const args = argumentsFor(capability, effect.operation === 'create-ado-work'
+  const values = effect.operation === 'create-ado-work'
     ? { org: p.destination.org, project: p.destination.project, type: p.type, fields: effect.inputs.fields, parentId: effect.target.parentId }
-    : { org: p.destination.org, project: p.destination.project, id: effect.target.id, parentId: effect.target.parentId, relation: effect.target.relation });
+    : (await linkArguments(effect, runtime, capabilities, p, refreshIdentity)).values;
+  const args = argumentsFor(capability, values);
   runtime.validate?.(capability, args);
   if (p.mode === 'create') {
     const user = select(capabilities, 'current-user');
@@ -177,9 +179,11 @@ export async function providerEffectBridge(i: Invocation, reconcile: boolean, ru
   const id = snapshot.effects[effect.effectId]?.returnedId ?? effect.target.id;
   if (reconcile && !id) fail('ASDF_ENGINE_EFFECT_PENDING', 'no returned provider ID or uniquely queryable effect identity; verify the created item before any retry');
   const capability = select(capabilities, operation as McpCapability['operation'], reconcile ? undefined : effect.target.capabilityId);
+  const link = !reconcile && effect.operation === 'link-ado-parent'
+    ? await linkArguments(effect, runtime, capabilities, p, false) : null;
   const values = reconcile ? { org: p.destination.org, project: p.destination.project, id }
     : effect.operation === 'create-ado-work' ? { org: p.destination.org, project: p.destination.project, type: p.type, fields: effect.inputs.fields,
-      parentId: effect.target.parentId } : { org: p.destination.org, project: p.destination.project, id, parentId: effect.target.parentId, relation: effect.target.relation };
+      parentId: effect.target.parentId } : link!.values;
   const verifySources = () => {
     const preview = JSON.parse(readFileSync(verifyProof(l, effect.inputs.preview as FileProof), 'utf8'));
     verifyProof(l, preview.process);
@@ -202,7 +206,7 @@ export async function providerEffectBridge(i: Invocation, reconcile: boolean, ru
   }
   verifySources();
   let returned;
-  try { returned = await call(runtime, l.root, capability, values, p.destination); }
+  try { returned = link?.alreadyLinked ?? await call(runtime, l.root, capability, values, p.destination); }
   catch (error) {
     if ((error as any).code === 'ASDF_NATIVE_TOOL_NEEDED') throw error;
     const e = error as any, observationId = randomUUID(), observedAt = new Date().toISOString();
@@ -235,6 +239,34 @@ export async function providerEffectBridge(i: Invocation, reconcile: boolean, ru
     source: { kind: 'provider-result', id: returned.id, observedAt: returned.returned.observedAt, complete: true } });
   save(l.root, 'effect-normalization', { schemaVersion: 2, kind: 'mcp-normalization', original: returned.original, observation: proof });
   return parseProof(proof);
+}
+async function linkArguments(effect: NonNullable<ActionTicket['effect']>, runtime: McpRuntime, capabilities: McpCapability[],
+  p: IntakePreview, refresh: boolean) {
+  const c = select(capabilities, 'link-ado-parent', effect.target.capabilityId);
+  const common = { org: p.destination.org, project: p.destination.project, id: effect.target.id };
+  if (!refresh && c.relationFormat !== 'revision-update') return { values: { ...common, parentId: effect.target.parentId, relation: effect.target.relation }, alreadyLinked: null };
+  const root = requestLocation((effect.subject as { id: string }).id).root, reader = select(capabilities, 'items');
+  const childRead = await call(runtime, root, reader, common, p.destination);
+  const parentRead = await call(runtime, root, reader, { ...common, id: effect.target.parentId }, p.destination);
+  const child = (childRead.value as any)?.complete === true && (childRead.value as any).items?.find((r: any) => r.id === effect.target.id);
+  const parent = (parentRead.value as any)?.complete === true && (parentRead.value as any).items?.find((r: any) => r.id === effect.target.parentId);
+  if (!child || !parent) fail('ASDF_PROVIDER_CAPABILITY', 'complete exact current child and parent reads are required before a relation mutation');
+  const actual = parseItem(child, p.destination), actualParent = parseItem(parent, p.destination);
+  matchIntakeItem(p, actual, effect.target.id, actual.parentId);
+  if (actual.parentId !== null && actual.parentId !== effect.target.parentId || actualParent.type !== p.parent?.type) {
+    fail('ASDF_INTAKE_PARENT', 'current relation/parent type differs from the authorized hierarchy; no link mutation was started');
+  }
+  const alreadyLinked = actual.parentId === effect.target.parentId
+    ? { ...childRead, value: { item: actual, assignedIdentity: (childRead.value as any).assignedIdentity } } : null;
+  const parentUrl = (parentRead.value as any).url;
+  if (c.relationFormat === 'revision-update' && typeof parentUrl !== 'string') {
+    fail('ASDF_PROVIDER_CAPABILITY', 'revision link needs the actual parent URL from the selected provider read; no URL is invented');
+  }
+  const values = c.relationFormat === 'revision-update' ? { ...common, updates: [
+    { op: 'Test', path: '/rev', value: actual.revision },
+    { op: 'Add', path: '/relations/-', value: { rel: effect.target.relation, url: parentUrl } },
+  ] } : { ...common, parentId: effect.target.parentId, relation: effect.target.relation };
+  return { values, alreadyLinked };
 }
 async function prEffectArguments(effect: NonNullable<ActionTicket['effect']>, runtime: McpRuntime, reconcile: boolean) {
   if (effect.subject.kind !== 'work' || !['create-pr', 'merge-pr'].includes(effect.operation)) fail('ASDF_PROVIDER_CAPABILITY', 'this is not a selected native PR effect');

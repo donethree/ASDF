@@ -848,6 +848,13 @@ export async function liveController(input: unknown, host: ControllerHost) {
   if (work.ref.kind !== 'local') fail('ASDF_WORK_REFERENCE', 'use the existing numeric live adapters for ADO work');
   let watch = v.operation === 'prepare' ? prepareLocalPRWait(work, v.threadId, v.rootWorkKey) : readLocalPRWatch(work);
   if (!watch) fail('ASDF_LIVE_STALE', 'prepare this actual PR wait first');
+  let scheduling: 'available' | 'unavailable' = 'unavailable';
+  if (loadWorkflow(work).snapshot.nativeConversation) {
+    try {
+      const bindings = nativeTools({ kind: 'work', key: work.key });
+      if (['schedule-list', 'schedule-create', 'schedule-stop'].every(op => bindings.filter(b => b.operation === op).length === 1)) scheduling = 'available';
+    } catch (e) { if ((e as any).code !== 'ASDF_PROVIDER_CAPABILITY') throw e; }
+  }
   const key = v.key ?? { watchId: watch.watchId, generation: watch.generation };
   if (v.operation === 'check') {
     watch = enterLocalPRCheck(work, key);
@@ -866,9 +873,9 @@ export async function liveController(input: unknown, host: ControllerHost) {
       graphHash: graphHash(snapshot.plan),
       stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow' } as ActionTicket;
     engine('observe', snapshot.subject, bind(t, 'observation', { source: fingerprint(source) }, `live-${fingerprint(source).sha256}`));
-    watch = finishLocalPRCheck(resolveWork(work.key), key, fingerprint(proof), undefined, true);
+    watch = finishLocalPRCheck(resolveWork(work.key), key, fingerprint(proof), undefined, scheduling === 'unavailable');
   } else if (v.operation !== 'prepare') fail('ASDF_LIVE_INVALID', 'choose bounded prepare or check');
-  return { watch, ...localPRWatchActions(resolveWork(work.key), { watchId: watch.watchId, generation: watch.generation }, { scheduling: 'unavailable' }),
+  return { watch, ...localPRWatchActions(resolveWork(work.key), { watchId: watch.watchId, generation: watch.generation }, { scheduling }),
     directive: engine('next', { kind: 'work', key: work.key }) };
 }
 export async function refreshController(subject: Subject, host: ControllerHost) {
@@ -897,10 +904,23 @@ async function nativeIntake(input: any) {
   return result;
 }
 async function nativeEffect(subject: Subject, reconcile: boolean, base?: string) {
-  const l = location(subject), d: Directive = engine('next', subject), s = readSnapshot(l)!;
-  const effect = d.kind === 'run-stage' ? d.ticket.effect : d.kind === 'reconcile' ? s.effects[d.id] : null;
+  const l = location(subject);
+  let d: Directive = engine('next', subject), s = readSnapshot(l)!;
+  let effect = d.kind === 'run-stage' ? d.ticket.effect : d.kind === 'reconcile' ? s.effects[d.id] : null;
   if (!effect || ['create-local-work', 'adopt-ado-work'].includes(effect.operation)) {
     return reconcile ? reconcileController(subject) : runController(subject, {}, base);
+  }
+  if (subject.kind === 'work' && d.kind === 'run-stage' && ['create-pr', 'merge-pr'].includes(effect.operation)) {
+    await preflightProviderEffect(effect, nativeRuntime(subject, `pr-capability:${effect.effectId}`));
+    const marker = pathFor(subject, effect.actionId, `pr-preflight-${hashContent(s.nativeConversation!.selectionId)}.json`);
+    if (!existsSync(marker)) {
+      await nativePRTarget({ subject, targetRefName: s.prTarget!.targetRefName, refresh: true });
+      d = engine('next', subject); s = readSnapshot(l)!;
+      if (d.kind !== 'run-stage' || !d.ticket.effect) return { status: d.kind, directive: d };
+      effect = d.ticket.effect;
+      immutableJson(marker, { schemaVersion: 2, kind: 'native-pr-preflight', subject, actionId: effect.actionId,
+        selectionId: s.nativeConversation!.selectionId, binding: s.prTarget, observedRevision: s.revision });
+    }
   }
   const jobId = `${reconcile ? 'reconcile' : 'effect'}:${effect.effectId}${reconcile ? `:${s.revision}` : ''}`;
   const runtime = nativeRuntime(subject, jobId, effect), resultPath = nativeJob(subject, jobId);
@@ -934,7 +954,7 @@ async function nativeEffect(subject: Subject, reconcile: boolean, base?: string)
   return result;
 }
 async function nativePRTarget(input: unknown) {
-  const v = record(input, ['subject', 'targetRefName'], 'actual native PR target selection'), subject = parseSubject(v.subject);
+  const v = record(input, ['subject', 'targetRefName', 'refresh'], 'actual native PR target selection'), subject = parseSubject(v.subject);
   if (subject.kind !== 'work') fail('ASDF_WORK_REFERENCE', 'PR delivery belongs to actual selected work');
   const work = resolveWork(subject.key), execution = workExecutionContext(work);
   if (work.delivery.mode !== 'pr' || !/^refs\/heads\/[^\s]+$/.test(v.targetRefName)) {
@@ -946,7 +966,17 @@ async function nativePRTarget(input: unknown) {
   if (!tool.parameters.targetRef && !tool.reads?.some(r => Object.values(r.arguments).includes(v.targetRefName))) {
     fail('ASDF_PROVIDER_CAPABILITY', 'the discovered read recipe does not include this exact target branch');
   }
-  const jobId = `pr-target:${hashContent(canonical({ subject, head: execution.head, targetRefName: v.targetRefName }))}`;
+  if (v.refresh !== undefined && typeof v.refresh !== 'boolean') fail('ASDF_CONTROLLER_ARGUMENT', 'refresh is a boolean, not approval or a caller timestamp');
+  const refreshPath = pathFor(subject, 'native-pr-target-refresh', 'pending.json');
+  const request = { subject, head: execution.head, targetRefName: v.targetRefName,
+    selectionId: readSnapshot(location(subject))!.nativeConversation!.selectionId };
+  let jobId = `pr-target:${hashContent(canonical(request))}`;
+  if (v.refresh) {
+    const prior = existsSync(refreshPath) ? JSON.parse(readFileSync(refreshPath, 'utf8')) : null;
+    if (prior?.pending && canonical(prior.request) !== canonical(request)) fail('ASDF_NATIVE_PENDING', 'finish the exact pending target read before changing its selection');
+    jobId = prior?.pending ? prior.jobId : `pr-target-refresh:${randomUUID()}`;
+    if (!prior?.pending) atomicJson(refreshPath, { schemaVersion: 2, kind: 'native-pr-target-refresh', request, jobId, pending: true });
+  }
   const runtime = nativeRuntime(subject, jobId), l = location(subject);
   const args = argumentsFor(tool as any, { org: work.delivery.repository.org, project: work.delivery.repository.project,
     repository: work.delivery.repository.name, sourceRef, ...(tool.parameters.targetRef ? { targetRef: v.targetRefName } : {}) });
@@ -966,7 +996,10 @@ async function nativePRTarget(input: unknown) {
     graphHash: graphHash(s.plan), stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow',
     kind: 'observation', source: fingerprint(source) };
   immutableJson(eventPath, event);
-  return { mutation: engine('observe', subject, event), binding: b, directive: engine('next', subject) };
+  const result = { mutation: engine('observe', subject, event), binding: b, directive: engine('next', subject) };
+  if (v.refresh) atomicJson(refreshPath, { schemaVersion: 2, kind: 'native-pr-target-refresh', request, jobId, pending: false,
+    original: fingerprint(original), observation: fingerprint(source) });
+  return result;
 }
 export const CONTROLLER_HELP = `ASDF bounded controller
   controller roots -File <{}>
@@ -979,17 +1012,28 @@ export const CONTROLLER_HELP = `ASDF bounded controller
   controller capture-user -File <documented-userPromptSubmitted-payload>
   controller capture-tool -File <documented-postToolUse-payload>
   controller capture-session -File <documented-sessionStart-payload>
+  controller tools -File <{subject,tools:[actual-tool/schema/binding...]}>
+  controller tool-start|tool-state -File <{subject,callId}>
+  controller tool-submit -File <{subject,callId,capture,value:{connection,scope,result}}>
+  controller pr-target -File <{subject,targetRefName,refresh?:boolean}>
   controller bind-session -File <{subject,threadId:null|uuid,capture}>
   controller review-prepare -File <{subject,native:<actual-capabilities>}>
-  controller intake -File <{requestId,operation:"browse"|"preview",scope,levelId,...}> -Adapter <module>
+  controller intake -File <{requestId,operation:"browse"|"preview",scope,levelId,...}> [-Adapter <module>]
   controller classify -File <{subject:{kind:"work",key},values:{fact:boolean},capture}>
   controller enroll -File <{requestId,workKey,values:{fact:boolean},capture}>
   controller user-captures -File <{sessionId}>
   controller session-handoff -File <{selection}> [-Adapter <actual-native-host-module>]
   controller live -File <{workKey,operation:"prepare"|"check",threadId?,rootWorkKey?,key?}> [-Adapter <module>]
-  controller refresh -File <{subject}> -Adapter <actual-observation-module>
+  controller schedule -File <{workKey,operation:"prepare"|"inventory"|"reconcile"|"register"|"bind"|"check"|"suspend"|"stop",threadId?,rootWorkKey?,key?,timer?}>
+  controller refresh -File <{subject}> [-Adapter <actual-observation-module>]
 Adapter modules export default ControllerHost. run performs exactly one engine-selected action.
-No adapter means no worker/provider execution. Native prepare requires actual agents, skills,
+No Adapter is needed for native provider/scheduler calls: register the actually discovered schemas,
+follow tool-needed with tool-start, invoke those exact host arguments, retain the original postToolUse
+capture, then tool-submit the actual typed provider projection and continue the same operation.
+tool-state exposes original captures and returned IDs. An invoked missing result is uncertain, not retryable.
+PR run preflights fresh actual source/target reads; autocomplete is not proof of merge.
+schedule uses actual complete inventories and IDs; missing capabilities mean manual continuation.
+Workers still use native prepare with actual agents, skills,
 instructionExecutor (for instruction-file bindings), and terminal:"synchronous".
 prepare checks the selected executor before start and returns exact invocation/result markers.
 Capture returned tool results, not subagentStop for general-purpose workers. Observer IDs are not native IDs.
@@ -1041,7 +1085,7 @@ export async function runControllerCli(args: string[]) {
     else if (operation === 'session-handoff') {
       record(input, ['selection'], 'native selection'); value = await handoffSession(input.selection, host.session ?? { kind: 'in-session' });
     }
-    else if (operation === 'live') value = await liveController(input, host);
+    else if (operation === 'live') value = p['-Adapter'] ? await liveController(input, host) : await nativeSchedule(input);
     else if (operation === 'respond') value = respondController(input);
     else {
       record(input, ['subject', 'base', ...(['prepare', 'review-prepare'].includes(operation) ? ['native'] : [])], 'controller request');

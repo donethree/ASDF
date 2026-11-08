@@ -17,10 +17,12 @@ call results and distinguish observer IDs from host-returned IDs.
 Missing capabilities/reads are unknown, not empty backlogs or reassignment.
 Other configured destinations and local work remain available.
 
-Use the public `controller intake` bridge with an actual McpRuntime adapter.
-It invokes discovered process/page/item/current-user tools, retains original
-returns, submits the engine preview and maps exact creation/link fields to the
-actual tool schema. Its adapter definitions are not imaginary MCP commands.
+Use the public `controller intake` bridge and the
+[native tool contract](../controller/native-tools.md). Register actual discovered
+schemas, start the emitted exact host call, invoke the real MCP tool, retain its
+original hook result and submit the actual typed projection. No operator-authored
+McpRuntime/ControllerHost module is required; those remain optional embeddings.
+The existing preview/effect owners map exact fields to the actual wire shape.
 Owned creation requires separately captured authenticated current-principal
 identity and a supported exact assignment token; branch/OS/display names and
 directory-user lookup are not substitutes. Browse and owned existing selection
@@ -44,3 +46,6 @@ Never vote on a pull request. Never set bypassPolicy.
 PR calls use the genuine delivery repository, which may differ from the item
 org/project. Real votes, policies, builds and thread states come from current
 provider reads. A general PR approval is not rule adoption.
+`controller pr-target` records the actual repository ID, source/target refs and
+commits. Native `run` refreshes that binding before PR mutation. An autocomplete
+acknowledgement remains uncertain until the exact PR read confirms completion.

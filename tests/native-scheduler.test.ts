@@ -152,3 +152,52 @@ it('repair B numeric scheduling preserves genuine v1 watch records separately fr
   assert.equal(readLiveWatch(42)!.schemaVersion, 1);
   assert.equal('workKey' in p.value.watch, false);
 });
+it('repair B existing live entry uses discovered available scheduling rather than hardcoded manual', () => {
+  const f = fixture();
+  const r = cli(f.root, 'live', { workKey: f.key, operation: 'prepare', threadId: f.threadId, rootWorkKey: f.key });
+  assert.equal(r.code, 0, JSON.stringify(r));
+  assert.equal(r.value.call?.operation, 'schedule-list');
+  assert.equal(r.value.continuation, 'reconcile');
+});
+it('repair B framed own timer protocol is never captured as a human response', () => {
+  const f = fixture(), p = prepared(f);
+  capture(f, p.call, { complete: true, schedules: [] });
+  const create = schedule(f, 'reconcile').value.call;
+  capture(f, create, { id: 123, interval: '5m', prompt: create.arguments.prompt });
+  schedule(f, 'bind');
+  const payload = { sessionId: 'selected-schedule-session', timestamp: Date.now(), cwd: f.ctx.workspace,
+    prompt: `Host scheduled prompt:\n${create.arguments.prompt}` };
+  assert.equal(captureUserPrompt(payload), null);
+});
+it('repair B late registration result remains captured after suspension without binding a stale generation', () => {
+  const f = fixture(), p = prepared(f);
+  capture(f, p.call, { complete: true, schedules: [] });
+  const create = schedule(f, 'reconcile').value.call;
+  assert.equal(cli(f.root, 'tool-start', { subject: f.subject, callId: create.callId }).code, 0);
+  const suspended = schedule(f, 'suspend');
+  assert.equal(suspended.code, 0, JSON.stringify(suspended));
+  assert.equal(suspended.value.watch.intervalSeconds, 300);
+  const payload = { sessionId: 'selected-schedule-session', timestamp: Date.now(), cwd: f.ctx.workspace,
+    toolName: create.toolName, toolArgs: create.arguments,
+    toolResult: { resultType: 'success', textResultForLlm: JSON.stringify({ id: 777, prompt: create.arguments.prompt }) } };
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
+    { cwd: REPO, env: process.env, input: JSON.stringify(payload), encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+  const original = cli(f.root, 'tool-state', { subject: f.subject, callId: create.callId });
+  assert.ok(original.value.capture, 'late exact returned ID/source must survive a new inventory call');
+  assert.equal(original.value.returnedId, 777);
+  assert.notEqual(readLocalPRWatch(f.work)!.scheduleId, 777);
+});
+it('repair B public manual live check needs no fabricated timer message', () => {
+  const f = fixture(), p = prepared(f);
+  capture(f, p.call, { complete: true, schedules: [] });
+  const create = schedule(f, 'reconcile').value.call;
+  capture(f, create, { id: 123, prompt: create.arguments.prompt });
+  const bound = schedule(f, 'bind');
+  assert.equal(bound.code, 0, JSON.stringify(bound));
+  const key = { watchId: bound.value.watch.watchId, generation: bound.value.watch.generation };
+  const r = cli(f.root, 'live', { workKey: f.key, operation: 'check', key });
+  assert.equal(r.code, 0, JSON.stringify(r));
+  assert.equal(r.value.watch.intervalSeconds, 600);
+  assert.equal(r.value.mergeAuthorized, false);
+});
