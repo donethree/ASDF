@@ -75,6 +75,26 @@ it('source-bound legacy signals adopt through one journal and replay one stage c
   assert.equal(JSON.parse(readFileSync(join(itemPath(42)!, 'workflow.json'), 'utf8')).revision, 1);
   assert.equal(readdirSync(join(itemPath(42)!, 'engine', 'transitions')).length, 1);
 });
+it('non-checkout signal observation preparation and adoption do not require unrelated executable guidance', () => {
+  const context = newContext();
+  newItem({ id: 42, org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', title: 'Observed only' });
+  assert.equal(runCli('item-repo', '-Id', '42', '-Name', 'Storage').code, 0);
+  const work = resolveWork('ado:contoso:42');
+  assert.equal(work.repository?.checkout ?? null, null, 'observation fixture has a repository binding, not a recorded checkout');
+  const config = join(context.context, 'workflow-config.json'), moved = join(context.src, 'moved-observation-source');
+  for (const [index, unavailable] of ['unsupported-config', 'malformed-config', 'moved-workspace'].entries()) {
+    if (unavailable === 'moved-workspace') fs.renameSync(context.workspace, moved);
+    else writeFileSync(config, unavailable === 'unsupported-config' ? '{"schemaVersion":1,"ruleMemberships":[]}' : '{invalid');
+    try {
+      const observed = invokeSignals(42, providerSnapshotFixture(42, { workItem: { assignedToMe: true, stateCategory: 'InProgress' } }, `2026-11-07T18:0${index}:00Z`));
+      assert.equal(observed.processed, true);
+    } finally {
+      if (unavailable === 'moved-workspace') fs.renameSync(moved, context.workspace);
+      else fs.rmSync(config);
+    }
+  }
+  assert.equal(getItem(42).stage, 'new');
+});
 
 it('a legacy BOM-prefixed record remains readable and keeps its original version through a public update', () => {
   const path = parent(), original = JSON.parse(readFileSync(path, 'utf8'));

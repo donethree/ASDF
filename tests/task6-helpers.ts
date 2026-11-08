@@ -39,7 +39,7 @@ export async function fixture() {
   return { root, repo, base, work, subject, snapshot, stage, ticket, user };
 }
 export function startCurrent(f: Awaited<ReturnType<typeof fixture>>) {
-  const snapshot = loadWorkflow(f.work).snapshot;
+  const snapshot = loadWorkflow(f.work, { previewRules: true }).snapshot;
   const d = nextFromSnapshot(f.work, snapshot);
   if (!('ticket' in d)) throw new Error(JSON.stringify(d));
   const t = d.ticket;

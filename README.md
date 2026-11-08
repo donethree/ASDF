@@ -1154,6 +1154,20 @@ unexpected third states fail without rewriting history. Same-key differing
 guidance remains visible as conflicts, not silently overridden.
 
 The first actual worker pins guidance and its source/content hashes.
+`loadWorkflow(work)` and `engine status` inspect recorded workflow/history,
+without resolving unused current Git workspaces or rule packs.
+`loadWorkflow(work,{previewRules:true})` and `engine next` explicitly preview
+guidance only for a ready actionable stage. Resolution errors remain genuine
+errors, never an invented empty guide. Status reports `guidancePreview` as
+`not-requested` or `pinned`; use `engine next`, not a status inspection's
+coordination view, to obtain the guidance-bound start ticket.
+Actual start/promotion still validate required current guidance and reject its
+real error before ticket validation. Completed, waiting and paused history
+does not force an unused executable preview; record/journal corruption remains
+subject to its existing strict reader.
+Operations that actually use a recorded checkout, including resume and
+verification, retain their existing checkout validation; ordinary inspection
+does not make an unavailable checkout executable.
 Metadata operations do not pin an empty set prematurely, and later promotion
 does not reshuffle a running worker or approved scope.
 `refreshRules(work,proof)` / `engine decide` kind `rules-refresh` is optional,

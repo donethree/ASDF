@@ -12,12 +12,12 @@ import { pathToFileURL } from 'node:url';
 import { setSettings } from '../scripts/lib/settings.ts';
 import { createLocalWork, resolveWork } from '../scripts/lib/work.ts';
 import { getItem, newItem } from '../scripts/lib/items.ts';
-import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
+import { fixtureItem as setItem, fixtureRepo as setItemRepo, fixtureStage as setItemStage } from './helpers.ts';
 import { setLocalConfig } from '../scripts/lib/localConfig.ts';
 import { recordWorkCheckout } from '../scripts/lib/sourceBranch.ts';
 import { runBaseline } from '../scripts/lib/sdd.ts';
 import { git, newContext, newFolder, newItemWorktree, newRepoWithTwoCommits, REPO, independentNodeTests } from './helpers.ts';
-import { consumeLocalDesignFeedback, observeLocalDesignDriver } from '../scripts/lib/liveContinuation.ts';
+import { consumeLocalDesignFeedback, observeLocalDesignDriver, readLocalDesignFeedback } from '../scripts/lib/liveContinuation.ts';
 import { adapterEvent } from '../scripts/lib/engineAdapters.ts';
 
 async function api() {
@@ -244,12 +244,125 @@ it('advisory sensor failures reach the next worker and review context without an
 it('repeated CLI and reducer next/status are byte-identical and never write', async () => {
   const f = await fixture(), before = tree(f.work.artifactRoot);
   const x = next(f), y = next(f); assert.deepEqual(x, y);
-  const loaded = f.a.loadWorkflow(f.work);
+  const loaded = f.a.loadWorkflow(f.work, { previewRules: true });
   assert.equal(loaded.snapshot.plan.mode, 'profile');
   if (loaded.snapshot.plan.mode !== 'profile') assert.fail('profile required');
   assert.deepEqual(f.a.nextAction(f.work, loaded.snapshot.plan.compiled, loaded.snapshot), x);
   cli(f.root, 'status', undefined, ['-Work', f.work.key]);
   assert.deepEqual(tree(f.work.artifactRoot), before);
+});
+it('ordinary unpinned inspection stays byte-pure with invalid guidance or a moved workspace, while executable next and start retain the genuine cause', async () => {
+  const f = await fixture(), ticket = next(f).ticket;
+  const config = join(f.work.artifactRoot, '..', '..', 'workflow-config.json'), moved = join(f.root, 'moved-workspace');
+  for (const unavailable of ['unsupported-config', 'malformed-config', 'moved-workspace']) {
+    if (unavailable === 'moved-workspace') fs.renameSync(f.repo, moved);
+    else writeFileSync(config, unavailable === 'unsupported-config' ? '{"schemaVersion":1,"ruleMemberships":[]}' : '{invalid');
+    const before = tree(f.work.artifactRoot);
+    try {
+      const status = cli(f.root, 'status', undefined, ['-Work', f.work.key]);
+      assert.equal(status.code, 0, JSON.stringify(status));
+      assert.equal(status.json.guidancePreview, 'not-requested');
+      assert.equal(f.a.loadWorkflow(f.work).snapshot.rules, undefined, 'inspection must not install guessed guidance');
+      assert.equal(readLocalDesignFeedback(f.work).pending, null);
+      assert.equal(adapterEvent(f.work, 'display-update', { display: { title: 'Prepared, not applied' } }).kind, 'display-update');
+      assert.equal(cli(f.root, 'recover', undefined, ['-Work', f.work.key]).code, 0);
+      const executable = cli(f.root, 'next', undefined, ['-Work', f.work.key]);
+      assert.equal(executable.code, 1, JSON.stringify(executable));
+      const guidanceError = unavailable === 'unsupported-config' ? 'ASDF_RULE_INVALID'
+        : unavailable === 'malformed-config' ? 'ASDF_ENGINE_INTERNAL' : 'ASDF_WORKSPACE_INVALID';
+      assert.equal(executable.json.error, guidanceError, JSON.stringify(executable));
+      const refused = cli(f.root, 'start', ticket);
+      assert.equal(refused.code, 1, JSON.stringify(refused));
+      assert.equal(refused.json.error, unavailable === 'moved-workspace' ? 'ASDF_EXECUTION_CONTEXT' : guidanceError,
+        'failed guidance/execution resolution must not masquerade as a ticket race');
+      assert.deepEqual(tree(f.work.artifactRoot), before);
+      const pauseSource = file(f.work.artifactRoot, `evidence/pause-${unavailable}.json`, { schemaVersion: 2, kind: 'human-request',
+        subject: ticket.subject, request: 'pause', source: { kind: 'host-message', role: 'user', sessionId: 'owned-session',
+          messageId: `pause-${unavailable}`, text: 'Pause this work.', observedAt: '2026-11-07T18:01:00Z' } });
+      const paused = cli(f.root, 'pause', { schemaVersion: 2, eventId: `pause-${unavailable}`, expectedRevision: status.json.revision,
+        reason: 'Explicit owned pause.', source: pauseSource }, ['-Work', f.work.key]);
+      assert.equal(paused.code, 0, JSON.stringify(paused));
+      const resumed = cli(f.root, 'resume', undefined, ['-Work', f.work.key]);
+      assert.equal(resumed.code, unavailable === 'moved-workspace' ? 1 : 0, JSON.stringify(resumed));
+      if (unavailable === 'moved-workspace') assert.equal(resumed.json.error, 'ASDF_EXECUTION_CONTEXT', 'actual checkout resume still validates its recorded checkout');
+    } finally {
+      if (unavailable === 'moved-workspace') fs.renameSync(moved, f.repo);
+      else fs.rmSync(config);
+    }
+    if (unavailable === 'moved-workspace') assert.equal(cli(f.root, 'resume', undefined, ['-Work', f.work.key]).code, 0);
+  }
+  const valid = next(f);
+  assert.equal(start(f, valid).ticket.actionId, valid.ticket.actionId, 'restored guidance next/start must agree');
+});
+it('completed historical inspection does not validate an unused present-day workspace or rule configuration', async () => {
+  await api();
+  const context = newContext();
+  newItem({ id: 4242, org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', title: 'Completed history' });
+  setItemRepo(4242, 'Storage');
+  setItemStage(4242, 'done');
+  const work = resolveWork('ado:contoso:4242'), before = tree(work.artifactRoot);
+  const config = join(context.context, 'workflow-config.json'), moved = join(context.src, 'moved-history-workspace');
+  for (const unavailable of ['unsupported-config', 'malformed-config', 'moved-workspace']) {
+    if (unavailable === 'moved-workspace') fs.renameSync(context.workspace, moved);
+    else writeFileSync(config, unavailable === 'unsupported-config' ? '{"schemaVersion":1,"ruleMemberships":[]}' : '{invalid');
+    try {
+      const status = cli(context.context, 'status', undefined, ['-Work', work.key]);
+      assert.equal(status.code, 0, JSON.stringify(status));
+      assert.equal(status.json.state, 'completed');
+      assert.equal(cli(context.context, 'next', undefined, ['-Work', work.key]).json.kind, 'done');
+      assert.deepEqual(tree(work.artifactRoot), before);
+    } finally {
+      if (unavailable === 'moved-workspace') fs.renameSync(moved, context.workspace);
+      else fs.rmSync(config);
+    }
+  }
+});
+it('blocked unpinned guidance preview does not resolve rules before checking its actual adopted inputs', async () => {
+  const f = await fixture(), sourceRoot = newFolder('preview-input');
+  const original = '# Selected knowledge\nCurrent source.\n';
+  const source = file(sourceRoot, 'policy.md', original), selection = { ...f.selection, options: { ...f.selection.options,
+    externalInputs: [{ id: 'policy', type: 'rule', path: 'policy.md', root: sourceRoot, evidence: ['explicit-source-selection'] }] } };
+  assert.equal(cli(f.root, 'compile', { eventId: 'preview-source-revision', work: f.work.key,
+    expectedRevision: next(f).revision, selection }).code, 0);
+  const ticket = next(f).ticket, config = join(f.work.artifactRoot, '..', '..', 'workflow-config.json');
+  file(sourceRoot, 'policy.md', '# Changed source\nNot yet adopted.\n');
+  writeFileSync(config, '{"schemaVersion":1,"ruleMemberships":[]}');
+  const before = tree(f.work.artifactRoot);
+  try {
+    const blocked = next(f);
+    assert.equal(blocked.kind, 'blocked');
+    assert.deepEqual(f.a.loadWorkflow(f.work, { previewRules: true }).snapshot.observedChanges, [source.path]);
+    assert.equal(f.a.loadWorkflow(f.work, { previewRules: true }).snapshot.rules, undefined);
+    const refused = cli(f.root, 'start', ticket);
+    assert.equal(refused.json.error, 'ASDF_ENGINE_INPUT_STALE');
+    assert.deepEqual(tree(f.work.artifactRoot), before);
+  } finally {
+    fs.rmSync(config);
+    file(sourceRoot, 'policy.md', original);
+  }
+  assert.equal(next(f).kind, 'run-stage');
+});
+it('public verification executes and reads back its real unpinned receipt without unrelated rule configuration', async () => {
+  const f = await fixture(), ticket = next(f).ticket;
+  const config = join(f.work.artifactRoot, '..', '..', 'workflow-config.json');
+  for (const unavailable of ['unsupported-config', 'malformed-config']) {
+    writeFileSync(config, unavailable === 'unsupported-config' ? '{"schemaVersion":1,"ruleMemberships":[]}' : '{invalid');
+    try {
+      const verified = independentNodeTests(() => cli(f.root, 'verify', {
+        schemaVersion: 2, work: f.work.key, ticket, scope: 'final', taskNumber: 1, base: f.base,
+      }));
+      assert.equal(verified.code, 0, JSON.stringify(verified));
+      assert.equal(verified.json.outcome, 'pass');
+      const receipt = JSON.parse(readFileSync(verified.json.proof.path, 'utf8'));
+      assert.ok(receipt.runs.length > 0);
+      assert.equal(receipt.runs.every((run: any) => run.outcome === 'pass' && run.exitCode === 0), true);
+      for (const run of receipt.runs) assert.match(readFileSync(run.log.path, 'utf8'), /EXIT=0/);
+      const loaded = f.a.loadWorkflow(f.work).snapshot;
+      assert.equal(loaded.rules, undefined);
+      assert.equal(loaded.revision, verified.json.revision);
+      assert.deepEqual(loaded.checkRuns?.[receipt.runId], verified.json.proof, 'readback retains the actual owner journal receipt');
+    } finally { fs.rmSync(config); }
+  }
 });
 it('Express delivers a real tested reviewed local branch without an HLD, plan or approval', async () => {
   const f = await fixture();

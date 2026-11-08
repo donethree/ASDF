@@ -989,8 +989,15 @@ Source-absence facts prevent a pack created during admission from erasing anothe
 promotion. Immutable adopted-source records remain readable after later pack
 changes. The first real worker pins guidance; ordinary metadata cannot pin
 an empty set prematurely. Later adoption does not change the active worker,
-profile, route or approved scope. Optional explicit boundary refresh retains
-the existing scope; a material change uses the existing design owner.
+profile, route or approved scope. Ordinary `loadWorkflow`/status/history/adapter
+reads do not resolve unused current guidance. Explicit `previewRules:true` or executable `engine next`
+resolves only a ready actionable stage; source errors remain real failures.
+Status's typed `guidancePreview` distinguishes inspection from pinned guidance.
+Record/journal validation is not caught or weakened, and actual start/promotion
+still resolve required guidance before validating the executable ticket.
+Actual checkout operations retain their independent execution-context admission.
+Optional explicit boundary refresh retains the existing scope; a material
+change uses the existing design owner.
 All new versioned evidence/rule records are 2; old memory and supported
 historical context versions retain their original meaning/version.
 Originless repository rule scope uses its physical common Git directory rather

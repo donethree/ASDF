@@ -142,11 +142,11 @@ function syncLegacyProjection(snapshot: WorkflowSnapshot, work: WorkContext, ext
     snapshot.state = 'active'; snapshot.pauseReason = null; snapshot.resumeState = null;
   }
 }
-export function loadWorkflow(work: WorkContext): { snapshot: WorkflowSnapshot; location: EngineLocation } {
+export function loadWorkflow(work: WorkContext, options: { previewRules?: boolean } = {}): { snapshot: WorkflowSnapshot; location: EngineLocation } {
   const location = workLocation(work);
-  return { location, snapshot: load(location) };
+  return { location, snapshot: load(location, options.previewRules ?? false) };
 }
-function load(location: EngineLocation, previewRules = true): WorkflowSnapshot {
+function load(location: EngineLocation, previewRules = false): WorkflowSnapshot {
   const pending = preparedTransitions(location);
   let snapshot = readSnapshot(location);
   if (!snapshot && pending.length) {
@@ -163,7 +163,6 @@ function load(location: EngineLocation, previewRules = true): WorkflowSnapshot {
     if (conflict) snapshot.error = { code: 'ASDF_ENGINE_AUTHORITY_CONFLICT', message: conflict };
   }
   snapshot.observedChanges = [];
-  if (previewRules && location.work && !snapshot.rules && !pending.length) snapshot.rules = resolveRules(location.work, null);
   if (location.work) {
     for (const proof of Object.values(snapshot.indexes ?? {})) {
       try { verifyProof(location, proof); }
@@ -176,6 +175,10 @@ function load(location: EngineLocation, previewRules = true): WorkflowSnapshot {
         else throw error;
       }
     }
+  }
+  if (previewRules && location.work && !snapshot.rules && !pending.length) {
+    const directive = nextFromSnapshot(location.work, snapshot);
+    if (directive.kind === 'run-stage' || directive.kind === 'ask') snapshot.rules = resolveRules(location.work, null);
   }
   return snapshot;
 }
@@ -659,12 +662,12 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
       value = applyEngineEvent(event.subject.kind === 'work' ? resolveWork(event.subject.key) : null, event,
         { requestId: event.subject.kind === 'request' ? event.subject.id : undefined });
     } else if (operation === 'next' || operation === 'status') {
-      const snapshot = load(location!);
+      const snapshot = load(location!, operation === 'next');
       const directive = nextFromSnapshot(location!.work, snapshot);
       value = operation === 'next' ? directive : { subject: snapshot.subject, revision: snapshot.revision, state: snapshot.state,
         lifecycle: location!.work?.lifecycle ?? null, planMode: snapshot.plan.mode, graphHash: graphHash(snapshot.plan),
         stages: snapshot.stages, checks: stagesOf(snapshot.plan).map(s => ({ stageId: s.id, checks: s.sensors })),
-        incompleteTransition: snapshot.pendingRecovery, directive };
+        incompleteTransition: snapshot.pendingRecovery, guidancePreview: snapshot.rules ? 'pinned' : 'not-requested', directive };
     } else if (operation === 'recover') {
       value = guarded(location!, () => recoverPrepared(location!));
       if (!value) {
