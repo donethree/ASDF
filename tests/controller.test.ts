@@ -376,10 +376,16 @@ it('public response replay preserves the original decision bytes and committed a
   assert.equal(first.code, 0, JSON.stringify(first));
   const state = JSON.parse(readFileSync(join(f.work.artifactRoot, 'workflow.json'), 'utf8'));
   const proof = state.approvals['design-approval'].source, bytes = readFileSync(proof.path);
+  const handoff = cli(f.root, ['controller', 'select-session'], { subject, observation: { sessionId: 'fixture-handoff',
+    timestamp: Date.now(), cwd: f.repo, prompt: 'Continue this already approved work in this conversation.' } });
+  assert.equal(handoff.code, 0, JSON.stringify(handoff));
+  const handedOff = JSON.parse(readFileSync(join(f.work.artifactRoot, 'workflow.json'), 'utf8'));
+  assert.equal(handedOff.stages['design-approval'].state, 'completed');
+  assert.deepEqual(handedOff.approvals['design-approval'], state.approvals['design-approval']);
   const replay = cli(f.root, ['controller', 'respond'], input);
   assert.equal(replay.code, 0, JSON.stringify(replay));
   assert.equal(replay.json.mutation.transitionId, first.json.mutation.transitionId);
-  assert.equal(JSON.parse(readFileSync(join(f.work.artifactRoot, 'workflow.json'), 'utf8')).revision, state.revision);
+  assert.equal(JSON.parse(readFileSync(join(f.work.artifactRoot, 'workflow.json'), 'utf8')).revision, handedOff.revision);
   const conflict = cli(f.root, ['controller', 'respond'], { ...input, decision: 'change', answer: 'change' });
   assert.equal(conflict.code, 1);
   assert.deepEqual(readFileSync(proof.path), bytes);

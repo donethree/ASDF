@@ -21,8 +21,18 @@ evidence. A worker is not an approval or check executor.
    An already answered local choice goes directly into `request.tracking`.
    Use `controller intake` with an actual MCP adapter for hierarchy/preview;
    or `controller run` for the engine's exact local/adoption effect.
-3. Follow the returned kind. `controller prepare -File <{subject,base?}>`
-   loads selected context and starts only the current actionable directive.
+3. Associate the explicitly selected subject with this conversation using
+   `controller select-session`. Its source is the original
+   `ASDF_NATIVE_SESSION_START` bootstrap payload plus the person's whole entry
+   (`{subject,sessionStart,entry}`), or an actual documented user-prompt
+   observation (`{subject,observation}`). The entry is selection context, not
+   an answer to a later question. Confirmed request-to-work handoff carries
+   that association through the engine owner; no repeated tracking choice.
+4. Follow the returned kind. Native `controller prepare` takes
+   `{subject,base?,native:{agents,skills,instructionExecutor,terminal:"synchronous"}}`.
+   Declare the host's actual capabilities, including the separate task-review
+   executor for implementation. It checks capabilities and loads context before
+   starting the current action. An adapter can also supply preparation context.
    `controller run` with an actual host adapter executes one action.
 
 ## Selected worker and result
@@ -33,12 +43,23 @@ worker. Instruction-file bindings execute as supplied instructions; named host
 agents/skills require those exact capabilities. A missing binding is an explicit
 failure, not a built-in fallback.
 
-The `task` prompt begins with the supplied `ASDF_RESULT_CAPTURE=...` line.
+The `task` prompt includes the supplied `ASDF_RESULT_CAPTURE=...` and
+`ASDF_INVOCATION=...` lines, binding the exact context file and raw-byte hash.
 The shipped `postToolUse` hook retains the actual returned text, including for
 general-purpose workers. It does not depend on subagentStop and does not invent
-native run/message IDs. Run `controller reconcile` to consume that capture.
-For required reviews, `controller review-prepare` supplies the exact scoped
-request and capture marker. Collect each actual reviewer return, then reconcile.
+native run/message IDs. Object and JSON-string arguments are supported.
+The actual terminal JSON must match the invocation's `responseContract`:
+StageReturn for domain work, ReviewReturn for a review-only station. A
+background acknowledgement is not a terminal result; unsupported completion
+capture remains unresolved. Run `controller reconcile` to consume the capture.
+
+For task reviews, `controller review-prepare` with actual native capabilities
+supplies its own reviewer instructions, scope, range, outputs and both markers.
+Use that lane's runner, not the implementer's name. `awaiting-terminal` means
+observe the already selected reviewer, not dispatch again. A review-only
+station's original ReviewReturn already supplies its required proof. Retained
+invocations without the optional new contract keep their prior return shape
+and still need the actual independent reviewer proof.
 The actual `engine verify` owner executes configured tests/checks and issues
 receipts; a worker never fills in a passing check or human receipt.
 
@@ -49,16 +70,29 @@ It is not a hidden CLI model launch or a permission grant.
 ## Questions, waits and recovery
 
 - `ask`: prepare/start, present that complete target, stop for the genuine
-  answer. The user-prompt hook captures the original message with an observer
-  ID. Select its exact proof from `controller user-captures`, then `controller
-  respond` binds it to the recorded question/target. The PR gate uses real
-  provider votes/policies; chat cannot approve it.
+  answer. The owner records that question's boundary in the selected
+  conversation. The scoped user-prompt hook retains the original response
+  with an observer ID. Select its exact `host-user-prompt` proof from
+  `controller user-captures`, then `controller respond` admits it against that
+  boundary. An initial entry, old observation or other conversation is not
+  that answer, regardless of its timestamp. Explicit selection/handoff to
+  another conversation remains possible; it does not add another design
+  approval or invalidate an already committed decision. The PR gate uses
+  genuine provider votes/policies, not chat correlation.
 - `wait`: observe only this work/session/generation. Local design waits are
   chat-only. Missing scheduling means manual continuation.
 - `reconcile`: `controller reconcile` reads owner state and captured results.
   It recovers prepared local writes or reads the exact uncertain provider
   target. No unique proof means unresolved, not a second create/dispatch.
+- `not-invoked`: use `controller recover-not-invoked` with the supplied subject
+  and action ID. Only the original controller observation can authorize this
+  path. An invoked worker/reviewer exception or timeout remains uncertain;
+  observe its real terminal result before any new dispatch.
 - `operationApplied:true`: the mutation committed. Read/reconcile owner state
   before any next action; retain the original error and result.
 - `paused`, `blocked`, `done`, `error`: report the actual state and stop.
   Reviewed local delivery retains its branch; it is not a merge.
+
+Before setup and in unselected conversations, prompt hooks do not archive
+messages. SessionStart context is non-durable until explicit ASDF selection.
+Existing histories and original captures remain intact.

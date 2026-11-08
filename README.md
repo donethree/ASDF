@@ -523,6 +523,51 @@ new engine sidecars use 2. Compiler eligibility remains runtime evidence, never
 authorization. Shipped controller/stage skills use exact start/selected-worker/
 report contracts instead of independently routing or patching lifecycle fields.
 
+### Bounded controller captures
+
+`controller run -Adapter <absolute-module>` executes one selected action through
+that actual adapter. Native conversational execution instead uses
+`controller prepare -File <input>` with the host's actual `native` capabilities:
+`agents`, `skills`, an `instructionExecutor` for instruction-file bindings and
+`terminal: "synchronous"`. Named agents require their exact capability; a generic
+instruction executor is not their replacement. Implementation also preflights
+its separate task reviewer. Missing executors or blocking checks fail before
+start.
+
+The prepared task carries both `ASDF_RESULT_CAPTURE` and `ASDF_INVOCATION`
+markers. Its return must match `responseContract`: StageReturn for domain work,
+or `{verdict,findings,report}` for a review-only stage. Original reviewer text
+becomes the report and observer-owned receipt without a redundant reviewer.
+`controller review-prepare` selects task reviews with their own instructions,
+runner, scope and actual range. Retained v2 invocations without the optional
+contract still require genuine independent review evidence. Object and valid
+JSON-string task arguments are supported; background acknowledgements do not
+occupy terminal lanes.
+
+Use `controller select-session` to associate the explicitly selected subject
+with an actual user-prompt observation, or with the original
+`ASDF_NATIVE_SESSION_START` payload and the person's whole entry. SessionStart
+supplies that payload as non-durable host context; it is not an invented native
+message or a later answer. Confirmed request-to-work handoff carries the
+association through its actual owner records, without another tracking choice.
+Prompt hooks no-op before setup and for unselected conversations. Durable
+capture/query paths are scoped to selected work, not an archive or scan of every
+conversation.
+
+The engine records a question/target boundary in the selected conversation.
+`controller respond` accepts a genuine response observed after that boundary,
+not an initial, old or unrelated prompt paired with a new timestamp. Exact
+committed decisions replay, legacy held approvals remain valid, and explicit
+selection/handoff remains possible without a routine re-approval. Genuine
+provider approvals and PR votes retain their own source rules.
+
+`controller reconcile` reuses actual captured results. Its `not-invoked` result
+names `controller recover-not-invoked` and the exact action; only original proof
+that the controller did not invoke it admits a new attempt. Invoked exceptions,
+timeouts and unsupported native completion modes remain uncertain. They never
+become false not-applied evidence or permission for another dispatch. Normal
+host permissions and all retained histories remain intact.
+
 ### Local work foundation
 
 The CLI also supports local work without an ADO work item, MCP access or

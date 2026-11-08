@@ -341,7 +341,8 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
   }
   if (event.kind === 'plan-revision' || event.kind === 'resume' || event.kind === 'feedback-reconcile') return admitted;
   if (event.kind === 'native-conversation' || event.kind === 'native-question') {
-    return { ...admitted, ...admitNativeConversation(location, snapshot, event, p => proofValue(location, p)) };
+    return { ...admitted, ...admitNativeConversation(location, snapshot, event, p => proofValue(location, p),
+      (owner, p) => proofValue(owner, p)) };
   }
   if (event.kind === 'dispatch-not-invoked') {
     const path = enginePath(location, 'engine', 'controller', hashContent(event.actionId), 'dispatch.json');

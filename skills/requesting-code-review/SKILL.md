@@ -18,7 +18,16 @@ Inspect actual test/check receipts and visible advisories. Advisory failure
 is said in the review/delivery summary, not relabelled passing or made into an
 extra approval gate. Traceability proves structure, not that a test is useful.
 
-The reviewer returns original JSON `{verdict,findings,report}`; actual host
-capture binds the exact scope, inputs, outputs and range. A worker cannot write
-its own authoritative review/human receipt. Return findings or the review;
-the controller and engine own the next stage.
+The review invocation declares ReviewReturn:
+
+```json
+{"verdict":"pass","findings":[],"report":"<original complete review Markdown>"}
+```
+
+`findings` is an array of strings. Use `"fail"` with the actual unresolved
+findings when the review does not pass. This is the whole terminal response,
+both for a selected review-only
+stage and for a separate review lane. Actual host capture binds this review's
+own runner, scope, inputs, outputs and range; the controller retains its
+original report and creates the receipt. A worker does not author authoritative
+review/human receipt envelopes. The controller and engine own the next stage.

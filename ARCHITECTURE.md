@@ -437,7 +437,8 @@ authoring-work engine journals and immutable adopted-rule sources.
 | Surface | Owner |
 |---|---|
 | [`controller.ts`](scripts/lib/controller.ts) | Canonical `asdf.js controller` prepare/run/respond/reconcile, actual worker/reviewer return capture, scope history, current-key fact classification, native association/handoff and local PR manual continuation. |
-| [`providerBridge.ts`](scripts/lib/providerBridge.ts) | Invokes actual host-discovered MCP capabilities, retains original results, verifies scope and separately captured current-principal/wire assignment, exact create/link fields and ID-based reconciliation. No HTTP client or hardcoded server prefix. |
+| [`engineNativeChat.ts`](scripts/lib/engineNativeChat.ts) | Selected-conversation/question admission, scoped original observations, exact observation replay and confirmed request-to-work association. No lifetime work/session lock or timestamp-based approval. |
+| [`providerBridge.ts`](scripts/lib/providerBridge.ts) | Preflights the actual selected bridge's discovered capabilities/arguments before start; retains original calls, scope/current-principal/wire assignment, exact create/link fields and ID-based reconciliation. No new native transport, HTTP client or hardcoded server prefix. |
 | [`controller`](skills/controller/SKILL.md) | Positive next/start/selected-worker/report/next contract, stopping at real waits. |
 | [`stage-worker`](skills/stage-worker/SKILL.md) | Only declared stage outputs/indexes; domain claims are not human/check receipts. |
 | [`contract-requirements`](skills/contract-requirements/SKILL.md) | Affected boundaries, ownership and compatibility requirements. |
@@ -452,18 +453,20 @@ session?,readPR?}`. Named host bindings invoke their exact map entry; readable
 instruction bindings execute their supplied texts. Missing capabilities fail
 explicitly. No module is installed, model client launched or permission widened.
 
-Native conversational execution uses `controller prepare` and the returned
-invocation file/capture marker, then the host's actual selected task. The
-postToolUse capture stores the exact returned text before any receipt creation.
-General-purpose workers need no subagentStop event. A structured stage return
-and exact review return are required; an unsupported host envelope remains an
-explicit unresolved capture, not an inferred success.
+Native conversational preparation declares actual synchronous capabilities
+before start. Both invocation-file/hash and result-lane markers bind the
+selected task; object and JSON-string arguments retain their original payload.
+General-purpose workers need no subagentStop event. Terminal schema validation
+precedes receipt creation: StageReturn for domain work, ReviewReturn for a
+review-only stage. Task review has a separate selected invocation and range.
+Acknowledgements and unsupported completion capture remain unresolved; they
+are not an immutable terminal result or another dispatch authorization.
 
 | Hook | Source and result |
 |---|---|
-| [`user-prompt.ts`](hooks/user-prompt.ts) | Documented original userPromptSubmitted payload; observer-assigned message ID, never a fabricated native ID. Its output does not alter the user's prompt. |
+| [`user-prompt.ts`](hooks/user-prompt.ts) | No-op before setup or outside selected ASDF work/conversations. Scoped original userPromptSubmitted observations record the owner's exact question boundary and observer ID; output does not alter the prompt. |
 | [`tool-result.ts`](hooks/tool-result.ts) | Documented postToolUse `task` result with the exact selected invocation/lane marker. Retains original payload/result and supplies capture-path context. |
-| [`session-start.ts`](hooks/session-start.ts) | Retains actual sessionStart payload/native ID and supplies the canonical public CLI plus optional captured association source. |
+| [`session-start.ts`](hooks/session-start.ts) | Supplies original sessionStart payload as non-durable host context for first-entry selection. Durable capture is selected-session-only; no unrelated-message archive or native ID manufacture. |
 
 All captured decisions, host results, history envelopes and rule-authority
 sources remain in durable context-owned paths at close-out. Required tests run
@@ -471,12 +474,25 @@ through `engine verify`; stage workers cannot supply human/reviewer receipts.
 Advisory findings stay visible in the next directive and review/delivery context.
 An existing provider `item.md` is retained byte-for-byte under
 `evidence/history` before a new scope producer can write acceptance sections.
-No automatic heading rewrite is used.
+Existing canonical review bytes are similarly retained before an actual new
+report replaces them. No automatic heading rewrite is used.
+
+Native decisions bind to a shared-owner question/target/conversation boundary,
+not caller-picked clocks. Initial selection entries and exact old observation
+replay cannot become responses to later questions. Request-to-work association
+uses the confirmed request relation and its committed original selection.
+Explicit conversation handoff preserves the question and already-held
+approvals; genuine provider approval/vote admission is unchanged.
 
 An applied mutation followed by failed derived refresh returns the original
 `operationApplied:true`/committed result plus actual owner status readback.
 Reconcile reads the current owner/journal and stored results before another
 dispatch. Captured results/checks/reports are reused, not rerun on lost status.
+An invocation/not-invoked observation exists before controller start. The short
+preparation guard ends before any worker, skill, command or provider execution.
+`dispatch-not-invoked` is owner-admitted recovery, distinct from provider
+not-applied evidence. Invoked worker/reviewer exceptions remain reconcilable
+and cannot trigger duplicate dispatch.
 
 ### Entry points
 
@@ -972,6 +988,7 @@ Conversational controller/worker orchestration remains a separate integration.
 | [`engineTaskEffects.ts`](scripts/lib/engineTaskEffects.ts) | Actual assigned provider closure/reopening and linked local committed completion. |
 | [`engineWatch.ts`](scripts/lib/engineWatch.ts) | Exact generation/target/backoff admission for existing numeric watch operations. |
 | [`engineExecution.ts`](scripts/lib/engineExecution.ts) | Actual baseline command/log receipts and task-result/ledger participants; execution evidence alone does not advance a stage. |
+| [`engineNativeChat.ts`](scripts/lib/engineNativeChat.ts) | Question-scoped native response authority and confirmed selection lineage; provider decision paths retain their existing owner. |
 | [`workRecordStore.ts`](scripts/lib/workRecordStore.ts) | Narrow private local projection write, below engineStore; identity/version validation only, never event admission. |
 
 The dependency direction is public adapters → engine/admission → journal

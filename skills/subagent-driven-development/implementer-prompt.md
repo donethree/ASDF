@@ -2,6 +2,7 @@
 
 ```text
 ASDF_RESULT_CAPTURE=<controller-supplied capture marker JSON>
+ASDF_INVOCATION=<controller-supplied exact invocation proof JSON>
 Read <current invocation file> first, then <exact task brief>.
 Execute only this selected task under asdf:executing-plans and the invocation's
 supplied bindings. Use its codeRoot/branch, current execution packet, normal

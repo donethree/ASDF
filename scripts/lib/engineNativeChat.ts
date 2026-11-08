@@ -6,8 +6,8 @@ import { getSettings, contextPath } from './settings.ts';
 import { atomicJson, withDirectoryGuard } from './localState.ts';
 import { hashContent, canonical } from './harness.ts';
 import { resolveWork } from './work.ts';
-import { requestLocation, workLocation, readSnapshot, enginePath, type EngineLocation } from './engineStore.ts';
-import { bodyText, record, string, type Subject, type FileProof, type WorkflowSnapshot, type EngineEvent } from './engineTypes.ts';
+import { requestLocation, workLocation, readSnapshot, readTransition, snapshotPath, enginePath, type EngineLocation } from './engineStore.ts';
+import { bodyText, record, string, parseSubject, parseEvent, type Subject, type FileProof, type WorkflowSnapshot, type EngineEvent } from './engineTypes.ts';
 import type { AdmittedEvent } from './engineTransitions.ts';
 import { fail } from './util.ts';
 import { createHash } from 'node:crypto';
@@ -20,6 +20,39 @@ function proof(path: string): FileProof {
 }
 function indexPath(sessionId: string) {
   return join(contextPath(), 'host-captures', 'selected', `${hashContent(sessionId)}.json`);
+}
+export function conversationIndexMatches(subject: Subject, selected: NonNullable<WorkflowSnapshot['nativeConversation']>) {
+  const path = indexPath(selected.sessionId);
+  if (!existsSync(path)) return true;
+  const index = JSON.parse(readFileSync(path, 'utf8'));
+  return canonical(index.subject) === canonical(subject) && index.selectionId === selected.selectionId;
+}
+function associationOrigin(location: EngineLocation, raw: any, readAt: (owner: EngineLocation, proof: FileProof) => any) {
+  record(raw, ['schemaVersion', 'kind', 'subject', 'requestId', 'requestSelectionId'], 'confirmed native work association');
+  const subject = parseSubject(raw.subject), requestSubject = parseSubject({ kind: 'request', id: raw.requestId });
+  const owner = chatLocation(requestSubject), snapshot = readSnapshot(owner);
+  owner.readSet = location.readSet;
+  if (raw.schemaVersion !== 2 || raw.kind !== 'native-work-association' || subject.kind !== 'work'
+    || canonical(subject) !== canonical(location.subject) || snapshot?.plan.mode !== 'request'
+    || snapshot.plan.resolvedWork !== subject.key) fail('ASDF_ENGINE_HUMAN_SOURCE', 'native association requires this exact confirmed request-to-work relation');
+  location.readSet?.set(snapshotPath(owner), proof(snapshotPath(owner)).sha256);
+  const row = readTransition(owner, string(raw.requestSelectionId, 'recorded request selection'));
+  if (row?.status !== 'committed') fail('ASDF_ENGINE_HUMAN_SOURCE', 'use the actual committed request conversation selection');
+  const event = parseEvent(row.event);
+  if (event.kind !== 'native-conversation') fail('ASDF_ENGINE_HUMAN_SOURCE', 'use the actual committed request conversation selection');
+  const journal = enginePath(owner, 'engine', 'transitions', `${hashContent(raw.requestSelectionId)}.json`);
+  location.readSet?.set(journal, proof(journal).sha256);
+  const source = event.source;
+  const original = readAt(owner, source);
+  verifyObservedPrompt(owner, original, p => readAt(owner, p));
+  return { owner, snapshot, source, original };
+}
+export function originalConversationEntry(location: EngineLocation, selected: NonNullable<WorkflowSnapshot['nativeConversation']>,
+  readAt: (owner: EngineLocation, proof: FileProof) => any) {
+  const raw = readAt(location, selected.source);
+  if (raw.kind !== 'native-work-association') return { proof: selected.source, raw };
+  const original = associationOrigin(location, raw, readAt);
+  return { proof: original.source, raw: original.original };
 }
 export function selectedConversation(sessionId: string) {
   if (!getSettings()) return null;
@@ -102,9 +135,18 @@ function retainObservation(location: EngineLocation, observerId: string, raw: Re
   });
 }
 export function admitNativeConversation(location: EngineLocation, snapshot: WorkflowSnapshot, event: EngineEvent,
-  read: (proof: FileProof) => any): Partial<AdmittedEvent> {
+  read: (proof: FileProof) => any, readAt: (owner: EngineLocation, proof: FileProof) => any): Partial<AdmittedEvent> {
   if (event.kind === 'native-conversation') {
     const raw = read(event.source);
+    if (raw.kind === 'native-work-association') {
+      const origin = associationOrigin(location, raw, readAt), selected = origin.snapshot!.nativeConversation;
+      if (!selected || selected.selectionId !== raw.requestSelectionId || !conversationIndexMatches(origin.owner.subject, selected)) {
+        fail('ASDF_ENGINE_HUMAN_SOURCE', 'a later explicit conversation selection must not be overwritten by request handoff');
+      }
+      const index = indexPath(selected.sessionId);
+      if (existsSync(index)) location.readSet?.set(index, proof(index).sha256);
+      return { nativeConversation: { sessionId: origin.original.sessionId, selectionId: event.eventId, source: event.source } };
+    }
     verifyObservedPrompt(location, raw, read);
     if (raw.correlation !== null || canonical(raw.subject) !== canonical(snapshot.subject)) {
       fail('ASDF_ENGINE_HUMAN_SOURCE', 'select using the original entry observation for this work');
@@ -138,7 +180,8 @@ export function admitNativeResponse(location: EngineLocation, snapshot: Workflow
   // A genuine legacy source without a new native capture keeps its old rules.
   // A provenance label cannot hide a capture produced by this native path.
   const captured = source.capture ? read(source.capture) : null;
-  if (source.messageIdSource !== 'observer' && !['host-user-prompt', 'native-selection-entry'].includes(captured?.kind)) return;
+  if (!snapshot.nativeConversation && source.messageIdSource !== 'observer'
+    && !['host-user-prompt', 'native-selection-entry'].includes(captured?.kind)) return;
   if (!source.capture) fail('ASDF_ENGINE_HUMAN_SOURCE', 'native chat requires its original capture');
   const raw = captured;
   verifyObservedPrompt(location, raw, read);

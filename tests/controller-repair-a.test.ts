@@ -296,6 +296,13 @@ it('repair A provenance-field omission cannot turn a captured stale native promp
     subject: f.subject, expectedRevision: s.revision, graphHash: graphHash(s.plan), stageId: 'intake',
     attemptId: a.attemptId!, actionId: a.actionId!, kind: 'decision', decision: 'answer', source }),
   { code: 'ASDF_ENGINE_HUMAN_SOURCE' });
+  const legacyShape = JSON.parse(readFileSync(source.path, 'utf8'));
+  delete legacyShape.source.capture;
+  const unproven = proofFixture(f.work.artifactRoot, 'omitted-native-capture.json', legacyShape);
+  assert.throws(() => applyEngineEvent(resolveWork(f.work.key), { schemaVersion: 2, eventId: 'omitted-native-capture',
+    subject: f.subject, expectedRevision: s.revision, graphHash: graphHash(s.plan), stageId: 'intake',
+    attemptId: a.attemptId!, actionId: a.actionId!, kind: 'decision', decision: 'answer', source: unproven }),
+  { code: 'ASDF_ENGINE_HUMAN_SOURCE' });
 });
 
 it('repair A native terminal observation must match the invoking conversation', () => {
@@ -427,4 +434,31 @@ it('repair A native preparation metadata cannot silently select an adapter run i
   assert.equal(result.exitCode, 1);
   assert.equal(JSON.parse(result.output).error, 'ASDF_ENGINE_INVALID');
   assert.equal(loadWorkflow(resolveWork(f.work.key)).snapshot.stages.intake.state, 'pending');
+});
+
+it('repair A resolving a selected request carries its conversation without another user choice', async () => {
+  const root = newFolder('repair-a-request');
+  process.env.ASDF_SETTINGS = join(root, 'settings.json');
+  setSettings(join(root, 'context'));
+  setLocalConfig({ schemaVersion: 2, userName: 'jdoe', workspaces: [] });
+  const opened = command(root, 'engine', 'open', { eventId: `request-${++sequence}`, request: {
+    title: 'Design the bounded local request', tracking: 'local',
+    selection: { profile: 'feature', options: { delivery: 'local' } },
+  } });
+  const subject = opened.directive.subject;
+  const entry = 'Use ASDF to design this change locally without creating an ADO item.';
+  const selected = command(root, 'controller', 'select-session', { subject,
+    sessionStart: { sessionId: 'request-session', timestamp: Date.now(), cwd: root, source: 'new' }, entry });
+  const original = readFileSync(selected.capture.path);
+  const result = await controller.runController(subject);
+  assert.ok(result.workKey.startsWith('local:'));
+  const captured = controller.captureUserPrompt({ sessionId: 'request-session', timestamp: Date.now(), cwd: root,
+    prompt: 'Continue this exact newly created work.' });
+  assert.ok(captured, 'the confirmed canonical work must inherit the selected conversation');
+  const raw = JSON.parse(readFileSync(captured.proof.path, 'utf8'));
+  assert.deepEqual(raw.subject, { kind: 'work', key: result.workKey });
+  const work = resolveWork(result.workKey), s = loadWorkflow(work).snapshot;
+  assert.equal(JSON.parse(readFileSync(s.nativeConversation!.source.path, 'utf8')).kind, 'native-work-association');
+  assert.deepEqual(readFileSync(selected.capture.path), original);
+  assert.ok(controller.userCaptures('request-session').some(c => c.text === entry));
 });

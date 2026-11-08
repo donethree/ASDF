@@ -28,7 +28,8 @@ import { findRepoSkills } from './repoSkills.ts';
 import { graphHash } from './engineTransitions.ts';
 import { DOCUMENT_SENSORS, TOOL_SENSORS } from './sensors.ts';
 import { verificationPolicy } from './verification.ts';
-import { selectedConversation, publishConversationIndex, promptPayload, retainPrompt, retainSelectedPrompt, retainSelectionEntry } from './engineNativeChat.ts';
+import { selectedConversation, publishConversationIndex, promptPayload, retainPrompt, retainSelectedPrompt, retainSelectionEntry,
+  conversationIndexMatches, originalConversationEntry } from './engineNativeChat.ts';
 import { parseEvent } from './engineTypes.ts';
 
 type RunDirective = Extract<Directive, { kind: 'run-stage' }>;
@@ -213,12 +214,37 @@ function presentQuestion(subject: Subject, d: Directive) {
   return d;
 }
 function nextController(subject: Subject) {
+  promoteRequestConversation(subject);
   const d: Directive = engine('next', subject);
   if (d.kind === 'wait' && d.question) {
     presentQuestion(subject, d);
     return engine('next', subject);
   }
   return d;
+}
+function promoteRequestConversation(subject: Subject) {
+  if (subject.kind !== 'request') return;
+  const owner = location(subject), request = readSnapshot(owner);
+  if (request?.plan.mode !== 'request' || !request.plan.resolvedWork || !request.nativeConversation
+    || !conversationIndexMatches(subject, request.nativeConversation)) return;
+  const workSubject: Subject = { kind: 'work', key: request.plan.resolvedWork }, work = location(workSubject);
+  const snapshot = readSnapshot(work);
+  if (!snapshot) return;
+  const source = enginePath(work, 'engine', 'native-associations', `${hashContent(canonical({ subject,
+    selectionId: request.nativeConversation.selectionId }))}.json`);
+  if (snapshot.nativeConversation && snapshot.nativeConversation.source.path !== source) return;
+  immutableJson(source, { schemaVersion: 2, kind: 'native-work-association', subject: workSubject,
+    requestId: subject.id, requestSelectionId: request.nativeConversation.selectionId });
+  const eventPath = source.replace(/\.json$/, '.event.json');
+  const event = existsSync(eventPath) ? JSON.parse(readFileSync(eventPath, 'utf8'))
+    : { schemaVersion: 2, eventId: `native-association-${fingerprint(source).sha256}`, subject: workSubject,
+      expectedRevision: snapshot.revision, graphHash: graphHash(snapshot.plan), stageId: 'workflow',
+      attemptId: 'workflow', actionId: 'workflow', kind: 'native-conversation', source: fingerprint(source) };
+  immutableJson(eventPath, event);
+  try { engine('report', workSubject, event); }
+  catch (error) { throw Object.assign(error as Error, { ownerSubject: workSubject }); }
+  publishConversationIndex(work);
+  presentQuestion(workSubject, engine('next', workSubject));
 }
 export function prepareController(subject: Subject, base?: string, host?: ControllerHost, native?: NativeCapabilities): any {
   const d: Directive = engine('next', subject);
@@ -506,6 +532,7 @@ export function recoverNotInvoked(subject: Subject, actionId: string) {
   return { mutation: engine('report', subject, event), directive: engine('next', subject) };
 }
 export async function runController(subject: Subject, host: ControllerHost = {}, base?: string): Promise<any> {
+  promoteRequestConversation(subject);
   if (!host.effect && host.provider) {
     const d: Directive = engine('next', subject);
     if (d.kind === 'run-stage' && d.ticket.effect && !customizedEffect(d.bindings)
@@ -522,6 +549,7 @@ export async function runController(subject: Subject, host: ControllerHost = {},
       markInvoked(i);
       const result = t.effect.operation === 'create-local-work' ? executeLocalIntake((subject as { id: string }).id)
         : adoptIntake((subject as { id: string }).id);
+      promoteRequestConversation(subject);
       return { status: 'reported', ...result, directive: engine('next', subject) };
     }
     const proof = await dispatchEffect(i, host, false);
@@ -542,6 +570,7 @@ function reportEffect(i: Invocation, proof: FileProof) {
     directive: engine('next', i.ticket.subject) };
 }
 export async function reconcileController(subject: Subject, host: ControllerHost = {}): Promise<any> {
+  promoteRequestConversation(subject);
   if (!host.effect && host.provider) host = { ...host, effect: (i, reconcile) => providerEffectBridge(i, reconcile, host.provider!) };
   let d: Directive = engine('next', subject);
   if (d.kind === 'reconcile' && d.operation === 'recover') {
@@ -571,6 +600,7 @@ export async function reconcileController(subject: Subject, host: ControllerHost
     if (effect.operation === 'create-local-work' || effect.operation === 'adopt-ado-work') {
       const result = effect.operation === 'create-local-work' ? executeLocalIntake((subject as { id: string }).id)
         : adoptIntake((subject as { id: string }).id);
+      promoteRequestConversation(subject);
       return { status: 'reported', ...result, directive: engine('next', subject) };
     }
     if (host.effect || host.effects) {
@@ -777,6 +807,7 @@ export function enrollController(input: unknown) {
     return freshFacts({ kind: 'work', key: work.key }, v.values, parseProof(v.capture));
   };
   const result = snapshot.plan.tracking === 'local' ? executeLocalIntake(v.requestId, factsForWork) : adoptIntake(v.requestId, factsForWork);
+  promoteRequestConversation(subject);
   return { status: 'reported', ...result, directive: engine('next', subject) };
 }
 export function classifyController(input: unknown) {
@@ -793,14 +824,21 @@ export function userCaptures(sessionId: string) {
   const selected = selectedConversation(sessionId);
   if (!selected) return [];
   const root = enginePath(selected.location, 'engine', 'native-prompts');
-  if (!existsSync(root)) return [];
-  return readdirSync(root).filter(n => /^[0-9a-f-]+\.json$/.test(n)).flatMap(name => {
+  const captures = (existsSync(root) ? readdirSync(root) : []).filter(n => /^[0-9a-f-]+\.json$/.test(n)).flatMap(name => {
     const registry = JSON.parse(readFileSync(join(root, name), 'utf8'));
     const path = registry.original.path, raw = JSON.parse(readFileSync(path, 'utf8'));
     return ['host-user-prompt', 'native-selection-entry'].includes(raw.kind) && raw.sessionId === sessionId
       ? [{ kind: raw.kind, observerId: raw.observerId, messageIdSource: 'observer', observedAt: raw.observedAt,
         text: raw.kind === 'native-selection-entry' ? raw.entry : raw.payload.prompt, proof: fingerprint(path) }] : [];
   });
+  const origin = originalConversationEntry(selected.location, selected.selected,
+    (owner, p) => JSON.parse(readFileSync(verifyProof(owner, p), 'utf8')));
+  if (origin.raw.sessionId === sessionId && !captures.some(c => c.observerId === origin.raw.observerId)) {
+    const raw = origin.raw;
+    captures.unshift({ kind: raw.kind, observerId: raw.observerId, messageIdSource: 'observer', observedAt: raw.observedAt,
+      text: raw.kind === 'native-selection-entry' ? raw.entry : raw.payload.prompt, proof: origin.proof });
+  }
+  return captures;
 }
 export async function liveController(input: unknown, host: ControllerHost) {
   const v = record(input, ['workKey', 'threadId', 'rootWorkKey', 'operation', 'key'], 'local PR continuation');
