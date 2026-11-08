@@ -69,13 +69,13 @@ function fixture(bindings = tools) {
     cwd: ctx.src, prompt: 'Continue this exact ASDF request.' } });
   const registered = command(root, 'tools', { subject, tools: bindings });
   assert.equal(registered.code, 0, JSON.stringify(registered));
-  return { ctx, subject, root };
+  return { ctx, subject, root, sessionId: 'native-provider-session' };
 }
 function captured(f: ReturnType<typeof fixture>, plan: any, result: unknown, normalized: unknown,
   actualScope = scope, actualConnection = connection) {
   const start = command(f.root, 'tool-start', { subject: f.subject, callId: plan.callId });
   assert.equal(start.code, 0, JSON.stringify(start));
-  const payload = { sessionId: 'native-provider-session', timestamp: Date.now(), cwd: f.ctx.src,
+  const payload = { sessionId: f.sessionId, timestamp: Date.now(), cwd: f.ctx.src,
     toolName: plan.toolName, toolArgs: JSON.stringify(plan.arguments),
     toolResult: { resultType: 'success', textResultForLlm: JSON.stringify(result) } };
   const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
@@ -89,11 +89,12 @@ function captured(f: ReturnType<typeof fixture>, plan: any, result: unknown, nor
   assert.equal(submitted.code, 0, JSON.stringify(submitted));
   return capture.value.capture;
 }
-function captureOnly(f: ReturnType<typeof fixture>, plan: any, result: unknown) {
+function captureOnly(f: ReturnType<typeof fixture>, plan: any, result: unknown, failure?: object) {
   const start = command(f.root, 'tool-start', { subject: f.subject, callId: plan.callId });
   assert.equal(start.code, 0, JSON.stringify(start));
-  const payload = { sessionId: 'native-provider-session', timestamp: Date.now(), cwd: f.ctx.src, toolName: plan.toolName,
-    toolArgs: plan.arguments, toolResult: { resultType: 'success', textResultForLlm: JSON.stringify(result) } };
+  const payload = { sessionId: f.sessionId, timestamp: Date.now(), cwd: f.ctx.src, toolName: plan.toolName,
+    toolArgs: plan.arguments, ...(failure ? { error: failure }
+      : { toolResult: { resultType: 'success', textResultForLlm: JSON.stringify(result) } }) };
   const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
     { input: JSON.stringify(payload), cwd: REPO, env: process.env, encoding: 'utf8' }));
   assert.equal(hook.status, 0, hook.stderr);
@@ -131,7 +132,7 @@ const draft = { levelId: 'tasks', type: 'Task', title: 'Owned repair', parent: {
   assignee: 'owner@example.test', areaPath: 'Storage\\Team', iterationPath: 'Storage\\Sprint 1', fields: { 'Custom.Cost': 3 } };
 function authorize(f: ReturnType<typeof fixture>, d: any) {
   assert.equal(command(f.root, 'prepare', { subject: f.subject }).code, 0);
-  const capture = captureUserPrompt({ sessionId: 'native-provider-session', timestamp: Date.now(), cwd: f.ctx.src,
+  const capture = captureUserPrompt({ sessionId: f.sessionId, timestamp: Date.now(), cwd: f.ctx.src,
     prompt: 'Create exactly the previewed repair.' })!.proof;
   const r = command(f.root, 'respond', { subject: f.subject, questionId: d.questionId,
     targetHash: d.target.hash, decision: 'create', answer: 'create', capture });
@@ -322,6 +323,10 @@ it('repair B wrong normalized provider ID is rejected before freezing its projec
     value: { connection, scope, result: { id: 97 } } });
   assert.equal(r.code, 1, JSON.stringify(r));
   assert.equal(r.value.error, 'ASDF_PROVIDER_NORMALIZATION');
+  assert.equal(command(f.root, 'tool-state', { subject: f.subject, callId: p.callId }).value.normalized, undefined);
+  const corrected = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: { outcome: 'uncertain', returnedId: 96, result: null } } });
+  assert.equal(corrected.code, 0, JSON.stringify(corrected));
 });
 it('repair B invented relation URL is rejected against original parent evidence', () => {
   const f = fixture(), input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
@@ -336,4 +341,56 @@ it('repair B invented relation URL is rejected against original parent evidence'
     value: { connection, scope, result: { ...value, url: 'https://dev.azure.com/contoso/Storage/_apis/wit/workItems/82' } } });
   assert.equal(r.code, 1, JSON.stringify(r));
   assert.equal(r.value.error, 'ASDF_PROVIDER_NORMALIZATION');
+  assert.equal(command(f.root, 'tool-state', { subject: f.subject, callId: p.value.call.callId }).value.normalized, undefined);
+  const corrected = command(f.root, 'tool-submit', { subject: f.subject, callId: p.value.call.callId, capture: state.capture,
+    value: { connection, scope, result: value } });
+  assert.equal(corrected.code, 0, JSON.stringify(corrected));
+});
+it('repair B1 MCP structured success and text success retain coherent real identities', () => {
+  const f = fixture(), p = createPlan(f);
+  const raw = { ...actualRaw({ id: 96 }), id: 96 };
+  const state = captureOnly(f, p, { structuredContent: raw, content: [{ type: 'text', text: JSON.stringify(raw) }], isError: false });
+  assert.equal(state.returnedId, 96);
+  assert.equal(command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: { outcome: 'uncertain', returnedId: 96, result: null } } }).code, 0);
+});
+it('repair B1 MCP error retains a partial identity but cannot become success or not-applied', () => {
+  const f = fixture(), p = createPlan(f);
+  const state = captureOnly(f, p, { isError: true, content: [{ type: 'text',
+    text: JSON.stringify({ ...actualRaw({ id: 96, error: 'response truncated after write' }), id: 96 }) }] });
+  assert.equal(state.returnedId, 96);
+  for (const result of [{ id: 96 }, { outcome: 'not-applied', returnedId: 96, result: null }]) {
+    const proposed = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+      value: { connection, scope, result } });
+    assert.equal(proposed.code, 1, JSON.stringify(proposed));
+    assert.equal(proposed.value.error, 'ASDF_PROVIDER_NORMALIZATION');
+  }
+  assert.equal(command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: { outcome: 'uncertain', returnedId: 96, result: null } } }).code, 0);
+  assert.equal(Object.values(readSnapshot(requestLocation(f.subject.id))!.effects)[0].status, 'uncertain');
+});
+it('repair B1 documented failure input is retained without extracting prose identities or proving not-applied', () => {
+  const f = fixture(), p = createPlan(f);
+  const state = captureOnly(f, p, null, { message: 'Create 96 may exist at https://dev.azure.com/contoso/Storage/_apis/wit/workItems/96',
+    code: 'connection-lost' });
+  assert.equal(state.returnedId, null);
+  const normalized = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: { outcome: 'not-applied', returnedId: null, result: null } } });
+  assert.equal(normalized.code, 1, JSON.stringify(normalized));
+  assert.equal(command(f.root, 'run', { subject: f.subject }).value.call.callId, p.callId);
+  assert.equal(Object.values(readSnapshot(requestLocation(f.subject.id))!.effects)[0].status, 'uncertain');
+});
+it('repair B1 conflicting envelopes and unrelated nested identities never select an arbitrary returned ID', () => {
+  for (const raw of [
+    actualRaw({ error: { request: { id: 96 } }, diagnostics: { pullRequestId: 97 } }),
+    { structuredContent: { ...actualRaw({ id: 96 }), id: 96 },
+      content: [{ type: 'text', text: JSON.stringify({ ...actualRaw({ id: 97 }), id: 97 }) }] },
+  ]) {
+    const f = fixture(), p = createPlan(f), state = captureOnly(f, p, raw);
+    assert.equal(state.returnedId, null);
+    const proposed = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+      value: { connection, scope, result: { id: 96 } } });
+    assert.equal(proposed.code, 1, JSON.stringify(proposed));
+    assert.equal(proposed.value.error, 'ASDF_PROVIDER_NORMALIZATION');
+  }
 });

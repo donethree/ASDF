@@ -226,9 +226,122 @@ export function startNativeTool(input: unknown) {
   });
 }
 export function nativeResultData(payload: any): unknown {
-  const text = payload.toolResult?.textResultForLlm;
-  if (typeof text !== 'string') return text;
-  try { return JSON.parse(text); } catch { return text; }
+  return decodeNativeResult(payload).data;
+}
+export interface NativeResult {
+  data: unknown; outcome: 'success' | 'failed' | 'unknown'; issue: string | null;
+}
+// Decode only declared transport containers. JSON in prose and arbitrary nested
+// objects are not additional result lanes.
+export function decodeNativeResult(payload: any): NativeResult {
+  const result = payload?.toolResult;
+  let data = result?.textResultForLlm;
+  let outcome: NativeResult['outcome'] = result?.resultType === 'success' ? 'success' : 'unknown';
+  let issue: string | null = null;
+  if (payload?.error !== undefined) outcome = 'failed';
+  if (typeof data === 'string') {
+    try { data = JSON.parse(data); } catch { issue = 'The original result has no structured JSON projection.'; }
+  }
+  if (data && typeof data === 'object' && !Array.isArray(data)
+    && (Object.hasOwn(data, 'structuredContent') || Array.isArray(data.content))) {
+    if (data.isError === true) outcome = 'failed';
+    const candidates: unknown[] = [];
+    if (Object.hasOwn(data, 'structuredContent')) candidates.push(data.structuredContent);
+    for (const content of data.content ?? []) {
+      if (content?.type !== 'text' || typeof content.text !== 'string') continue;
+      try { candidates.push(JSON.parse(content.text)); } catch { /* prose is not a structured result */ }
+    }
+    if (!candidates.length || candidates.some(c => !c || typeof c !== 'object')) {
+      issue = 'The MCP result has no supported structured projection.'; data = undefined;
+    } else if (candidates.some(c => canonical(c) !== canonical(candidates[0]))) {
+      issue = 'The original structured result lanes disagree; reconcile without choosing one.'; data = undefined;
+    } else data = candidates[0];
+  }
+  if (!data || typeof data !== 'object') issue ??= 'The original result is missing or unstructured.';
+  if ((data as any)?.error !== undefined || (data as any)?.data?.error !== undefined) outcome = 'failed';
+  return { data, outcome, issue };
+}
+function resultBody(data: any): any {
+  return data && typeof data === 'object' && Object.hasOwn(data, 'data') ? data.data : data;
+}
+function resultRows(data: any): any[] {
+  const body = resultBody(data);
+  if (Array.isArray(body)) return body;
+  if (Array.isArray(body?.items)) return body.items;
+  if (Array.isArray(body?.value)) return body.value;
+  return [];
+}
+function resultEntity(data: any): any {
+  const body = resultBody(data);
+  return body?.outcome ? body.result : body?.item ?? body;
+}
+function identityIds(call: NativeCall, data: any): number[] {
+  const body = resultBody(data), entity = resultEntity(data);
+  const pr = ['create-pr', 'merge-pr', 'read-pr'].includes(call.operation)
+    || call.operation === 'read-effect' && ['create-pr', 'merge-pr'].includes(call.effect?.operation ?? '');
+  if (!['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr', 'read-effect', 'read-pr'].includes(call.operation)) return [];
+  const candidates = pr ? [data?.pullRequestId, data?.id, body?.returnedId, body?.pullRequestId, entity?.pullRequestId, entity?.id]
+    : [data?.id, data?.returnedId, body?.returnedId, entity?.id];
+  return [...new Set(candidates.filter(id => Number.isSafeInteger(id) && id > 0))] as number[];
+}
+function resultUrls(data: any): string[] {
+  const nodes = [data, resultBody(data), resultEntity(data), ...resultRows(data)];
+  return [...new Set(nodes.flatMap(node => [
+    node?.url, node?._links?.self?.href, node?._links?.web?.href,
+    ...(Array.isArray(node?.relations) ? node.relations.map((r: any) => r?.url) : []),
+  ]).filter(u => typeof u === 'string'))] as string[];
+}
+function sourceOrgs(data: any): string[] {
+  const nodes = [data, resultBody(data), resultEntity(data), ...resultRows(data)];
+  const found = nodes.flatMap(node => [node?.connection?.org, node?.org]).filter(org => typeof org === 'string');
+  for (const url of resultUrls(data)) {
+    try {
+      const u = new URL(url);
+      if (u.hostname.toLowerCase() === 'dev.azure.com') found.push(decodeURIComponent(u.pathname.split('/')[1]));
+      else if (u.hostname.toLowerCase().endsWith('.visualstudio.com')) found.push(u.hostname.split('.')[0]);
+    } catch { /* not a provider URL */ }
+  }
+  return [...new Set(found)];
+}
+function validateProjection(call: NativeCall, decoded: NativeResult, value: any) {
+  const reject = (message: string): never => fail('ASDF_PROVIDER_NORMALIZATION', message);
+  const proposed = value.result, data = decoded.data, body = resultBody(data), entity = resultEntity(data);
+  if (decoded.issue) reject(decoded.issue);
+  if (decoded.outcome !== 'success' && proposed?.outcome !== 'uncertain') {
+    reject('The original failed/unknown tool outcome cannot become success or proof of not-applied.');
+  }
+  if (body?.outcome && proposed?.outcome !== body.outcome) reject('Preserve the original partial operation outcome.');
+  const ids = identityIds(call, data);
+  const actualId = ids.length === 1 ? ids[0] : null;
+  if (ids.length > 1) reject('Original operation identities disagree; reconcile without selecting an arbitrary ID.');
+  const normalized = resultEntity(proposed);
+  const numeric = proposed?.returnedId ?? normalized?.id;
+  if (numeric !== undefined && numeric !== null && ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr', 'read-effect', 'read-pr'].includes(call.operation)
+    && numeric !== actualId) reject('Normalized identity is unsupported by the actual operation result.');
+  if (call.returnedId !== null && call.returnedId !== undefined && numeric !== call.returnedId) {
+    reject('Preserve the actual retained returned ID even when normalization is uncertain.');
+  }
+  if (['items', 'page'].includes(call.operation)) {
+    const rows = resultRows(data);
+    for (const row of resultRows(proposed)) {
+      const actual = rows.filter(r => r?.id === row?.id);
+      if (actual.length !== 1 || row.org && actual[0].org && row.org !== actual[0].org
+        || row.parentId !== undefined && row.parentId !== actual[0].parentId) {
+        reject('Each selected item and parent identity must come from its exact original row.');
+      }
+    }
+  }
+  for (const url of resultUrls(proposed)) if (!resultUrls(data).includes(url)) {
+    reject('Use the actual returned relation URL; do not construct it from desired scope.');
+  }
+  if (normalized?.parentId !== undefined && !['items', 'page'].includes(call.operation)
+    && normalized.parentId !== entity?.parentId) reject('The parent identity differs from the original operation result.');
+  if (call.operation === 'current-user') {
+    if (!body || proposed?.scheme !== body.scheme || proposed?.id !== body.id
+      || canonical(proposed?.assignment) !== canonical(body.assignment)) {
+      fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'Use the exact actual current principal and its observed assignment mapping.');
+    }
+  }
 }
 export function consumeNativeHostCall(subject: Subject, id: string) {
   const call = readCall(subject, id); current(call);
@@ -245,42 +358,21 @@ function strings(value: unknown): string[] {
   if (Array.isArray(value)) return value.flatMap(strings);
   return value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
 }
-function observedOrgs(raw: unknown) {
-  const found = strings(raw).flatMap(text => {
-    try {
-      const u = new URL(text);
-      return u.hostname.toLowerCase() === 'dev.azure.com' ? [decodeURIComponent(u.pathname.split('/')[1])]
-        : u.hostname.toLowerCase().endsWith('.visualstudio.com') ? [u.hostname.split('.')[0]] : [];
-    } catch { return []; }
-  });
-  const org = (raw as any)?.connection?.org ?? (raw as any)?.org;
-  if (typeof org === 'string') found.push(org);
-  return [...new Set(found)];
-}
 export function submitNativeTool(input: unknown) {
   const v = record(input, ['subject', 'callId', 'capture', 'value'], 'typed native normalization'), subject = parseSubject(v.subject);
   const call = readCall(subject, v.callId); current(call);
   const capture = parseProof(v.capture), l = chatLocation(subject);
   if (!call.capture || canonical(call.capture) !== canonical(capture)) fail('ASDF_NATIVE_BINDING', 'submit the original capture of this exact pending call');
   const raw = JSON.parse(readFileSync(verifyProof(l, capture), 'utf8'));
-  const value = record(v.value, ['connection', 'scope', 'result'], 'actual scoped native result'), data = nativeResultData(raw.payload);
+  const value = record(v.value, ['connection', 'scope', 'result'], 'actual scoped native result'), decoded = decodeNativeResult(raw.payload), data = decoded.data;
   if (call.operation.startsWith('schedule-')) fail('ASDF_NATIVE_BINDING', 'scheduler results use their bounded inventory/ID owner, not provider normalization');
-  if (value.connection?.id !== call.tool.connectionId || !observedOrgs(data).includes(value.connection?.org)
+  validateProjection(call, decoded, value);
+  if (value.connection?.id !== call.tool.connectionId || !sourceOrgs(data).includes(value.connection?.org)
+    || sourceOrgs(data).some(org => org !== value.connection?.org)
     || value.scope?.org !== value.connection.org || !strings(data).some(s => s === value.scope?.project
       || s.includes(`/${encodeURIComponent(value.scope?.project)}/`) || s.includes(`/${value.scope?.project}/`))
     || value.scope.scope?.kind === 'team' && !strings(data).includes(value.scope.scope.team)) {
     fail('ASDF_PROVIDER_SCOPE_UNVERIFIED', 'positive organization/project/team evidence must come from the original result, not tool registration or desired arguments');
-  }
-  if (call.operation === 'current-user') {
-    const identity = value.result;
-    if (!strings(data).includes(identity?.id) || !strings(data).includes(identity?.assignment?.value)) {
-      fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'current principal and accepted assignment token must be present in the actual current-principal result');
-    }
-    const normalizedId = value.result?.returnedId ?? value.result?.item?.id ?? value.result?.id;
-    if (call.returnedId && normalizedId !== undefined && normalizedId !== call.returnedId) {
-      fail('ASDF_PROVIDER_NORMALIZATION', 'normalized identity differs from the actual retained returned ID; reconcile the original result');
-    }
-    if (value.result?.url && !strings(data).includes(value.result.url)) fail('ASDF_PROVIDER_NORMALIZATION', 'use the actual returned relation URL; do not construct it from desired scope');
   }
   const path = callPath(subject, call.callId).replace('.json', '.normalized.json');
   const body = { schemaVersion: 2, kind: 'native-tool-normalization', subject, callId: call.callId, capture, value };
@@ -317,12 +409,11 @@ export function captureNativeTool(input: unknown): { proof: FileProof } | null {
     }
     atomicJson(path, body);
     const proof = fingerprint(path), data = nativeResultData(v) as any;
-    const returnedId = [data?.id, data?.returnedId, data?.pullRequestId, data?.data?.id, data?.data?.pullRequestId]
-      .find(id => Number.isSafeInteger(id) && id > 0) ?? null;
+    const ids = identityIds(call, data), returnedId = ids.length === 1 ? ids[0] : null;
     const observedAt = new Date(v.timestamp).toISOString();
     atomicJson(callPath(call.subject, call.callId), { ...fresh, state: 'captured', capture: proof, observedAt, returnedId });
     if (call.effect && ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr'].includes(call.operation)) {
-      retainNativeEffectIdentity(call, proof, returnedId, observedAt, observedOrgs(data));
+      retainNativeEffectIdentity(call, proof, returnedId, observedAt, sourceOrgs(data));
     }
     return { proof };
   });
@@ -333,7 +424,7 @@ function retainNativeEffectIdentity(call: NativeCall, original: FileProof, retur
   const source = callPath(call.subject, call.callId).replace('.json', '.uncertain.json');
   atomicJson(source, { schemaVersion: 2, kind: 'effect-observation', subject: call.subject, effectId: e.effectId,
     operation: e.operation, outcome: 'uncertain', returnedId,
-    result: { scopeMismatch: orgs.length > 0 && !orgs.includes(wanted as string),
+    result: { scopeMismatch: orgs.some(org => org !== wanted),
       failure: { code: 'ASDF_NATIVE_NORMALIZATION_PENDING', message: 'Original result retained; typed normalization or exact reconciliation is pending.', original } },
     source: { kind: 'provider-result', id: call.callId, observedAt, complete: true } });
   const event = { schemaVersion: 2, eventId: `native-returned-${call.callId}`, subject: call.subject, expectedRevision: s.revision,

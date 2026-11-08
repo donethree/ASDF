@@ -678,7 +678,7 @@ export function bindControllerSession(input: unknown) {
   return engine('observe', subject, { ...bind(t, 'observation', { source: fingerprint(source) }, `session-${raw.observerId}`) });
 }
 export function captureToolResult(input: unknown): { proof: FileProof } | null {
-  const v = record(input, ['sessionId', 'timestamp', 'cwd', 'toolName', 'toolArgs', 'toolResult',
+  const v = record(input, ['sessionId', 'timestamp', 'cwd', 'toolName', 'toolArgs', 'toolResult', 'error',
     'agentId', 'agentType', 'parentAgentId'], 'documented postToolUse payload');
   if (v.toolName !== 'task') return captureNativeTool(input);
   let args = v.toolArgs;
