@@ -7,7 +7,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { runEngine, loadWorkflow } from './engine.ts';
 import { fingerprint, verifyProof, verifyArtifact, designReviewContext, admitTestReceipt } from './engineEvidence.ts';
 import { requestLocation, workLocation, readSnapshot, readTransition, enginePath } from './engineStore.ts';
-import { atomicJson, atomicText } from './localState.ts';
+import { atomicJson, atomicText, withDirectoryGuard } from './localState.ts';
 import { contextPath } from './settings.ts';
 import { workExecutionContext } from './execution.ts';
 import { resolveWork } from './work.ts';
@@ -40,6 +40,7 @@ export interface Invocation {
   responseContract?: { kind: 'stage' } | { kind: 'review'; scope: 'design' | 'self'; head: string | null; base: string | null };
   native?: { agentType: string; skills: string[]; terminal: 'synchronous' };
   sessionId?: string;
+  review?: { binding: ResolvedBinding; context: Invocation['context']; native?: Invocation['native'] };
 }
 export interface NativeCapabilities {
   agents: string[]; skills: string[]; instructionExecutor?: string; terminal: 'synchronous';
@@ -140,10 +141,20 @@ function nativeExecutor(bindings: NonNullable<RunDirective['bindings']>, capabil
   for (const skill of skills) if (!capabilities.skills.includes(skill)) fail('ASDF_CONTROLLER_CAPABILITY', `selected skill ${skill} is unavailable`);
   return { agentType: agent, skills, terminal: 'synchronous' as const };
 }
+function reviewSelection(native?: NativeCapabilities): NonNullable<Invocation['review']> {
+  const path = join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'skills', 'requesting-code-review', 'SKILL.md');
+  const p = fingerprint(path), binding: ResolvedBinding = { name: 'asdf:requesting-code-review', kind: 'agent',
+    resolution: 'instruction-file', execution: 'not-executed', path,
+    provenance: { kind: 'builtin', source: path, hash: p.sha256 } };
+  return { binding, context: [{ kind: 'review-skill', name: binding.name, ...p, text: readFileSync(path, 'utf8') }],
+    ...(native ? { native: nativeExecutor({ agent: binding, skills: [], instructions: [], sensors: [] }, native) } : {}) };
+}
+function customizedEffect(bindings: RunDirective['bindings']) {
+  return !!bindings && [bindings.agent, ...bindings.skills, ...bindings.instructions].some(b => b.provenance.kind !== 'builtin');
+}
 function effectExecutor(d: RunDirective, host: ControllerHost, skills = true) {
   const bindings = d.bindings;
-  const customized = bindings && [bindings.agent, ...bindings.skills, ...bindings.instructions].some(b => b.provenance.kind !== 'builtin');
-  const execute = customized ? host.effects?.[bindings!.agent.name] : host.effect;
+  const execute = customizedEffect(bindings) ? host.effects?.[bindings!.agent.name] : host.effect;
   if (typeof execute !== 'function') fail('ASDF_CONTROLLER_CAPABILITY', `selected effect worker ${bindings?.agent.name ?? d.ticket.effect!.operation} has no actual executor`);
   const supported = d.ticket.effect!.operation === 'create-pr' ? ['verification-floor', 'whole-change-review']
     : d.ticket.effect!.operation === 'merge-pr' ? ['pr-policy'] : [];
@@ -175,6 +186,7 @@ function preflight(d: RunDirective, host?: ControllerHost, native?: NativeCapabi
   if (!bindings) fail('ASDF_CONTROLLER_CAPABILITY', 'the selected action has no executable binding');
   if (native) {
     nativeExecutor(bindings, native);
+    if (d.stageId === 'implementation') reviewSelection(native);
   } else {
     workerExecutor(d, host ?? {});
     if (d.stageId === 'implementation' && typeof host?.review !== 'function') {
@@ -218,6 +230,7 @@ export function prepareController(subject: Subject, base?: string, host?: Contro
   if (d.kind === 'run-stage') preflight(d, host, native);
   // Load before start so unreadable context never leaves an unobserved worker.
   const context = d.kind === 'run-stage' ? loadContext(d) : [];
+  const review = d.kind === 'run-stage' && !d.ticket.effect && d.stageId === 'implementation' ? reviewSelection(native) : undefined;
   if (d.kind === 'run-stage' && d.context) for (const output of d.outputs.filter(o => o.id === 'scope')) {
     const l = location(subject), outputPath = enginePath(l, output.path);
     if (!existsSync(outputPath)) continue;
@@ -236,9 +249,9 @@ export function prepareController(subject: Subject, base?: string, host?: Contro
   const work = d.kind === 'run-stage' && d.context ? resolveWork(d.context.key) : null;
   const execution = work?.repository?.checkout ? workExecutionContext(work) : null;
   const reviewSource = work && d.kind === 'run-stage' && d.stageId === 'design-review' ? designReviewContext(work) : null;
-  const started = engine('start', subject, d.ticket);
-  if (started.directive?.kind === 'reconcile') return { status: 'reconcile', directive: started.directive };
   if (d.kind === 'ask') {
+    const started = engine('start', subject, d.ticket);
+    if (started.directive?.kind === 'reconcile') return { status: 'reconcile', directive: started.directive };
     presentQuestion(subject, d);
     return { status: 'question', directive: d, ticket: started.ticket,
       ...(d.stageId === 'tracking-choice' ? { roots: intakeRoots() } : {}) };
@@ -247,29 +260,51 @@ export function prepareController(subject: Subject, base?: string, host?: Contro
     context.push({ kind: execution!.instructions.scoped.includes(path) ? 'repository-scoped-candidate' : 'repository-instruction',
       name: path, ...fingerprint(path), text: readFileSync(path, 'utf8') });
   }
-  const invocation: Invocation = { schemaVersion: 2, kind: 'controller-invocation', directive: d, ticket: started.ticket,
+  const invocation: Invocation = { schemaVersion: 2, kind: 'controller-invocation', directive: d, ticket: d.ticket,
     cli: { executable: process.execPath, script: join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'asdf.js') },
     context, execution, base: base ?? execution?.head ?? reviewSource?.head ?? null,
     responseContract: ['design-review', 'self-review'].includes(d.stageId)
       ? { kind: 'review', scope: d.stageId === 'design-review' ? 'design' : 'self',
         head: reviewSource?.head ?? execution?.head ?? null, base: base ?? execution?.head ?? reviewSource?.head ?? null }
       : { kind: 'stage' }, ...(native && d.bindings ? { native: nativeExecutor(d.bindings, native) } : {}),
-    ...(readSnapshot(location(subject))?.nativeConversation ? { sessionId: readSnapshot(location(subject))!.nativeConversation!.sessionId } : {}) };
+    ...(readSnapshot(location(subject))?.nativeConversation ? { sessionId: readSnapshot(location(subject))!.nativeConversation!.sessionId } : {}),
+    ...(review ? { review } : {}) };
   const path = pathFor(subject, d.ticket.actionId, 'invocation.json');
-  atomicJson(path, invocation);
-  atomicJson(pathFor(subject, d.ticket.actionId, 'dispatch.json'), { schemaVersion: 2, kind: 'controller-dispatch', subject,
-    actionId: d.ticket.actionId, stageId: d.stageId, attemptId: d.ticket.attemptId,
-    state: native ? 'external-unknown' : 'not-invoked', observedAt: new Date().toISOString() });
-  return { status: 'prepared', invocation, proof: fingerprint(path), invocationFile: path,
-    invocationMarker: `ASDF_INVOCATION=${JSON.stringify(fingerprint(path))}`,
-    captureMarker: `ASDF_RESULT_CAPTURE=${JSON.stringify({ subject, actionId: d.ticket.actionId, lane: 'worker' })}` };
+  // This short guard ends before any skill, worker, check or provider invocation.
+  return withDirectoryGuard(pathFor(subject, d.ticket.actionId, '.prepare-guard'), () => {
+    const current: Directive = engine('next', subject);
+    if (current.kind !== 'run-stage' || canonical(current.ticket) !== canonical(d.ticket)) {
+      return { status: current.kind, directive: current };
+    }
+    const dispatchPath = pathFor(subject, d.ticket.actionId, 'dispatch.json');
+    if (existsSync(dispatchPath) && JSON.parse(readFileSync(dispatchPath, 'utf8')).state !== 'not-invoked') {
+      fail('ASDF_CONTROLLER_INVOCATION_UNCERTAIN', 'an existing invocation may have executed; reconcile its actual result');
+    }
+    if (existsSync(path)) {
+      const history = pathFor(subject, d.ticket.actionId, `invocation-${fingerprint(path).sha256}.json`);
+      if (!existsSync(history)) atomicJson(history, JSON.parse(readFileSync(path, 'utf8')));
+    }
+    atomicJson(path, invocation);
+    const dispatch = { schemaVersion: 2, kind: 'controller-dispatch', subject,
+      actionId: d.ticket.actionId, stageId: d.stageId, attemptId: d.ticket.attemptId,
+      state: 'not-invoked', observedAt: new Date().toISOString() };
+    atomicJson(dispatchPath, dispatch);
+    const started = engine('start', subject, d.ticket);
+    if (started.directive?.kind === 'reconcile') return { status: 'reconcile', directive: started.directive };
+    invocation.ticket = started.ticket;
+    atomicJson(path, invocation);
+    if (native) atomicJson(dispatchPath, { ...dispatch, state: 'external-unknown' });
+    return { status: 'prepared', invocation, proof: fingerprint(path), invocationFile: path,
+      invocationMarker: `ASDF_INVOCATION=${JSON.stringify(fingerprint(path))}`,
+      captureMarker: `ASDF_RESULT_CAPTURE=${JSON.stringify({ subject, actionId: d.ticket.actionId, lane: 'worker' })}` };
+  });
 }
 function terminalReturn(i: Invocation, text: string, lane = 'worker'): StageReturn | ReviewReturn {
   let result: unknown;
   try { result = JSON.parse(text); }
   catch { fail('ASDF_CONTROLLER_CAPTURE', 'the declared terminal JSON is required; background acknowledgements are not terminal evidence'); }
   const review = lane !== 'worker' || i.responseContract?.kind === 'review'
-    || !i.responseContract && ['design-review', 'self-review'].includes(i.ticket.stageId);
+    || !i.responseContract && ['design-review', 'self-review'].includes(i.ticket.stageId) && (result as any)?.verdict !== undefined;
   if (review) {
     const r = record(result, ['verdict', 'findings', 'report'], 'selected review terminal return');
     if (!['pass', 'fail'].includes(r.verdict) || !Array.isArray(r.findings)
@@ -311,6 +346,17 @@ function reviewReceipt(invocation: Invocation, scope: 'design' | 'task' | 'self'
   const work = resolveWork((t.subject as { key: string }).key);
   const range = scope === 'design' ? designReviewContext(work) : workExecutionContext(work);
   const head = range.head, base = head === null ? null : invocation.base;
+  const nativeLane = pathFor(t.subject, t.actionId, `${lane}.invocation.json`);
+  const callbackLane = pathFor(t.subject, t.actionId, `${lane}.dispatch.json`);
+  const selected = existsSync(nativeLane) ? JSON.parse(readFileSync(nativeLane, 'utf8'))
+    : existsSync(callbackLane) ? JSON.parse(readFileSync(callbackLane, 'utf8')).request
+    : invocation.responseContract?.kind === 'review' ? invocation.responseContract : null;
+  if (selected && (selected.head !== head || (head === null ? null : selected.base) !== base
+    || selected.scope && selected.scope !== scope || selected.taskNumber !== taskNumber
+    || selected.inputs && canonical(selected.inputs) !== canonical(t.inputs)
+    || selected.outputs && canonical(selected.outputs) !== canonical(outputs))) {
+    fail('ASDF_CONTROLLER_CONTEXT', 'the actual reviewer return is not for the current exact captured scope/range/outputs');
+  }
   if (head !== null && !base) fail('ASDF_CONTROLLER_CONTEXT', 'source review needs an actual commit range');
   const runId = observed.result.nativeRunId ?? observed.observerId;
   const capture = pathFor(t.subject, t.actionId, `${lane}.capture.json`);
@@ -333,9 +379,17 @@ export async function completeController(invocation: Invocation, worker: FilePro
     const outputs = invocation.directive.outputs.filter(o => o.type === 'review').map(o => {
       const path = enginePath(location(t.subject), o.relativePath);
       if (existsSync(path) && readFileSync(path, 'utf8') !== returned.report) {
-        fail('ASDF_CONTROLLER_CAPTURE', 'preserve the existing review output; an unrelated report cannot overwrite it');
+        const original = fingerprint(path), history = enginePath(location(t.subject), 'evidence', 'history', `${o.id}-${original.sha256}.bytes`);
+        if (!existsSync(history)) {
+          mkdirSync(dirname(history), { recursive: true });
+          writeFileSync(history, readFileSync(path), { flag: 'wx' });
+        }
+        if (fingerprint(history).sha256 !== original.sha256) fail('ASDF_CONTROLLER_HISTORY', 'retained original review bytes differ');
+        const envelope = history.replace(/\.bytes$/, '.json');
+        if (!existsSync(envelope)) atomicJson(envelope, { schemaVersion: 2, kind: 'artifact-history', subject: t.subject,
+          original, preserved: fingerprint(history), observedAt: new Date().toISOString() });
       }
-      if (!existsSync(path)) atomicText(path, returned.report);
+      if (!existsSync(path) || readFileSync(path, 'utf8') !== returned.report) atomicText(path, returned.report);
       return fingerprint(path);
     });
     const scope = t.stageId === 'design-review' ? 'design' : 'self';
@@ -386,15 +440,25 @@ export async function completeController(invocation: Invocation, worker: FilePro
       }
     }
     const reviews: { scope: 'design' | 'task' | 'self'; taskNumber?: number }[] =
-      t.stageId === 'implementation' ? (tasks ?? []).map(taskNumber => ({ scope: 'task', taskNumber })) : [];
+      !invocation.responseContract && t.stageId === 'design-review' ? [{ scope: 'design' }]
+        : !invocation.responseContract && t.stageId === 'self-review' ? [{ scope: 'self' }]
+        : t.stageId === 'implementation' ? (tasks ?? []).map(taskNumber => ({ scope: 'task', taskNumber })) : [];
     for (const r of reviews) {
       const lane = `review-${r.scope}-${r.taskNumber ?? 0}`, cache = pathFor(t.subject, t.actionId, `${lane}.return.json`);
       if (!existsSync(cache)) {
         if (!host?.review || r.scope !== 'design' && (!invocation.execution || !invocation.base)) fail('ASDF_CONTROLLER_CAPABILITY', 'a real selected review result is required; capture it before completing this stage');
+        const dispatched = pathFor(t.subject, t.actionId, `${lane}.dispatch.json`);
+        if (existsSync(dispatched)) fail('ASDF_CONTROLLER_INVOCATION_UNCERTAIN', 'this reviewer was already invoked; observe its actual terminal result rather than dispatching again');
         const work = resolveWork((t.subject as { key: string }).key);
         const range = r.scope === 'design' ? designReviewContext(work) : workExecutionContext(work);
-        hostResult(t.subject, t.actionId, lane, await host.review(invocation, { ...r, head: range.head,
-          base: range.head === null ? null : invocation.base, outputs: result.outputs }));
+        const request = { ...r, head: range.head, base: range.head === null ? null : invocation.base, outputs: result.outputs };
+        atomicJson(dispatched, { schemaVersion: 2, kind: 'controller-review-dispatch', subject: t.subject,
+          actionId: t.actionId, attemptId: t.attemptId, stageId: t.stageId, lane, state: 'invoked', request,
+          observedAt: new Date().toISOString() });
+        const returned = await host.review({ ...invocation, context: [...invocation.context,
+          ...(invocation.review?.context ?? reviewSelection().context)] }, request);
+        terminalReturn(invocation, returned.text, lane);
+        hostResult(t.subject, t.actionId, lane, returned);
       }
       evidence.push(reviewReceipt(invocation, r.scope, result.outputs, fingerprint(cache), r.taskNumber));
     }
@@ -444,7 +508,8 @@ export function recoverNotInvoked(subject: Subject, actionId: string) {
 export async function runController(subject: Subject, host: ControllerHost = {}, base?: string): Promise<any> {
   if (!host.effect && host.provider) {
     const d: Directive = engine('next', subject);
-    if (d.kind === 'run-stage' && d.ticket.effect && !['create-local-work', 'adopt-ado-work'].includes(d.ticket.effect.operation)) {
+    if (d.kind === 'run-stage' && d.ticket.effect && !customizedEffect(d.bindings)
+      && !['create-local-work', 'adopt-ado-work'].includes(d.ticket.effect.operation)) {
       await preflightProviderEffect(d.ticket.effect, host.provider);
     }
     host = { ...host, effect: (i, reconcile) => providerEffectBridge(i, reconcile, host.provider!) };
@@ -498,6 +563,10 @@ export async function reconcileController(subject: Subject, host: ControllerHost
       return { status: 'reported', mutation, directive: engine('next', subject) };
     }
   }
+  const dispatch = pathFor(subject, actionId, 'dispatch.json');
+  if (existsSync(dispatch) && JSON.parse(readFileSync(dispatch, 'utf8')).state === 'not-invoked') {
+    return { status: 'not-invoked', directive: d, recovery: { operation: 'controller recover-not-invoked', subject, actionId } };
+  }
   if (effect) {
     if (effect.operation === 'create-local-work' || effect.operation === 'adopt-ado-work') {
       const result = effect.operation === 'create-local-work' ? executeLocalIntake((subject as { id: string }).id)
@@ -519,7 +588,7 @@ export async function reconcileController(subject: Subject, host: ControllerHost
   }
   const capture = pathFor(subject, actionId, 'worker.return.json');
   if (existsSync(capture)) return completeController(i, fingerprint(capture), host);
-  return { status: 'wait', directive: d, reason: 'No captured terminal result. Observe or explicitly stop this exact invocation before another dispatch.' };
+  return { status: 'wait', directive: d, reason: 'No captured terminal result. Observe this exact invocation; an uncertain invocation cannot be dispatched again.' };
 }
 export function captureUserPrompt(input: unknown): { proof: FileProof } | null {
   return retainSelectedPrompt(input);
@@ -617,17 +686,22 @@ export function prepareControllerReview(subject: Subject, native?: NativeCapabil
     : i.ticket.stageId === 'design-review' ? ['review-design-0'] : i.ticket.stageId === 'self-review' ? ['review-self-0'] : [];
   const lane = lanes.find(lane => !existsSync(pathFor(subject, i.ticket.actionId, `${lane}.return.json`)));
   if (!lane) return { status: 'captured', next: 'controller reconcile', subject };
+  if (existsSync(pathFor(subject, i.ticket.actionId, `${lane}.dispatch.json`))
+    || existsSync(pathFor(subject, i.ticket.actionId, `${lane}.invocation.json`))) {
+    return { status: 'awaiting-terminal', lane, subject,
+      reason: 'The selected reviewer may already be running; capture its actual terminal return without another dispatch.' };
+  }
   if (!native) fail('ASDF_CONTROLLER_CAPABILITY', 'declare the actual selected native reviewer executor before requesting this lane');
-  const skill = join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'skills', 'requesting-code-review', 'SKILL.md');
-  const bindings: NonNullable<RunDirective['bindings']> = { agent: { name: 'asdf:requesting-code-review', kind: 'agent',
-    resolution: 'instruction-file', execution: 'not-executed', path: skill,
-    provenance: { kind: 'builtin', source: skill, hash: fingerprint(skill).sha256 } }, skills: [], instructions: [], sensors: [] };
-  const range = workExecutionContext(resolveWork((subject as { key: string }).key));
+  const selected = i.review ?? reviewSelection(native);
+  if (!selected.binding.path || fingerprint(selected.binding.path).sha256 !== selected.binding.provenance.hash) fail('ASDF_CONTROLLER_CONTEXT', 'selected review instructions changed; preserve the invocation rather than substituting them');
+  const bindings: NonNullable<RunDirective['bindings']> = { agent: selected.binding, skills: [], instructions: [], sensors: [] };
+  const scope = lane.startsWith('review-design-') ? 'design' : lane.startsWith('review-self-') ? 'self' : 'task';
+  const work = resolveWork((subject as { key: string }).key);
+  const range = scope === 'design' ? designReviewContext(work) : workExecutionContext(work);
   const path = pathFor(subject, i.ticket.actionId, `${lane}.invocation.json`);
   const review = { schemaVersion: 2, kind: 'controller-review-invocation', subject, actionId: i.ticket.actionId,
-    scope: 'task', taskNumber: Number(lane.slice('review-task-'.length)), inputs: i.ticket.inputs, outputs: result.outputs,
-    head: range.head, base: i.base, context: [...i.context, { kind: 'review-skill', name: 'asdf:requesting-code-review',
-      ...fingerprint(skill), text: readFileSync(skill, 'utf8') }], native: nativeExecutor(bindings, native),
+    scope, ...(scope === 'task' ? { taskNumber: Number(lane.slice('review-task-'.length)) } : {}), inputs: i.ticket.inputs, outputs: result.outputs,
+    head: range.head, base: range.head === null ? null : i.base, context: [...i.context, ...selected.context], native: nativeExecutor(bindings, native),
     responseContract: { kind: 'review' },
     ...(readSnapshot(location(subject))?.nativeConversation ? { sessionId: readSnapshot(location(subject))!.nativeConversation!.sessionId } : {}) };
   immutableJson(path, review);
@@ -776,8 +850,10 @@ export async function refreshController(subject: Subject, host: ControllerHost) 
 }
 export const CONTROLLER_HELP = `ASDF bounded controller
   controller roots -File <{}>
-  controller prepare|run|reconcile -File <{subject,base?,native?}> [-Adapter <absolute-module>]
+  controller prepare -File <{subject,base?,native?}> [-Adapter <absolute-module>]
+  controller run|reconcile -File <{subject,base?}> [-Adapter <absolute-module>]
   controller select-session -File <{subject,observation:<actual-userPromptSubmitted-payload>}>
+  controller select-session -File <{subject,sessionStart:<original-bootstrap-payload>,entry:<whole-user-entry>}>
   controller recover-not-invoked -File <{subject,actionId}>
   controller respond -File <{subject,questionId,targetHash,decision,answer,capture}>
   controller capture-user -File <documented-userPromptSubmitted-payload>
@@ -843,7 +919,7 @@ export async function runControllerCli(args: string[]) {
     else if (operation === 'live') value = await liveController(input, host);
     else if (operation === 'respond') value = respondController(input);
     else {
-      record(input, ['subject', 'base', 'native'], 'controller request');
+      record(input, ['subject', 'base', ...(['prepare', 'review-prepare'].includes(operation) ? ['native'] : [])], 'controller request');
       const subject = parseSubject(input.subject);
       if (operation === 'prepare') value = prepareController(subject, input.base, host, input.native);
       else if (operation === 'refresh') value = await refreshController(subject, host);

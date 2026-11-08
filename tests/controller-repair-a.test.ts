@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { it } from 'node:test';
 import * as controller from '../scripts/lib/controller.ts';
@@ -66,6 +68,19 @@ function argsFor(p: any) {
 function terminal(f: ReturnType<typeof fixture>) {
   return { outcome: 'complete', outputs: [proofFixture(f.work.artifactRoot, 'request.json',
     { schemaVersion: 2, kind: 'scoped-request', scope: 'Only the bounded fixture.' })], evidence: [], indexes: [] };
+}
+async function advanceToReview(f: ReturnType<typeof fixture>) {
+  for (let n = 0; n < 6; n++) {
+    const next = JSON.parse(runEngine(['next', '-Work', f.work.key]).output);
+    if (next.stageId === 'design-review') break;
+    const r = await controller.runController(f.subject, { executeInstructions: async i => ({ text: JSON.stringify({
+      outcome: 'complete', evidence: [], indexes: [],
+      outputs: i.directive.outputs.map(o => proofFixture(f.work.artifactRoot, o.relativePath,
+        o.id === 'request' ? { schemaVersion: 2, scope: 'Bounded design fixture.' }
+          : `# ${o.id}\n## Scope\nBounded fixture.\n## Requirements\nR-fixture.\n## Design\nBounded.\n## Verification\nReview the design.\n`)),
+    }) }) });
+    assert.equal(r.status, 'reported');
+  }
 }
 
 it('repair A missing executor refuses before any started action', async () => {
@@ -142,21 +157,12 @@ it('repair A instruction executor must carry the exact selected invocation conte
 
 it('repair A actual declared review-stage return completes once through the public controller', async () => {
   const f = fixture('feature');
-  for (let n = 0; n < 6; n++) {
-    const next = JSON.parse(runEngine(['next', '-Work', f.work.key]).output);
-    if (next.stageId === 'design-review') break;
-    const r = await controller.runController(f.subject, { executeInstructions: async i => ({ text: JSON.stringify({
-      outcome: 'complete', evidence: [], indexes: [],
-      outputs: i.directive.outputs.map(o => proofFixture(f.work.artifactRoot, o.relativePath,
-        o.id === 'request' ? { schemaVersion: 2, scope: 'Bounded design fixture.' }
-          : `# ${o.id}\n## Scope\nBounded fixture.\n## Requirements\nR-fixture.\n## Design\nBounded.\n## Verification\nReview the design.\n`)),
-    }) }) });
-    assert.equal(r.status, 'reported');
-  }
+  await advanceToReview(f);
   const before = loadWorkflow(resolveWork(f.work.key)).snapshot;
   assert.equal(before.stages['design-review'].state, 'pending');
   const p = prepared(f);
   const original = { verdict: 'pass', findings: [], report: '# Actual selected design review\nNo unresolved findings in these inputs.\n' };
+  const prior = proofFixture(f.work.artifactRoot, 'design-review.md', '# Previously retained review\nKeep these original bytes.\n');
   const captured = controller.captureToolResult(taskPayload(f, p, argsFor(p), original))!;
   const result = command(f.root, 'controller', 'reconcile', { subject: f.subject });
   assert.equal(result.status, 'reported');
@@ -167,6 +173,8 @@ it('repair A actual declared review-stage return completes once through the publ
   assert.ok(receipt);
   assert.equal(receipt.source.capture.path.includes('review-design-0'), true);
   assert.equal(readFileSync(s.artifacts['design-review'].path, 'utf8'), original.report);
+  assert.equal(readFileSync(join(f.work.artifactRoot, 'evidence', 'history', `design-review-${prior.sha256}.bytes`), 'utf8'),
+    '# Previously retained review\nKeep these original bytes.\n');
   assert.equal(JSON.parse(readFileSync(captured.proof.path, 'utf8')).result.text, JSON.stringify(original));
   assert.equal(s.stages['design-review'].number, 1);
 });
@@ -341,4 +349,82 @@ it('repair A sessionStart supplies non-durable native context for first plain en
   assert.throws(() => controller.respondController({ subject: f.subject, questionId: 'not-a-question',
     targetHash: 'c'.repeat(64), decision: 'approve', answer: 'approve', capture: selected.capture }),
   { code: 'ASDF_CONTROLLER_CAPTURE' });
+});
+
+it('repair A retained v2 review-stage StageReturn still needs and admits a real additional review', async () => {
+  const f = fixture('feature');
+  await advanceToReview(f);
+  const p = prepared(f), i = p.invocation;
+  delete i.responseContract;
+  const output = proofFixture(f.work.artifactRoot, 'design-review.md', '# Retained legacy stage output\nA domain-stage report, not review authority.\n');
+  const captured = proofFixture(f.work.artifactRoot, 'retained-v2-worker.return.json', {
+    schemaVersion: 2, kind: 'controller-host-return', observerId: 'retained-observer', observedAt: new Date().toISOString(),
+    result: { text: JSON.stringify({ outcome: 'complete', outputs: [output], evidence: [], indexes: [] }) },
+  });
+  const completed = await controller.completeController(i, captured, { review: async (_invocation, request) => {
+    assert.equal(request.scope, 'design');
+    assert.equal(request.head, null);
+    assert.equal(request.base, null);
+    return { text: JSON.stringify({ verdict: 'pass', findings: [], report: '# Actual additional reviewer\nNo unresolved findings.\n' }) };
+  } });
+  assert.equal(completed.directive.stageId, 'design-approval');
+  const s = loadWorkflow(resolveWork(f.work.key)).snapshot;
+  assert.equal(s.stages['design-review'].state, 'completed');
+  assert.equal(readFileSync(output.path, 'utf8'), '# Retained legacy stage output\nA domain-stage report, not review authority.\n');
+  assert.ok(s.stages['design-review'].evidence.some(p => JSON.parse(readFileSync(p.path, 'utf8')).kind === 'review'));
+});
+
+it('repair A an invoked reviewer exception cannot dispatch the reviewer again during reconciliation', async () => {
+  const f = fixture('feature');
+  await advanceToReview(f);
+  const i = prepared(f).invocation;
+  delete i.responseContract;
+  const output = proofFixture(f.work.artifactRoot, 'design-review.md', '# Retained domain output\nRequires independent review.\n');
+  const captured = proofFixture(f.work.artifactRoot, 'legacy-worker-return.json', {
+    schemaVersion: 2, kind: 'controller-host-return', observerId: 'legacy-observer', observedAt: new Date().toISOString(),
+    result: { text: JSON.stringify({ outcome: 'complete', outputs: [output], evidence: [], indexes: [] }) },
+  });
+  let calls = 0;
+  const host = { review: async () => {
+    proofFixture(f.work.artifactRoot, `actual-review-invocation-${++calls}.txt`, 'The selected reviewer callback executed.\n');
+    throw new Error('Reviewer operation may have acted before this error');
+  } };
+  await assert.rejects(controller.completeController(i, captured, host), /may have acted/);
+  await assert.rejects(controller.completeController(i, captured, host), { code: 'ASDF_CONTROLLER_INVOCATION_UNCERTAIN' });
+  assert.equal(calls, 1);
+  assert.equal(loadWorkflow(resolveWork(f.work.key)).snapshot.stages['design-review'].state, 'running');
+});
+
+it('repair A committed start observation failure retains a provably uninvoked recoverable attempt', async () => {
+  const f = fixture(), original = fs.renameSync;
+  let failure: any;
+  try {
+    // Fault only derived IO; the actual engine still admits and commits start.
+    fs.renameSync = ((from: any, to: any) => {
+      if (String(to) === join(f.work.artifactRoot, 'engine', 'status.json')) throw Object.assign(new Error('Controlled post-start observation failure'), { code: 'EPERM' });
+      return original(from, to);
+    }) as typeof fs.renameSync;
+    syncBuiltinESMExports();
+    try { (controller.prepareController as any)(f.subject, undefined, adapter); }
+    catch (error) { failure = error; }
+  } finally {
+    fs.renameSync = original;
+    syncBuiltinESMExports();
+  }
+  assert.equal(failure?.operationApplied, true);
+  const s = loadWorkflow(resolveWork(f.work.key)).snapshot;
+  assert.equal(s.stages.intake.state, 'running');
+  const reconciled = await controller.reconcileController(f.subject);
+  assert.equal(reconciled.status, 'not-invoked');
+  assert.equal(controller.recoverNotInvoked(f.subject, s.stages.intake.actionId!).directive.kind, 'run-stage');
+});
+
+it('repair A native preparation metadata cannot silently select an adapter run instead', async () => {
+  const f = fixture();
+  const input = proofFixture(f.root, 'mixed-runner.json', { subject: f.subject, native });
+  const result = await controller.runControllerCli(['run', '-File', input.path,
+    '-Adapter', join(REPO, 'tests', 'fixtures', 'controller-host.ts')]);
+  assert.equal(result.exitCode, 1);
+  assert.equal(JSON.parse(result.output).error, 'ASDF_ENGINE_INVALID');
+  assert.equal(loadWorkflow(resolveWork(f.work.key)).snapshot.stages.intake.state, 'pending');
 });

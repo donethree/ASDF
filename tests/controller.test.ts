@@ -440,7 +440,13 @@ it('repair A task review uses its own instruction runner and original response c
   selection.options.capabilities = { agents: { 'team:implement': { available: true } } };
   assert.equal(cli(f.root, ['engine', 'compile'], { eventId: `task-review-plan-${++sequence}`, work: f.work.key,
     expectedRevision: s.revision, selection }).code, 0);
-  const p = cli(f.root, ['controller', 'prepare'], { subject, base: f.base, native: { ...NATIVE, agents: ['team:implement'] } }).json;
+  const missingReviewer = cli(f.root, ['controller', 'prepare'], { subject, base: f.base,
+    native: { ...NATIVE, agents: ['team:implement'] } });
+  assert.equal(missingReviewer.code, 1, 'known missing task-review executor must refuse before implementation starts');
+  assert.equal(missingReviewer.json.error, 'ASDF_CONTROLLER_CAPABILITY');
+  assert.equal(JSON.parse(readFileSync(join(f.work.artifactRoot, 'workflow.json'), 'utf8')).stages.implementation.state, 'pending');
+  const p = cli(f.root, ['controller', 'prepare'], { subject, base: f.base,
+    native: { ...NATIVE, agents: ['team:implement', 'general-purpose'] } }).json;
   // The domain fixture supplies real files; native transport is controlled input.
   const returned = await executableHost.executeInstructions(p.invocation);
   const worker = cli(f.root, ['controller', 'capture-tool'], { sessionId: 'fixture-native', timestamp: Date.now(), cwd: f.repo,
@@ -462,4 +468,33 @@ it('repair A task review uses its own instruction runner and original response c
   const completed = cli(f.root, ['controller', 'reconcile'], { subject });
   assert.equal(completed.code, 0, JSON.stringify(completed));
   assert.equal(completed.json.directive.stageId, 'verification');
+});
+
+it('repair A customized effect preflight validates its selected adapter rather than a provider replacement', async () => {
+  const f = fixture('express', false, false, 'pr'), subject = { kind: 'work' as const, key: f.work.key };
+  const host = (await import('./fixtures/controller-pr-host.ts')).default;
+  const controller = await import('../scripts/lib/controller.ts');
+  for (let n = 0; n < 10; n++) {
+    const d = cli(f.root, ['engine', 'next', '-Work', f.work.key]).json;
+    if (d.stageId === 'delivery') break;
+    const result = await controller.runController(subject, host, f.base);
+    assert.equal(result.status, 'reported');
+  }
+  const s = JSON.parse(readFileSync(join(f.work.artifactRoot, 'workflow.json'), 'utf8')), selection = structuredClone(s.plan.selection);
+  assert.equal(s.stages.delivery.state, 'pending');
+  proofFixture(f.root, 'effect-harness.json', { schemaVersion: 2, id: 'team', extends: 'asdf', stageOverrides: {
+    delivery: { mode: 'replace', agent: 'team:create-pr', skills: ['asdf:finishing-a-development-branch'] } } });
+  selection.options.harness = { selection: 'effect-harness.json', root: f.root };
+  selection.options.capabilities = { agents: { 'team:create-pr': { available: true } } };
+  assert.equal(cli(f.root, ['engine', 'compile'], { eventId: `effect-plan-${++sequence}`, work: f.work.key,
+    expectedRevision: s.revision, selection }).code, 0);
+  let discoveries = 0;
+  const result = await controller.runController(subject, {
+    effects: { 'team:create-pr': host.effect },
+    provider: { discover: async () => { discoveries++; throw new Error('Not the selected transport'); },
+      call: async () => { throw new Error('Not the selected transport'); }, normalize: () => { throw new Error('Not the selected transport'); } },
+  }, f.base);
+  assert.equal(discoveries, 0);
+  assert.equal(result.status, 'reported');
+  assert.equal(JSON.parse(readFileSync(join(f.work.artifactRoot, 'workflow.json'), 'utf8')).stages.delivery.state, 'completed');
 });
