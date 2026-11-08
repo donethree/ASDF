@@ -65,23 +65,40 @@ export function schedulerIds(data: any): number[] {
     .filter(id => Number.isSafeInteger(id) && id > 0))] as number[];
 }
 export function schedulerProjection(call: ScheduleCall, decoded: NativeResult, proposed?: any): any {
-  if (decoded.outcome !== 'success' || decoded.issue) {
-    fail('ASDF_LIVE_RESULT_UNKNOWN', decoded.issue ?? `Original scheduler outcome is ${decoded.outcome}; reconcile it without another registration.`);
-  }
   const data: any = decoded.data, body = data && Object.hasOwn(data, 'data') ? data.data : data;
+  const partial = [data, body, body?.task, body?.schedule].some(node => node?.success === false
+    || node?.outcome !== undefined && !['success', 'confirmed'].includes(node.outcome));
+  if (call.operation === 'schedule-list' && (decoded.outcome !== 'success' || decoded.issue || partial || incomplete(data) || incomplete(body))) {
+    const result = { outcome: decoded.outcome === 'failed' ? 'failed' : 'unknown',
+      issue: decoded.issue ?? (decoded.outcome !== 'success' ? `Original scheduler outcome is ${decoded.outcome}.`
+        : 'Original session inventory is partial/incomplete; refresh it without registering or cancelling.') };
+    if (proposed !== undefined && canonical(proposed) !== canonical(result)) {
+      fail('ASDF_LIVE_INVALID', 'A failed/unknown inventory supplies no successful schedule facts.');
+    }
+    return result;
+  }
+  if (decoded.outcome !== 'success' || decoded.issue || partial) {
+    fail('ASDF_LIVE_RESULT_UNKNOWN', decoded.issue ?? 'Original scheduler operation is failed/unknown/partial; reconcile it without another mutation.');
+  }
   const evidence: Evidence | undefined = proposed?.evidence;
   if (evidence) validateEvidence(call.operation, evidence);
   let result: any;
   if (call.operation === 'schedule-list') {
-    const rows = evidence ? at(data, evidence.rows) : body?.schedules;
-    const complete = evidence ? at(data, evidence.completeness) : body?.complete;
-    const scope = evidence?.sessionScope ? at(data, evidence.sessionScope) : body?.scope;
+    const rows = evidence ? at(data, evidence.rows) : body?.schedules ?? body?.tasks;
+    const complete = evidence ? at(data, evidence.completeness) : body?.complete ?? body?.inventory?.complete;
+    const scope = evidence?.sessionScope ? at(data, evidence.sessionScope)
+      : body?.complete !== undefined ? body?.scope : body?.inventory?.scope;
     if (complete !== true || !Array.isArray(rows) || incomplete(data) || incomplete(body)
-      || (evidence || scope !== undefined) && !['session', 'session-local'].includes(scope)) {
+      || (evidence || body?.tasks || body?.complete === undefined || scope !== undefined) && !['session', 'session-local'].includes(scope)) {
       fail('ASDF_LIVE_RESULT_UNKNOWN', 'Original inventory lacks complete, untruncated session-local evidence; register/cancel nothing.');
     }
-    const mapping = evidence ?? { id: ['id'], prompt: ['prompt'] };
-    const schedules = rows.map((r: any) => row(r, mapping));
+    const schedules = rows.map((r: any) => {
+      const value = r && typeof r === 'object' ? r : {};
+      return row(r, evidence ?? {
+        id: [Object.hasOwn(value, 'id') ? 'id' : Object.hasOwn(value, 'schedule_id') ? 'schedule_id' : 'scheduleId'],
+        prompt: [Object.hasOwn(value, 'prompt') ? 'prompt' : 'message'],
+      });
+    });
     if (new Set(schedules.map((s: any) => s.id)).size !== schedules.length) {
       fail('ASDF_LIVE_RESULT_UNKNOWN', 'Original schedule IDs are ambiguous; reconcile without choosing a row.');
     }
@@ -89,7 +106,8 @@ export function schedulerProjection(call: ScheduleCall, decoded: NativeResult, p
   } else if (call.operation === 'schedule-create') {
     const entity = evidence ? at(data, evidence.entity ?? []) : body;
     result = row(entity, evidence ?? { id: ['id'], prompt: ['prompt'] });
-    if (result.prompt !== call.arguments.prompt || incomplete(data) || incomplete(entity)) {
+    const ids = schedulerIds(data);
+    if (ids.length !== 1 || ids[0] !== result.id || result.prompt !== call.arguments.prompt || incomplete(data) || incomplete(entity)) {
       fail('ASDF_LIVE_RESULT_UNKNOWN', 'Registration must retain its exact returned ID and original requested prompt; no schedule was inferred.');
     }
   } else if (call.operation === 'schedule-stop') {

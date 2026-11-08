@@ -605,6 +605,34 @@ use its returned pending-call instructions or `controller reconcile` for a
 readonly lookup of the actual returned ID. Unrelated earlier captures remain
 unavailable, and handoff does not ask for approval again.
 
+Native scheduling also follows explicit conversation selection. Earlier
+session-local IDs/calls remain history; the current session does not need to
+inventory or cancel inaccessible older-session timers. Existing watch generation
+and cadence owners retire those bindings. Manual checks/stop work without
+native scheduling or a selected conversation. Known scheduler/provider schema
+errors are checked before watch preparation or retirement.
+
+`controller schedule` supports `prepare`, `inventory`, `reconcile`, `register`,
+`bind`, `observations`, `check`, `suspend` and `stop`. `observations` reads the
+selected watch's original durable timer-hook payloads; pass its proof in
+`check`'s `timer`. Command userPromptSubmitted stdout is dropped, not injected
+context. There is no documented guarantee that every scheduler injection fires
+that hook. Without an actual source, check manually (omit `timer`), never invent
+host timestamps/IDs or successful refresh. Stable-cadence distinct captured
+fires read fresh provider data; same-source replay and retired generations
+cannot advance/rearm twice or grant merge authority.
+
+Scheduler `tool-submit` accepts source-bound `{value:{result}}` projections
+without provider scope. Explicit original completeness/session-scope and exact
+IDs/prompts are required; discovery metadata, diagnostics, failed/ambiguous/
+truncated results cannot supply them. Corrected original-source submissions
+remain possible. Supported JSON/MCP source contracts and aliases are documented
+in [the native transport reference](skills/controller/native-tools.md); unknown
+host output shapes remain unresolved/manual. Complete inventory precedes
+registration/replacement, and no match after uncertain registration never
+permits a duplicate. Only actual inventoried own retired-generation IDs are
+cancelled. No adapter module, daemon or additional approval gate is required.
+
 ### Local work foundation
 
 The CLI also supports local work without an ADO work item, MCP access or

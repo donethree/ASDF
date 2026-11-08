@@ -62,6 +62,14 @@ function sameEffect(call: NativeCall, effect: NonNullable<ActionTicket['effect']
 function mutationCall(call: NativeCall) {
   return call.effect?.operation === call.operation && ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr'].includes(call.operation);
 }
+function retiredSessionRead(call: NativeCall, subject: Subject, selectionId: string) {
+  return canonical(call.subject) === canonical(subject) && call.selectionId !== selectionId
+    && ['schedule-list', 'schedule-create', 'schedule-stop', 'observation', 'read-pr', 'process-source'].includes(call.operation);
+}
+function capturedInventory(call: NativeCall, subject: Subject, operation: string) {
+  return operation === 'schedule-list' && call.operation === 'schedule-list' && call.capture
+    && canonical(call.subject) === canonical(subject);
+}
 function originalSelection(call: NativeCall) {
   const l = chatLocation(call.subject), transition = readTransition(l, call.selectionId);
   if (transition?.status !== 'committed' || (transition.event as any)?.kind !== 'native-conversation') return false;
@@ -204,9 +212,12 @@ export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNulla
         const pending = readCall(prior.subject, prior.callId);
         outstanding = (prior.calls ?? [{ subject: prior.subject, callId: prior.callId }]).filter((row: any) => {
           const old = readCall(row.subject, row.callId);
-          return old.state !== 'normalized';
+          return old.state !== 'normalized' && !retiredSessionRead(old, subject, c.selectionId)
+            && !capturedInventory(old, subject, operation);
         });
-        if (pending.state !== 'normalized' && !(pending.effect && mutation?.effectId === pending.effect.effectId
+        if (pending.state !== 'normalized' && !retiredSessionRead(pending, subject, c.selectionId)
+          && !capturedInventory(pending, subject, operation)
+          && !(pending.effect && mutation?.effectId === pending.effect.effectId
           && jobId.startsWith('reconcile:')) && !(operation === 'schedule-list'
           && ['schedule-create', 'schedule-stop'].includes(pending.operation)
           && canonical(pending.subject) === canonical(subject))) fail('ASDF_NATIVE_PENDING', 'one exact host outcome is unresolved; capture/normalize/reconcile it before another call');
@@ -409,6 +420,9 @@ function validateProjection(call: NativeCall, decoded: NativeResult, value: any)
     reject('The original failed/unknown tool outcome cannot become success or proof of not-applied.');
   }
   if (body?.outcome && proposed?.outcome !== body.outcome) reject('Preserve the original partial operation outcome.');
+  if (['observation', 'read-pr'].includes(call.operation) && body?.complete === false && proposed?.complete !== false) {
+    reject('An explicitly incomplete original provider read cannot become a completed watch refresh.');
+  }
   const ids = identityIds(call, data);
   const actualId = ids.length === 1 ? ids[0] : null;
   if (ids.length > 1) reject('Original operation identities disagree; reconcile without selecting an arbitrary ID.');
@@ -473,7 +487,11 @@ export function consumeNativeHostCall(subject: Subject, id: string) {
   if (call.normalized) {
     const prior = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.normalized), 'utf8'));
     if (canonical(prior.capture) !== canonical(call.capture)) fail('ASDF_NATIVE_BINDING', 'scheduler normalization lost its original capture');
-    return { result: schedulerProjection(call, decoded, prior.value.result), capture: call.capture, decoded };
+    const cached = decodeNativeResult({ ...raw.payload,
+      toolResult: { ...raw.payload.toolResult, textResultForLlm: prior.value.result } });
+    const rawProjection = !cached.issue && canonical(cached.data) === canonical(decoded.data);
+    return { result: schedulerProjection(call, decoded, rawProjection ? undefined : prior.value.result),
+      capture: call.capture, decoded };
   }
   let result;
   try { result = schedulerProjection(call, decoded); }
@@ -524,7 +542,8 @@ export function captureNativeTool(input: unknown): { proof: FileProof } | null {
   const candidates = (pending.calls ?? [{ subject: pending.subject, callId: pending.callId }])
     .filter((row: any) => canonical(row.subject) === canonical(selected!.location.subject))
     .map((row: any) => readCall(row.subject, row.callId))
-    .filter((call: NativeCall) => v.toolName === call.toolName && canonical(args) === canonical(call.arguments));
+    .filter((call: NativeCall) => call.selectionId === selected!.selected.selectionId
+      && v.toolName === call.toolName && canonical(args) === canonical(call.arguments));
   if (!candidates.length) return null;
   if (candidates.length !== 1) fail('ASDF_NATIVE_BINDING', 'several outstanding calls have identical wire arguments; reconcile their original outcomes without guessing call identity');
   const call = candidates[0] as NativeCall;

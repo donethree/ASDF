@@ -125,15 +125,84 @@ Register the actual host list/create/stop tool schemas as `schedule-list`,
 - `register`/`bind`: register once from complete absence evidence and bind the
   actual returned positive schedule ID. Unsupported/incomplete capability
   gives honest manual continuation.
-- `check`: an actual tick supplies its original host payload in `timer`.
-  Manual `live check` uses the actual selected key without inventing a timer.
+- `observations`: read this selected session/watch's durable original timer
+  observations (`proof`, `payload`, `key`, `observedAt`, `state`; at most 64, `more`
+  when older rows remain). Command userPromptSubmitted stdout is dropped, so
+  it is not context delivery. The hook stores exact own timer payloads here,
+  separately from human capture. No unselected conversation is archived.
+- `check`: pass the read route's `next` original proof in `timer`. `next` resumes
+  the active timer check first, then the oldest unchecked current fire; it is
+  null when nothing remains (or a manual check is active).
+  A repeated original observation never advances twice; a retired generation
+  is refused before replay. Distinct actual captured fires, including at the
+  stable sixty-minute cadence, require fresh provider reads.
+  Manual `live check` omits `timer`; its own manual observation can resume an
+  in-flight manual read, not manufacture a timer or successful refresh.
 - `suspend`/`stop`, then `reconcile`: retire the generation and cancel only
   actual inventoried IDs of this watch. Unrelated schedules are untouched.
 
-Supported original inventory is `{complete:true,schedules:[{id,prompt,...}]}`;
-registration retains the actual `{id,prompt,...}`. If the host does not supply
-a complete interpretable inventory or known ID, continue manually rather
-than infer one. Every host call uses the same start/capture path.
+Explicit selection retires the earlier transport/binding through the existing
+generation owner. Prior IDs/calls remain history, not S2 authority. S2 never
+inventories or cancels inaccessible S1 session-local schedules. Same-session
+retired lineage can be cancelled only when actually inventoried. No-selection
+and missing scheduler capability remain manual; provider-read capability is
+separate. Known schema failures precede watch preparation/retirement.
+
+Scheduler `tool-submit` uses `{subject,callId,capture,value:{result}}`, without
+provider connection/scope. One shared decoder handles direct JSON and coherent
+MCP structured/text-JSON lanes; failed/unknown outcomes and interpretation
+issues are not success. Unstructured prose and conflicting lanes remain
+unresolved. Rejected submissions leave the original correctable. Explicit
+partial/unknown operation outcomes (or success:false) cannot become scheduled
+continuation merely because the host tool returned successfully.
+
+Discovery refresh leaves an existing registration/cancellation on its original
+call ID, tool, arguments and capture; it never prepares a replacement mutation.
+Readonly inventory uses current bindings. Genuine version-2 raw-result
+normalizations are read through the same decoder without changing their original
+optional fields or captures.
+
+Two bounded structural inventory contracts are supported, conditional on the
+actual original output: explicit `{complete:true,schedules:[{id,prompt,...}]}`
+or a source-bound projection selecting `schedules`/`tasks` (optionally under
+`data`) with original explicit complete/session-scope fields. For example,
+from original `{tasks:[{schedule_id,message}],inventory:{complete:true,scope:"session"}}`:
+
+```ts
+{
+  result: {
+    complete: true, schedules: [{id: actualId, prompt: exactOriginalPrompt}],
+    evidence: {
+      rows: ["tasks"], id: ["schedule_id"], prompt: ["message"],
+      completeness: ["inventory","complete"], sessionScope: ["inventory","scope"]
+    }
+  }
+}
+```
+
+Supported row aliases are `id`/`schedule_id`/`scheduleId` and `prompt`/`message`.
+Completeness/scope are paired root fields or `inventory` fields in the same
+result envelope. Diagnostic flags, missing evidence, known truncation/paging,
+duplicate IDs and contradictory aliases cannot establish full inventory.
+Every row is retained exactly; metadata cannot invent IDs or completeness.
+Creation retains exact ID/prompt from the root, `task` or `schedule`
+(optionally under `data`), using `evidence:{entity,id,prompt}` for aliases.
+Stop acknowledgement needs the actual requested ID and true
+`success`/`cancelled`/`canceled`, using `evidence:{entity,id,success}`.
+Unknown stop outcomes require a fresh inventory, not another stop invocation.
+
+These are supported source contracts, not a claim that every host emits them.
+If a host lacks complete interpretable evidence, continue manually or retain
+the unresolved original; no user-written Node adapter is required for supported
+outputs. Every host call uses the same start/capture path.
+
+Official hook input declares sessionId/timestamp/cwd/prompt, not a message ID.
+If an original timer hook payload is available but the command hook was not
+installed, `controller capture-timer` retains that exact original input.
+There is no established promise that a particular scheduler injection fires
+that hook. No original source means report manual-only and wait for a manual
+request, not convert the injection into a new manual fire or claim an
+automatic refresh. Actual installed firing remains host-dependent.
 
 Existing numeric v1/v2 watches and local-keyed PR watches remain separate.
 The shared owner retains five-to-sixty-minute backoff and actionable reset

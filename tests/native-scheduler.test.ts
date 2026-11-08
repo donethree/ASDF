@@ -301,6 +301,7 @@ it('repair B2 genuine hook timer observations are readable and stable-cadence fi
     assert.equal(sources.code, 0, JSON.stringify(sources));
     const row = sources.value.observations.find((r: any) => r.payload.timestamp === timestamp);
     assert.ok(row, 'real scoped read route retains the original hook payload');
+    assert.deepEqual(sources.value.next, row.proof, 'the conductor can select the genuine unchecked fire without guessing from a constant prompt');
     assert.deepEqual(JSON.parse(readFileSync(row.proof.path, 'utf8')).payload, payload);
     return row.proof;
   };
@@ -337,6 +338,7 @@ it('repair B2 genuine hook timer observations are readable and stable-cadence fi
   assert.equal(secondFinished.value.refreshed, true);
   assert.equal(readLiveWatch(42)!.generation, bound.watch.generation);
   assert.ok(loadWorkflow(awaitWork(f)).snapshot.revision > finishedRevision);
+  assert.equal(b2Schedule(f, 'observations').value.next, null, 'completed observations are not another fire');
   assert.equal(captureUserPrompt({ sessionId: f.sessionId, timestamp: Date.now(), cwd: f.ctx.workspace,
     prompt: `Host scheduled prompt:\n${bound.prompt}` }), null, 'no timer-derived human decision');
 });
@@ -430,7 +432,8 @@ it('repair B2 scheduler failed or ambiguous originals cannot freeze a successful
     assert.equal(cli(f.root, 'tool-state', { subject: f.subject, callId: list.callId }).value.normalized, undefined);
     const reconcile = b2Schedule(f, 'reconcile');
     assert.equal(reconcile.code, 0, JSON.stringify(reconcile));
-    assert.equal(reconcile.value.call.operation, 'schedule-list');
+    if (raw.tasks?.length) assert.equal(reconcile.value.call.operation, 'schedule-list');
+    else assert.equal(reconcile.value.continuation, 'manual-only');
     assert.ok(reconcile.value.issue);
   }
 });
@@ -474,4 +477,227 @@ it('repair B2 a known read schema failure leaves the watch unchanged before a ma
   assert.equal(result.value.error, 'ASDF_PROVIDER_CAPABILITY');
   assert.deepEqual(readLiveWatch(42), before);
   assert.equal(loadWorkflow(awaitWork(f)).snapshot.revision, revision);
+});
+it('repair B2 reselecting the same native session retires an unresolved old inventory without a binding lock', () => {
+  const f = b2Fixture(), first = b2Schedule(f, 'inventory').value.call;
+  const original = capture(f, first, { tasks: [], inventory: { complete: true, scope: 'session' } });
+  b2Select(f);
+  const next = b2Schedule(f, 'prepare', { threadId: f.threadId, rootWorkKey: f.key });
+  assert.equal(next.code, 0, JSON.stringify(next));
+  assert.equal(next.value.status, 'tool-needed');
+  assert.notEqual(next.value.call.callId, first.callId);
+  capture(f, next.value.call, { complete: true, schedules: [] });
+  assert.deepEqual(JSON.parse(readFileSync(original.capture.path, 'utf8')).payload.toolArgs, first.arguments);
+});
+it('repair B2 original timer timestamp/path aliases do not create a second observation or rearm', () => {
+  const f = b2Fixture(true, true, 3600), bound = b2Bound(f);
+  const timestamp = Date.now(), payload = { sessionId: f.sessionId, timestamp, cwd: f.ctx.workspace, prompt: bound.prompt };
+  const first = cli(f.root, 'capture-timer', payload);
+  assert.equal(first.code, 0, JSON.stringify(first));
+  const alias = { ...payload, timestamp: new Date(timestamp).toISOString(), cwd: payload.cwd.replaceAll('\\', '/') };
+  const second = cli(f.root, 'capture-timer', alias);
+  assert.equal(second.code, 0, JSON.stringify(second));
+  assert.deepEqual(second.value.proof, first.value.proof);
+  assert.deepEqual(JSON.parse(readFileSync(first.value.proof.path, 'utf8')).payload, payload);
+  assert.equal(b2Schedule(f, 'check', { timer: first.value.proof }).code, 0);
+  const revision = loadWorkflow(awaitWork(f)).snapshot.revision;
+  assert.equal(b2Schedule(f, 'check', { timer: second.value.proof }).code, 0);
+  assert.equal(loadWorkflow(awaitWork(f)).snapshot.revision, revision);
+});
+it('repair B2 invalid schedule operations cannot silently prepare a native call', () => {
+  const f = b2Fixture(), before = readLiveWatch(42), revision = loadWorkflow(awaitWork(f)).snapshot.revision;
+  const result = b2Schedule(f, 'invented-operation');
+  assert.equal(result.code, 1);
+  assert.equal(result.value.error, 'ASDF_LIVE_INVALID');
+  assert.equal(result.value.call, undefined);
+  assert.deepEqual(readLiveWatch(42), before);
+  assert.equal(loadWorkflow(awaitWork(f)).snapshot.revision, revision);
+});
+it('repair B2 handoff checks preflight available provider arguments before retiring the old watch', () => {
+  const f = b2Fixture(), bound = b2Bound(f);
+  f.sessionId = 'b2-s2';
+  b2Select(f, [{ id: 'invalid-read', connectionId: 'provider', operation: 'observation',
+    toolName: 'provider.read', parameters: {}, fixed: {}, inputSchema: { type: 'object', properties: {} } }]);
+  const before = readLiveWatch(42), revision = loadWorkflow(awaitWork(f)).snapshot.revision;
+  const result = b2Schedule(f, 'check');
+  assert.equal(result.code, 1);
+  assert.equal(result.value.error, 'ASDF_PROVIDER_CAPABILITY');
+  assert.deepEqual(readLiveWatch(42), before);
+  assert.equal(before!.scheduleId, bound.watch.scheduleId);
+  assert.equal(loadWorkflow(awaitWork(f)).snapshot.revision, revision);
+});
+it('repair B2 same-session retirement cancels only genuine own IDs and ignores malformed unrelated timer text', () => {
+  const f = b2Fixture(), first = b2Bound(f);
+  b2Select(f);
+  const inventory = b2Schedule(f, 'prepare', { threadId: f.threadId, rootWorkKey: f.key });
+  assert.equal(inventory.code, 0, JSON.stringify(inventory));
+  capture(f, inventory.value.call, { complete: true, schedules: [
+    { id: 999, prompt: 'ASDF_WATCH_TICK={not valid json}' },
+    { id: 888, prompt: first.prompt.replace('ado:contoso:42', 'ado:contoso:99') },
+    { id: 123, prompt: first.prompt },
+  ] });
+  const cancel = b2Schedule(f, 'reconcile');
+  assert.equal(cancel.code, 0, JSON.stringify(cancel));
+  assert.equal(cancel.value.call.operation, 'schedule-stop');
+  assert.deepEqual(cancel.value.call.arguments, { action: 'stop', id: 123 });
+  capture(f, cancel.value.call, { task: { scheduleId: 123, cancelled: true } });
+  const source = cli(f.root, 'tool-state', { subject: f.subject, callId: cancel.value.call.callId });
+  const normalized = b2Submit(f, cancel.value.call, source.value, { id: 123, success: true,
+    evidence: { entity: ['task'], id: ['scheduleId'], success: ['cancelled'] } });
+  assert.equal(normalized.code, 0, JSON.stringify(normalized));
+  const result = b2Schedule(f, 'reconcile');
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.value.continuation, 'reconcile');
+});
+it('repair B2 incomplete original provider read cannot be promoted into completed manual refresh', () => {
+  const f = b2Fixture(false), read = { id: 'read', connectionId: 'provider', operation: 'observation',
+    toolName: 'provider.read', parameters: { project: 'project', id: 'id' }, fixed: {},
+    inputSchema: { type: 'object', properties: { project: { type: 'string' }, id: { type: 'integer' } },
+      required: ['project', 'id'], additionalProperties: false } };
+  assert.equal(cli(f.root, 'tools', { subject: f.subject, tools: [read] }).code, 0);
+  const check = b2Schedule(f, 'check'), before = readLiveWatch(42)!;
+  assert.equal(check.code, 0, JSON.stringify(check));
+  const data = { revision: 15, complete: false, signals: {} };
+  const original = capture(f, check.value.call, { org: 'contoso', project: 'Storage', data });
+  const submit = (complete: boolean) => cli(f.root, 'tool-submit', { subject: f.subject,
+    callId: check.value.call.callId, capture: original.capture, value: {
+      connection: { id: 'provider', org: 'contoso' },
+      scope: { org: 'contoso', project: 'Storage', scope: { kind: 'project', areaPaths: [] } },
+      result: { ...data, complete } } });
+  assert.equal(submit(true).code, 1);
+  const corrected = submit(false);
+  assert.equal(corrected.code, 0, JSON.stringify(corrected));
+  const result = b2Schedule(f, 'check');
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.value.refreshed, false);
+  assert.equal(result.value.observationKind, 'manual');
+  assert.equal(result.value.continuation, 'manual-only');
+  assert.equal(readLiveWatch(42)!.expiresAt, before.expiresAt);
+  assert.equal(readLiveWatch(42)!.lastSuccessfulCheckAt, null);
+});
+it('repair B2 retired timer hook delivery is harmless and cannot become a human message', () => {
+  const f = b2Fixture(), bound = b2Bound(f);
+  assert.equal(b2Schedule(f, 'stop').code, 0);
+  const revision = loadWorkflow(awaitWork(f)).snapshot.revision;
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'user-prompt.ts')],
+    { cwd: REPO, env: process.env, input: JSON.stringify({ sessionId: f.sessionId, timestamp: Date.now(),
+      cwd: f.ctx.workspace, prompt: `Host scheduled prompt:\n${bound.prompt}` }), encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+  assert.deepEqual(JSON.parse(hook.stdout), {});
+  assert.equal(cli(f.root, 'user-captures', { sessionId: f.sessionId }).value
+    .some((row: any) => row.text.includes('ASDF_WATCH_TICK')), false);
+  assert.equal(loadWorkflow(awaitWork(f)).snapshot.revision, revision);
+});
+it('repair B2 a captured failed inventory permits a fresh readonly inventory without a session lock', () => {
+  const f = b2Fixture(), first = b2Schedule(f, 'inventory').value.call;
+  const original = capture(f, first, { isError: true, content: [{ type: 'text', text: 'Inventory unavailable' }] });
+  const unknown = b2Schedule(f, 'reconcile');
+  assert.equal(unknown.code, 0, JSON.stringify(unknown));
+  const fresh = b2Schedule(f, 'inventory');
+  assert.equal(fresh.code, 0, JSON.stringify(fresh));
+  assert.equal(fresh.value.call.operation, 'schedule-list');
+  assert.notEqual(fresh.value.call.callId, first.callId);
+  assert.equal(unknown.value.continuation, 'manual-only');
+  assert.ok(unknown.value.issue);
+  assert.deepEqual(JSON.parse(readFileSync(original.capture.path, 'utf8')).payload.toolResult.textResultForLlm,
+    JSON.stringify({ isError: true, content: [{ type: 'text', text: 'Inventory unavailable' }] }));
+  capture(f, fresh.value.call, { complete: true, schedules: [] });
+  const create = b2Schedule(f, 'reconcile');
+  assert.equal(create.code, 0, JSON.stringify(create));
+  assert.equal(create.value.call.operation, 'schedule-create');
+});
+it('repair B2 unsupported captured inventory stays unresolved but does not prohibit a fresh original read', () => {
+  const f = b2Fixture(), first = b2Schedule(f, 'inventory').value.call;
+  const original = capture(f, first, { schedules: [{ id: 99, prompt: 'Unrelated' }] });
+  const unknown = b2Schedule(f, 'reconcile');
+  assert.equal(unknown.code, 0, JSON.stringify(unknown));
+  assert.equal(unknown.value.status, 'normalization-needed');
+  const fresh = b2Schedule(f, 'inventory');
+  assert.equal(fresh.code, 0, JSON.stringify(fresh));
+  assert.notEqual(fresh.value.call.callId, first.callId);
+  assert.equal(cli(f.root, 'tool-start', { subject: f.subject, callId: first.callId }).code, 1);
+  assert.deepEqual(JSON.parse(readFileSync(original.capture.path, 'utf8')).payload.toolArgs, first.arguments);
+});
+it('repair B2 automatic task inventory cannot mix unpaired completeness and scope fields', () => {
+  const f = b2Fixture(), list = b2Schedule(f, 'inventory').value.call;
+  capture(f, list, { tasks: [], complete: true, inventory: { scope: 'session' } });
+  const result = b2Schedule(f, 'reconcile');
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.value.status, 'normalization-needed');
+  assert.notEqual(result.value.call.operation, 'schedule-create');
+});
+it('repair B2 genuine version-2 raw scheduler normalization retains optional original row fields', () => {
+  const f = b2Fixture(), list = b2Schedule(f, 'inventory').value.call;
+  const raw = { complete: true, schedules: [{ id: 99, prompt: 'Unrelated', interval: '5m', label: 'original optional field' }] };
+  const original = capture(f, list, raw);
+  const proof = proofFixture(f.root, join('engine', 'native-tools', 'calls', `${list.callId}.normalized.json`),
+    { schemaVersion: 2, kind: 'native-tool-normalization', subject: f.subject, callId: list.callId,
+      capture: original.capture, value: { result: raw } });
+  writeFileSync(join(f.root, 'engine', 'native-tools', 'calls', `${list.callId}.json`),
+    JSON.stringify({ ...original, state: 'normalized', normalized: proof }));
+  const result = b2Schedule(f, 'reconcile');
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.value.call.operation, 'schedule-create');
+  assert.deepEqual(JSON.parse(readFileSync(proof.path, 'utf8')).value.result, raw);
+});
+it('repair B2 discovery refresh cannot replace an unknown original scheduler registration call', () => {
+  const f = b2Fixture(), list = b2Schedule(f, 'inventory').value.call;
+  capture(f, list, { complete: true, schedules: [] });
+  const create = b2Schedule(f, 'reconcile').value.call;
+  assert.equal(cli(f.root, 'tool-start', { subject: f.subject, callId: create.callId }).code, 0);
+  const inventory = b2Schedule(f, 'inventory').value.call;
+  capture(f, inventory, { complete: true, schedules: [] });
+  assert.equal(b2Schedule(f, 'reconcile').value.continuation, 'manual-only');
+  assert.equal(cli(f.root, 'tools', { subject: f.subject, tools: tools.map(t =>
+    t.operation === 'schedule-create' ? { ...t, id: 'rediscovered-create-capability' } : t) }).code, 0);
+  const result = b2Schedule(f, 'register');
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.value.call.callId, create.callId);
+  assert.equal(result.value.status, 'awaiting-tool-result');
+  const stored = JSON.parse(readFileSync(join(f.root, 'engine', 'native-tools', 'schedule-transport.json'), 'utf8'));
+  assert.equal(stored.registrations[0].callId, create.callId);
+  const payload = { sessionId: f.sessionId, timestamp: Date.now(), cwd: f.ctx.workspace,
+    toolName: create.toolName, toolArgs: create.arguments,
+    toolResult: { resultType: 'success', textResultForLlm: JSON.stringify({ id: 321, prompt: create.arguments.prompt }) } };
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
+    { cwd: REPO, env: process.env, input: JSON.stringify(payload), encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+  const bound = b2Schedule(f, 'bind');
+  assert.equal(bound.code, 0, JSON.stringify(bound));
+  assert.equal(bound.value.watch.scheduleId, 321);
+  const actual = cli(f.root, 'tool-state', { subject: f.subject, callId: create.callId });
+  assert.equal(actual.value.tool.id, 'schedule-create', 'preserve original invoked binding, not rediscovered metadata');
+});
+it('repair B2 transport success cannot erase a scheduler partial operation outcome', () => {
+  const f = b2Fixture(), list = b2Schedule(f, 'inventory').value.call;
+  capture(f, list, { outcome: 'unknown', complete: true, schedules: [] });
+  const unknown = b2Schedule(f, 'reconcile');
+  assert.equal(unknown.code, 0, JSON.stringify(unknown));
+  assert.equal(unknown.value.continuation, 'manual-only');
+  const fresh = b2Schedule(f, 'inventory').value.call;
+  capture(f, fresh, { complete: true, schedules: [] });
+  const create = b2Schedule(f, 'reconcile').value.call;
+  const original = capture(f, create, { outcome: 'uncertain', id: 321, prompt: create.arguments.prompt });
+  assert.equal(original.returnedId, 321);
+  const bound = b2Schedule(f, 'bind');
+  assert.equal(bound.code, 0, JSON.stringify(bound));
+  assert.equal(bound.value.status, 'normalization-needed');
+  assert.equal(readLiveWatch(42)!.scheduleId, null);
+});
+it('repair B2 discovery refresh cannot duplicate an unknown original cancellation', () => {
+  const f = b2Fixture(), bound = b2Bound(f);
+  const stopped = b2Schedule(f, 'stop');
+  capture(f, stopped.value.call, { complete: true, schedules: [{ id: 123, prompt: bound.prompt }] });
+  const cancel = b2Schedule(f, 'reconcile').value.call;
+  assert.equal(cli(f.root, 'tool-start', { subject: f.subject, callId: cancel.callId }).code, 0);
+  const inventory = b2Schedule(f, 'inventory').value.call;
+  capture(f, inventory, { complete: true, schedules: [{ id: 123, prompt: bound.prompt }] });
+  assert.equal(cli(f.root, 'tools', { subject: f.subject, tools: tools.map(t =>
+    t.operation === 'schedule-stop' ? { ...t, id: 'rediscovered-stop-capability' } : t) }).code, 0);
+  const result = b2Schedule(f, 'reconcile');
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.value.call.callId, cancel.callId);
+  assert.equal(result.value.status, 'awaiting-tool-result');
+  const stored = JSON.parse(readFileSync(join(f.root, 'engine', 'native-tools', 'schedule-transport.json'), 'utf8'));
+  assert.equal(stored.cancellations.length, 1);
 });

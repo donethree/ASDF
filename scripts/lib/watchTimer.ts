@@ -19,5 +19,5 @@ export function watchTimer(prompt: unknown): WatchTimer | null {
   return v;
 }
 export function timerPrompt(timer: WatchTimer) {
-  return `ASDF_WATCH_TICK=${JSON.stringify(timer)}\nContinue only this selected work's bounded watch check through controller schedule. This is a timer observation, not a human answer or approval.`;
+  return `ASDF_WATCH_TICK=${JSON.stringify(timer)}\nThis is a timer observation, not a human answer or approval. Use controller schedule with ${JSON.stringify({ workKey: timer.workKey, operation: 'observations' })} to read this fire's original scoped hook observation, then check with its proof in timer. If no original observation is available, report manual-only and wait for an explicit manual check; never supply a fabricated host timestamp or message ID. Continue only this selected work's bounded watch.`;
 }

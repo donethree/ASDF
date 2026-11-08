@@ -17,7 +17,7 @@ import { prepareLiveWait, bindLiveSchedule, enterLiveCheck, finishLiveCheck, sus
 import { readLocalPRWatch, prepareLocalPRWait, bindLocalPRSchedule, enterLocalPRCheck, finishLocalPRCheck,
   suspendLocalPRWatch, stopLocalPRWatch, validateLocalPRResume, reconcileLocalPRSchedules } from './localPRWatch.ts';
 import { nativeTools, nativeRuntime, nativeNeeded, NativeToolNeeded, consumeNativeHostCall,
-  saveNative, validateNativeArguments, type NativeTool } from './nativeTools.ts';
+  nativeToolState, saveNative, validateNativeArguments, type NativeTool } from './nativeTools.ts';
 import { timerPrompt, watchTimer, type WatchTimer } from './watchTimer.ts';
 import { reconcileSchedules } from './watchCadence.ts';
 import { getItem } from './itemStore.ts';
@@ -88,25 +88,32 @@ async function invoke(work: WorkContext, t: Transport, jobId: string, tool: Nati
   try {
     const actual = await nativeRuntime(subject, jobId).call(tool as any, arguments_ as Record<string, unknown>, work.artifactRoot);
     const original = JSON.parse(readFileSync((actual.original as any).capture.path, 'utf8'));
-    return consumeNativeHostCall(subject, original.callId).result;
+    const consumed = consumeNativeHostCall(subject, original.callId);
+    return consumed.result?.outcome ? { ...consumed.result, original: consumed.capture } : consumed.result;
   }
   catch (e) {
     if (!(e instanceof NativeToolNeeded)) throw e;
     if (!e.call.capture) throw e;
     const raw = consumeNativeHostCall(subject, e.call.callId);
-    return raw.result;
+    return raw.result?.outcome ? { ...raw.result, original: raw.capture } : raw.result;
   }
+}
+function invokeOriginal(work: WorkContext, callId: string) {
+  const subject: Subject = { kind: 'work', key: work.key }, call = nativeToolState({ subject, callId });
+  if (!call.capture) throw new NativeToolNeeded(call);
+  return consumeNativeHostCall(subject, callId).result;
 }
 function manual(work: WorkContext, reason: string) {
   return { continuation: 'manual-only', watch: watch(work), mergeAuthorized: false, reason };
 }
 function inventoryRows(raw: any, t: Transport) {
   if (!raw || raw.complete !== true || !Array.isArray(raw.schedules)) return { complete: false, schedules: [] };
+  const lineage = [t, ...(t.history ?? []).filter(old => old.sessionId === t.sessionId && old.workKey === t.workKey)];
   const schedules = raw.schedules.flatMap((s: any) => {
     if (!Number.isSafeInteger(s.id) || s.id < 1 || typeof s.prompt !== 'string') fail('ASDF_LIVE_INVALID', 'actual complete host inventory needs exact IDs/prompts');
+    if (!lineage.some(old => old.registrations.some(r => r.prompt === s.prompt))) return [];
     const marker = watchTimer(s.prompt);
-    if (!marker || marker.sessionId !== t.sessionId || marker.workKey !== t.workKey
-      || !t.registrations.some(r => r.prompt === s.prompt)) return [];
+    if (!marker || marker.sessionId !== t.sessionId || marker.workKey !== t.workKey) return [];
     return [{ id: s.id, workKey: marker.workKey, key: { watchId: marker.watchId, generation: marker.generation } }];
   });
   return { complete: true, schedules };
@@ -152,7 +159,12 @@ export function captureNativeTimer(input: unknown): { proof: FileProof } | null 
   const work = resolveWork(timer.workKey), t = transport(work);
   // A copied/retired timer remains non-human but cannot occupy another watch.
   if (!t.registrations.some(r => canonical(watchTimer(r.prompt)) === canonical(timer))) return null;
-  const { key, w, c } = ownTimer(work, t, payload), identity = timerIdentity(payload), file = observationPath(work, identity);
+  const identity = timerIdentity(payload), file = observationPath(work, identity), current = watch(work);
+  if (!current || current.status === 'stopped' || current.watchId !== timer.watchId
+    || current.generation !== timer.generation || current.scheduleId === null) {
+    return existsSync(file) ? { proof: fingerprint(file) } : null;
+  }
+  const { key, w, c } = ownTimer(work, t, payload);
   return withDirectoryGuard(`${file}.guard`, () => {
     if (!existsSync(file)) atomicJson(file, { schemaVersion: 2, kind: 'native-watch-timer-observation',
       source: 'userPromptSubmitted', identity, workKey: work.key, sessionId: c.sessionId, selectionId: c.selectionId,
@@ -171,7 +183,8 @@ function timerObservation(work: WorkContext, t: Transport, input: any) {
   if (normalize(resolve(proof.path)) !== normalize(resolve(expected)) || raw.schemaVersion !== 2
     || raw.kind !== 'native-watch-timer-observation' || raw.source !== 'userPromptSubmitted'
     || raw.identity !== identity || raw.workKey !== work.key || raw.sessionId !== t.sessionId
-    || t.selectionId && raw.selectionId !== t.selectionId || raw.observedAt !== promptPayload(raw.payload).observedAt) {
+    || t.selectionId && raw.selectionId !== t.selectionId
+    || Date.parse(raw.observedAt) !== Date.parse(promptPayload(raw.payload).observedAt)) {
     fail('ASDF_LIVE_STALE', 'read the original scoped timer observation, not an invented fire');
   }
   const current = ownTimer(work, t, raw.payload);
@@ -181,14 +194,20 @@ function timerObservation(work: WorkContext, t: Transport, input: any) {
   return { ...current, identity, proof };
 }
 export function nativeTimerObservations(work: WorkContext) {
-  const c = selection(work), w = watch(work), dir = join(work.artifactRoot, 'engine', 'native-tools', 'timer-observations');
-  if (!c || !w || !existsSync(dir)) return { observations: [], more: false, mergeAuthorized: false };
+  const c = selection(work), w = watch(work), t = transport(work),
+    dir = join(work.artifactRoot, 'engine', 'native-tools', 'timer-observations');
+  if (!c || !w || !existsSync(dir)) return { observations: [], next: null, more: false, mergeAuthorized: false };
   const rows = readdirSync(dir).filter(n => /^[0-9a-f]{64}\.json$/.test(n)).map(name => {
     const proof = fingerprint(join(dir, name)), raw = JSON.parse(readFileSync(proof.path, 'utf8'));
-    return { proof, ...raw };
+    const check = t.checks?.[raw.identity];
+    return { proof, ...raw, state: check?.result ? 'completed' : check ? 'checking' : 'pending' };
   }).filter(raw => raw.sessionId === c.sessionId && raw.selectionId === c.selectionId
     && canonical(raw.key) === canonical(keyOf(w))).sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt));
-  return { observations: rows.slice(0, 64), more: rows.length > 64, mergeAuthorized: false };
+  const pending = rows.filter(row => row.state !== 'completed').reverse(),
+    active = pending.find(row => row.identity === t.activeCheck),
+    next = t.activeCheck ? active?.proof ?? null : pending[0]?.proof ?? null;
+  return { observations: [...pending, ...rows.filter(row => row.state === 'completed')].slice(0, 64),
+    next, more: rows.length > 64, mergeAuthorized: false };
 }
 export function validateNativeScheduleCall(call: { subject: Subject; callId: string; operation: string; arguments: any }) {
   if (call.subject.kind !== 'work') fail('ASDF_LIVE_INVALID', 'session scheduling belongs to one selected work');
@@ -201,13 +220,19 @@ export function validateNativeScheduleCall(call: { subject: Subject; callId: str
     }
   } else if (call.operation === 'schedule-stop') {
     const r = t.cancellations.find(r => r.callId === call.callId && r.id === call.arguments.id);
-    if (!r || !w || r.key.watchId !== w.watchId || r.key.generation > w.generation) fail('ASDF_LIVE_STALE', 'cancel only an inventoried schedule of this selected watch');
+    if (!r || !w || r.key.watchId !== w.watchId || r.key.generation >= w.generation) fail('ASDF_LIVE_STALE', 'cancel only an inventoried retired schedule of this selected watch');
   }
 }
 export async function nativeSchedule(input: unknown): Promise<any> {
   const v = record(input, ['workKey', 'operation', 'threadId', 'rootWorkKey', 'key', 'timer'], 'selected session scheduling');
+  if (!['prepare', 'inventory', 'reconcile', 'register', 'bind', 'observations', 'check', 'suspend', 'stop'].includes(v.operation)) {
+    fail('ASDF_LIVE_INVALID', 'use one bounded selected-watch operation');
+  }
   const work = resolveWork(string(v.workKey, 'selected work key')), bindings = tools(work);
   if (v.operation === 'observations') return nativeTimerObservations(work);
+  if (v.operation === 'prepare' && work.ref.kind === 'local' && !['pr-open', 'merging'].includes(work.lifecycle.stage)) {
+    return manual(work, 'Local design waits use chat input; there is no remote source to poll.');
+  }
   let w = watch(work);
   const available = ['schedule-list', 'schedule-create', 'schedule-stop']
     .every(op => bindings.filter(t => t.operation === op).length === 1);
@@ -220,7 +245,11 @@ export async function nativeSchedule(input: unknown): Promise<any> {
     validateNativeArguments(create.inputSchema, { ...create.fixed, interval: `${(w?.intervalSeconds ?? 300) / 60}m`,
       prompt: timerPrompt({ schemaVersion: 2, kind: 'asdf-watch-tick', workKey: work.key,
         sessionId: selection(work)!.sessionId, watchId: w?.watchId ?? randomUUID(), generation: (w?.generation ?? 0) + 1, nonce: randomUUID() }) });
-    validateNativeArguments(cancel.inputSchema, { ...cancel.fixed, id: w?.scheduleId ?? 1 });
+    if (w?.scheduleId) validateNativeArguments(cancel.inputSchema, { ...cancel.fixed, id: w.scheduleId });
+  }
+  if (v.operation === 'check') {
+    const provider = bindings.filter(b => ['observation', 'read-pr'].includes(b.operation));
+    if (provider.length === 1) validateNativeArguments(provider[0].inputSchema, refreshArguments(work, provider[0]));
   }
   const t = transport(work);
   if (v.key) assertKey(work, v.key);
@@ -259,8 +288,7 @@ export async function nativeSchedule(input: unknown): Promise<any> {
     if (v.operation === 'bind') {
       const registration = t.registrations.findLast(r => canonical(r.key) === canonical(keyOf(w!)));
       if (!registration) fail('ASDF_LIVE_STALE', 'no actual registration for this generation');
-      const raw = await invoke(work, t, registration.jobId, capability(bindings, 'schedule-create'),
-        { ...capability(bindings, 'schedule-create').fixed, interval: `${w.intervalSeconds / 60}m`, prompt: registration.prompt }) as any;
+      const raw = invokeOriginal(work, registration.callId);
       if (!Number.isSafeInteger(raw?.id) || raw.id < 1 || raw.prompt !== registration.prompt) fail('ASDF_LIVE_INVALID', 'retain the actual returned ID and exact schedule prompt; no schedule was inferred');
       w = bind(work, registration.key, raw.id);
       return { continuation: 'scheduled', watch: w, mergeAuthorized: false };
@@ -274,13 +302,16 @@ export async function nativeSchedule(input: unknown): Promise<any> {
     const inventoryTool = capability(bindings, 'schedule-list');
     const raw = await invoke(work, t, t.inventoryJob, inventoryTool, inventoryTool.fixed);
     const rows = inventoryRows(raw, t);
-    if (!rows.complete) return manual(work, 'Host inventory is incomplete. Do not register or cancel; continue manually or obtain complete evidence.');
+    if (!rows.complete) return { ...manual(work, (raw as any)?.issue ?? 'Host inventory is incomplete. Do not register or cancel; continue manually or obtain complete evidence.'),
+      issue: (raw as any)?.issue ?? null, original: (raw as any)?.original };
     const key = keyOf(w), shared = reconcileSchedules(work.key, key, rows.schedules, true);
     const cancel = shared.retired[0];
     if (cancel) {
       const tool = capability(bindings, 'schedule-stop'), jobId = `schedule-cancel:${cancel.id}:${cancel.key.generation}`;
+      const original = t.cancellations.find(r => r.id === cancel.id && canonical(r.key) === canonical(cancel.key));
       try {
-        await invoke(work, t, jobId, tool, { ...tool.fixed, id: cancel.id });
+        if (original) invokeOriginal(work, original.callId);
+        else await invoke(work, t, jobId, tool, { ...tool.fixed, id: cancel.id });
       } catch (e) {
         if (e instanceof NativeToolNeeded) {
           if (!t.cancellations.some(r => r.callId === e.call.callId)) t.cancellations.push({ id: cancel.id, key: cancel.key, jobId, callId: e.call.callId });
@@ -316,7 +347,8 @@ export async function nativeSchedule(input: unknown): Promise<any> {
 async function register(work: WorkContext, t: Transport, bindings: NativeTool[], r: Transport['registrations'][number], w: NonNullable<ReturnType<typeof watch>>) {
   const tool = capability(bindings, 'schedule-create');
   try {
-    await invoke(work, t, r.jobId, tool, { ...tool.fixed, interval: `${w.intervalSeconds / 60}m`, prompt: r.prompt });
+    if (r.callId) invokeOriginal(work, r.callId);
+    else await invoke(work, t, r.jobId, tool, { ...tool.fixed, interval: `${w.intervalSeconds / 60}m`, prompt: r.prompt });
     return { continuation: 'reconcile', watch: w, mergeAuthorized: false, next: 'controller schedule bind' };
   } catch (e) {
     if (e instanceof NativeToolNeeded) {
@@ -329,7 +361,6 @@ async function register(work: WorkContext, t: Transport, bindings: NativeTool[],
 }
 async function tick(work: WorkContext, t: Transport, input: any, bindings: NativeTool[], manual = false) {
   const provider = bindings.filter(b => b.operation === 'observation' || b.operation === 'read-pr');
-  if (provider.length === 1) validateNativeArguments(provider[0].inputSchema, refreshArguments(work, provider[0]));
   const check = withDirectoryGuard(`${path(work)}.check.guard`, () => {
     Object.assign(t, transport(work));
     const observed = manual ? null : timerObservation(work, t, input), key = observed?.key ?? input.key;
