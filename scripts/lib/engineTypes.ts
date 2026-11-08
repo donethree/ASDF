@@ -72,6 +72,8 @@ export interface WorkflowSnapshot {
   checkRuns?: Record<string, FileProof>;
   sensorDecisions?: Record<string, FileProof>;
   nativeConversation?: { sessionId: string; selectionId: string; source: FileProof };
+  prTarget?: { connectionId: string; repositoryId: string; sourceRefName: string; sourceHead: string;
+    targetRefName: string; targetHead: string; source: FileProof };
 }
 export interface ActionTicket {
   schemaVersion: 2; eventId: string; subject: Subject; expectedRevision: number; graphHash: string;

@@ -18,7 +18,7 @@ import { record, parseSubject, parseProof, proofs, string, bodyText, type Action
   type EngineEvent, type FileProof, type Subject } from './engineTypes.ts';
 import type { WorkExecutionContext } from './execution.ts';
 import type { ResolvedBinding } from './workflowTypes.ts';
-import { intakeBridge, providerEffectBridge, preflightProviderEffect, type McpRuntime } from './providerBridge.ts';
+import { intakeBridge, providerEffectBridge, preflightProviderEffect, argumentsFor, type McpRuntime } from './providerBridge.ts';
 import { FACT_NAMES } from './harness.ts';
 import { handoffSession, type SessionHost } from './sessionResume.ts';
 import { prepareLocalPRWait, readLocalPRWatch, localPRWatchActions, enterLocalPRCheck, finishLocalPRCheck,
@@ -933,6 +933,41 @@ async function nativeEffect(subject: Subject, reconcile: boolean, base?: string)
   atomicJson(resultPath, { schemaVersion: 2, kind: 'native-job-result', subject, jobId, result });
   return result;
 }
+async function nativePRTarget(input: unknown) {
+  const v = record(input, ['subject', 'targetRefName'], 'actual native PR target selection'), subject = parseSubject(v.subject);
+  if (subject.kind !== 'work') fail('ASDF_WORK_REFERENCE', 'PR delivery belongs to actual selected work');
+  const work = resolveWork(subject.key), execution = workExecutionContext(work);
+  if (work.delivery.mode !== 'pr' || !/^refs\/heads\/[^\s]+$/.test(v.targetRefName)) {
+    fail('ASDF_PROVIDER_CAPABILITY', 'supply the actual selected PR target ref; no default branch is inferred');
+  }
+  const candidates = nativeTools(subject).filter(t => t.operation === 'pr-target');
+  if (candidates.length !== 1) fail('ASDF_PROVIDER_CAPABILITY', 'actual source/target/repository read capability is unavailable');
+  const tool = candidates[0], sourceRef = `refs/heads/${execution.branch}`;
+  if (!tool.parameters.targetRef && !tool.reads?.some(r => Object.values(r.arguments).includes(v.targetRefName))) {
+    fail('ASDF_PROVIDER_CAPABILITY', 'the discovered read recipe does not include this exact target branch');
+  }
+  const jobId = `pr-target:${hashContent(canonical({ subject, head: execution.head, targetRefName: v.targetRefName }))}`;
+  const runtime = nativeRuntime(subject, jobId), l = location(subject);
+  const args = argumentsFor(tool as any, { org: work.delivery.repository.org, project: work.delivery.repository.project,
+    repository: work.delivery.repository.name, sourceRef, ...(tool.parameters.targetRef ? { targetRef: v.targetRefName } : {}) });
+  runtime.validate?.(tool as any, args);
+  const actual = await runtime.call(tool as any, args, l.root), b = record(actual.result,
+    ['repository', 'repositoryId', 'sourceRefName', 'sourceHead', 'targetRefName', 'targetHead'], 'actual native PR refs');
+  if (b.sourceRefName !== sourceRef || b.sourceHead !== execution.head || b.targetRefName !== v.targetRefName) fail('ASDF_ENGINE_EVIDENCE_STALE', 'source/target observations differ from the actual selected request');
+  const original = pathFor(subject, jobId, 'pr-target.original.json');
+  immutableJson(original, { schemaVersion: 2, kind: 'native-pr-target-source', subject, call: actual.original,
+    connection: actual.connection, scope: actual.scope });
+  const source = pathFor(subject, jobId, 'pr-target.json');
+  immutableJson(source, { schemaVersion: 2, kind: 'pr-target-binding', subject, ...b,
+    observedAt: actual.observedAt, connectionId: actual.connection.id, original: fingerprint(original) });
+  const eventPath = pathFor(subject, jobId, 'pr-target.event.json'), s = readSnapshot(l)!;
+  const event = existsSync(eventPath) ? JSON.parse(readFileSync(eventPath, 'utf8')) : {
+    schemaVersion: 2, eventId: `pr-target-${fingerprint(source).sha256}`, subject, expectedRevision: s.revision,
+    graphHash: graphHash(s.plan), stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow',
+    kind: 'observation', source: fingerprint(source) };
+  immutableJson(eventPath, event);
+  return { mutation: engine('observe', subject, event), binding: b, directive: engine('next', subject) };
+}
 export const CONTROLLER_HELP = `ASDF bounded controller
   controller roots -File <{}>
   controller prepare -File <{subject,base?,native?}> [-Adapter <absolute-module>]
@@ -989,6 +1024,7 @@ export async function runControllerCli(args: string[]) {
     else if (operation === 'tool-state') value = nativeToolState(input);
     else if (operation === 'tool-submit') value = submitNativeTool(input);
     else if (operation === 'schedule') value = await nativeSchedule(input);
+    else if (operation === 'pr-target') value = await nativePRTarget(input);
     else if (operation === 'select-session') value = selectControllerConversation(input);
     else if (operation === 'recover-not-invoked') {
       record(input, ['subject', 'actionId'], 'uninvoked recovery');

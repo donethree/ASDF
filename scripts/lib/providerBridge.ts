@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicJson } from './localState.ts';
 import { fingerprint, verifyProof } from './engineEvidence.ts';
-import { requestLocation, enginePath, readSnapshot } from './engineStore.ts';
+import { requestLocation, workLocation, enginePath, readSnapshot } from './engineStore.ts';
 import { runEngine } from './engine.ts';
 import { browseRequest, browsePage, parseProcess, type Connection, type CurrentUser, type ProcessObservation } from './backlogIntake.ts';
 import { canonical, hashContent } from './harness.ts';
@@ -13,6 +13,8 @@ import { fail, AsdfError } from './util.ts';
 import { record, parseProof, type FileProof, type ActionTicket } from './engineTypes.ts';
 import type { WatchSource } from './watchScopes.ts';
 import type { Invocation } from './controller.ts';
+import { resolveWork } from './work.ts';
+import { workExecutionContext } from './execution.ts';
 
 export interface McpCapability {
   id: string; connectionId: string;
@@ -133,7 +135,11 @@ export async function intakeBridge(input: unknown, runtime: McpRuntime): Promise
   return { mutation: JSON.parse(result.output), directive: JSON.parse(runEngine(['next', '-Request', v.requestId]).output) };
 }
 export async function preflightProviderEffect(effect: NonNullable<ActionTicket['effect']>, runtime: McpRuntime, refreshIdentity = false) {
-  if (effect.subject.kind !== 'request') fail('ASDF_PROVIDER_CAPABILITY', 'this MCP bridge requires an intake request; supply the selected PR host adapter');
+  if (effect.subject.kind === 'work') {
+    const { capability, args } = await prEffectArguments(effect, runtime, false);
+    runtime.validate?.(capability, args);
+    return;
+  }
   const snapshot = readSnapshot(requestLocation(effect.subject.id));
   if (snapshot?.plan.mode !== 'request' || !snapshot.plan.intake) fail('ASDF_INTAKE_REQUEST', 'exact admitted preview required');
   const p = snapshot.plan.intake.preview;
@@ -157,7 +163,7 @@ export async function preflightProviderEffect(effect: NonNullable<ActionTicket['
 }
 export async function providerEffectBridge(i: Invocation, reconcile: boolean, runtime: McpRuntime): Promise<FileProof> {
   const effect = i.ticket.effect!;
-  if (effect.subject.kind !== 'request') fail('ASDF_PROVIDER_CAPABILITY', 'this MCP bridge requires an intake request; supply the selected PR host adapter');
+  if (effect.subject.kind === 'work') return providerPREffectBridge(i, reconcile, runtime);
   const l = requestLocation(effect.subject.id), snapshot = readSnapshot(l)!;
   if (snapshot.plan.mode !== 'request' || !snapshot.plan.intake) fail('ASDF_INTAKE_REQUEST', 'exact admitted preview required');
   const p = snapshot.plan.intake.preview, capabilities = (await runtime.discover()).filter(c => c.connectionId === p.connection.id);
@@ -229,4 +235,52 @@ export async function providerEffectBridge(i: Invocation, reconcile: boolean, ru
     source: { kind: 'provider-result', id: returned.id, observedAt: returned.returned.observedAt, complete: true } });
   save(l.root, 'effect-normalization', { schemaVersion: 2, kind: 'mcp-normalization', original: returned.original, observation: proof });
   return parseProof(proof);
+}
+async function prEffectArguments(effect: NonNullable<ActionTicket['effect']>, runtime: McpRuntime, reconcile: boolean) {
+  if (effect.subject.kind !== 'work' || !['create-pr', 'merge-pr'].includes(effect.operation)) fail('ASDF_PROVIDER_CAPABILITY', 'this is not a selected native PR effect');
+  const work = resolveWork(effect.subject.key), l = workLocation(work), s = readSnapshot(l)!;
+  const binding = (effect.target.binding ?? s.prTarget) as NonNullable<typeof s.prTarget>;
+  if (work.delivery.mode !== 'pr' || !binding) fail('ASDF_PROVIDER_CAPABILITY', 'observe the actual PR source/target with controller pr-target before any native PR mutation');
+  verifyProof(l, binding.source);
+  const execution = workExecutionContext(work);
+  if (binding.sourceHead !== execution.head || binding.sourceRefName !== `refs/heads/${execution.branch}`) fail('ASDF_ENGINE_EVIDENCE_STALE', 'refresh the actual native source/target before delivery');
+  const capabilities = (await runtime.discover()).filter(c => c.connectionId === binding.connectionId);
+  const previous = s.effects[effect.effectId];
+  if (reconcile && previous?.source) {
+    const raw = JSON.parse(readFileSync(verifyProof(l, previous.source), 'utf8'));
+    if (raw.result?.scopeMismatch) fail('ASDF_PROVIDER_SCOPE', 'the returned PR identity belongs to a foreign scope; preserve that call instead of reading an equal ID here');
+  }
+  const id = previous?.returnedId ?? effect.target.prId;
+  if (reconcile && (!Number.isSafeInteger(id) || Number(id) < 1)) fail('ASDF_ENGINE_EFFECT_PENDING', 'no actual returned PR ID; reconcile the original creation outcome without creating by title');
+  const capability = select(capabilities, reconcile ? 'read-effect' : effect.operation as 'create-pr' | 'merge-pr');
+  select(capabilities, 'read-effect');
+  const values = { org: work.delivery.repository.org, project: work.delivery.repository.project, repository: binding.repositoryId,
+    ...(reconcile || effect.operation === 'merge-pr' ? { id } : { sourceRef: binding.sourceRefName, targetRef: binding.targetRefName, title: work.title }) };
+  return { work, l, binding, capability, values, args: argumentsFor(capability, values), id };
+}
+async function providerPREffectBridge(i: Invocation, reconcile: boolean, runtime: McpRuntime): Promise<FileProof> {
+  const effect = i.ticket.effect!, { work, l, capability, values, id } = await prEffectArguments(effect, runtime, reconcile);
+  if (work.delivery.mode !== 'pr') fail('ASDF_PROVIDER_CAPABILITY', 'actual PR delivery required');
+  const scope: WatchSource = { ...work.delivery.repository, scope: { kind: 'project', areaPaths: [] } };
+  let returned;
+  try { returned = await call(runtime, l.root, capability, values, scope); }
+  catch (error) {
+    if ((error as any).code === 'ASDF_NATIVE_TOOL_NEEDED') throw error;
+    const e = error as any, observedAt = new Date().toISOString(), observerId = randomUUID();
+    const original = e.original ?? save(l.root, 'pr-call-failure', { schemaVersion: 2, kind: 'mcp-call-failure',
+      capability, observedAt, code: e.code ?? null, message: e.message });
+    const proof = save(l.root, 'pr-effect-result', { schemaVersion: 2, kind: 'effect-observation', subject: effect.subject,
+      effectId: effect.effectId, operation: effect.operation, outcome: 'uncertain', returnedId: e.returnedId ?? id ?? null,
+      result: { scopeMismatch: e.code === 'ASDF_PROVIDER_SCOPE', failure: { code: e.code, message: e.message, original } },
+      source: { kind: 'provider-result', id: observerId, observedAt, complete: true } });
+    save(l.root, 'pr-normalization', { schemaVersion: 2, kind: 'mcp-normalization', original, observation: proof });
+    return proof;
+  }
+  const normalized = returned.value as any, result = normalized.outcome ? normalized.result : normalized;
+  const outcome = normalized.outcome ?? (effect.operation === 'merge-pr' && result?.status !== 'completed' ? 'uncertain' : 'confirmed');
+  const proof = save(l.root, 'pr-effect-result', { schemaVersion: 2, kind: 'effect-observation', subject: effect.subject,
+    effectId: effect.effectId, operation: effect.operation, outcome, returnedId: normalized.returnedId ?? result?.id ?? id ?? null,
+    result, source: { kind: 'provider-result', id: returned.id, observedAt: returned.returned.observedAt, complete: true } });
+  save(l.root, 'pr-normalization', { schemaVersion: 2, kind: 'mcp-normalization', original: returned.original, observation: proof });
+  return proof;
 }

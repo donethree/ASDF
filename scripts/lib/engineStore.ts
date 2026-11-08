@@ -56,7 +56,7 @@ export function readSnapshot(location: EngineLocation): WorkflowSnapshot | null 
   let v: unknown;
   try { v = parseJson(bytes); } catch (error) { fail('ASDF_ENGINE_STATE', `cannot parse workflow: ${(error as Error).message}`); }
   const s = record(v, ['schemaVersion', 'runtimeCapability', 'subject', 'revision', 'state', 'resumeState', 'plan', 'stages', 'artifacts',
-    'approvals', 'effects', 'observationIds', 'observationEvents', 'observationTimes', 'authority', 'execution', 'feedbackMarkers', 'pr', 'children', 'localRelations', 'taskEffects', 'localDesignDriver', 'repositoryBinding', 'hostCaptures', 'pauseReason', 'blocker', 'error', 'pendingRecovery', 'pendingFeedback', 'observedChanges', 'updatedAt', 'indexes', 'rules', 'checkRuns', 'sensorDecisions', 'nativeConversation'], 'workflow');
+    'approvals', 'effects', 'observationIds', 'observationEvents', 'observationTimes', 'authority', 'execution', 'feedbackMarkers', 'pr', 'children', 'localRelations', 'taskEffects', 'localDesignDriver', 'repositoryBinding', 'hostCaptures', 'pauseReason', 'blocker', 'error', 'pendingRecovery', 'pendingFeedback', 'observedChanges', 'updatedAt', 'indexes', 'rules', 'checkRuns', 'sensorDecisions', 'nativeConversation', 'prTarget'], 'workflow');
   if (readRecordVersion(s, 'ASDF_ENGINE_STATE', 'workflow') !== 2 || s.runtimeCapability !== 'asdf-engine-v2') fail('ASDF_ENGINE_STATE', 'workflow needs the engine-v2 runtime');
   if (canonical(parseSubject(s.subject)) !== canonical(location.subject)) fail('ASDF_ENGINE_BINDING', 'workflow subject does not match its location');
   integer(s.revision, 'snapshot revision');

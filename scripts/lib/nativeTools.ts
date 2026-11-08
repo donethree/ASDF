@@ -262,6 +262,10 @@ export function submitNativeTool(input: unknown) {
     if (!strings(data).includes(identity?.id) || !strings(data).includes(identity?.assignment?.value)) {
       fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'current principal and accepted assignment token must be present in the actual current-principal result');
     }
+    const normalizedId = value.result?.returnedId ?? value.result?.item?.id ?? value.result?.id;
+    if (call.returnedId && normalizedId !== undefined && normalizedId !== call.returnedId) {
+      fail('ASDF_PROVIDER_NORMALIZATION', 'normalized identity differs from the actual retained returned ID; reconcile the original result');
+    }
   }
   const path = callPath(subject, call.callId).replace('.json', '.normalized.json');
   const body = { schemaVersion: 2, kind: 'native-tool-normalization', subject, callId: call.callId, capture, value };

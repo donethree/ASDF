@@ -764,6 +764,39 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
   } else if (event.kind === 'observation') {
     const raw = proofValue(location, event.source) as Record<string, unknown>;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('ASDF_ENGINE_OBSERVATION', 'observation source must be a validated record');
+    if (raw.kind === 'pr-target-binding') {
+      const b = record(raw, ['schemaVersion', 'kind', 'subject', 'repository', 'repositoryId', 'sourceRefName', 'sourceHead',
+        'targetRefName', 'targetHead', 'observedAt', 'connectionId', 'original'], 'actual PR source/target binding');
+      if (!work || work.delivery.mode !== 'pr' || b.schemaVersion !== 2 || !sameValue(b.subject, snapshot.subject)
+        || !sameValue(b.repository, work.delivery.repository) || !Number.isFinite(Date.parse(b.observedAt))
+        || typeof b.repositoryId !== 'string' || !b.repositoryId || typeof b.connectionId !== 'string' || !b.connectionId
+        || typeof b.targetRefName !== 'string' || !b.targetRefName.startsWith('refs/heads/')
+        || !/^[0-9a-f]{40,64}$/.test(b.targetHead)) fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'actual repository/source/target observations are required before native PR delivery');
+      const execution = verifyExecution(work);
+      if (b.sourceHead !== execution.head || b.sourceRefName !== `refs/heads/${execution.branch}`
+        || b.targetRefName === b.sourceRefName) fail('ASDF_ENGINE_EVIDENCE_STALE', 'actual native PR source differs from the selected checkout');
+      const original = proofValue(location, parseProof(b.original)) as any;
+      if (original.schemaVersion !== 2 || original.kind !== 'native-pr-target-source' || !sameValue(original.subject, snapshot.subject)
+        || original.connection?.id !== b.connectionId || original.connection?.org !== work.delivery.repository.org
+        || original.scope?.project !== work.delivery.repository.project) fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'PR target binding lost its actual scoped source');
+      const captures = [original.call.capture, ...(original.call.sources ?? [])].map((p: unknown) => proofValue(location, parseProof(p)) as any);
+      const values = captures.flatMap(c => {
+        if (c.schemaVersion !== 2 || c.kind !== 'native-tool-capture' || !sameValue(c.subject, snapshot.subject)) fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'actual selected tool captures are required');
+        let data = c.payload?.toolResult?.textResultForLlm;
+        try { data = JSON.parse(data); } catch { /* non-JSON native source cannot establish structured target fields */ }
+        const strings = (v: any): string[] => typeof v === 'string' ? [v] : Array.isArray(v) ? v.flatMap(strings)
+          : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : [];
+        return strings(data);
+      });
+      if (![b.sourceRefName, b.sourceHead, b.targetRefName, b.targetHead].every(value => values.includes(value))
+        || !values.some(value => value === b.repositoryId || value.includes(`/repositories/${b.repositoryId}`))) {
+        fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'source/target refs, commits and repository identity must occur in original observations, not metadata');
+      }
+      if (snapshot.prTarget && work.delivery.prId && snapshot.prTarget.targetRefName !== b.targetRefName) fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'an existing PR stays bound to its actual target branch');
+      return { ...admitted, execution, sourceIdentity: `native-pr-target:${event.source.sha256}`, sourceHash: event.source.sha256,
+        prTarget: { connectionId: b.connectionId, repositoryId: b.repositoryId,
+        sourceRefName: b.sourceRefName, sourceHead: b.sourceHead, targetRefName: b.targetRefName, targetHead: b.targetHead, source: event.source } };
+    }
     if (raw.kind === 'host-session-observation') {
       const h = record(raw, ['schemaVersion', 'kind', 'subject', 'nativeSessionId', 'threadId', 'capture'], 'native session association');
       if (!work || h.schemaVersion !== 2 || !sameValue(h.subject, snapshot.subject) || !uuid(h.nativeSessionId)
@@ -936,7 +969,8 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       admitted.resolvedWork = w.key;
     } else if (event.outcome === 'confirmed' && ['create-pr', 'merge-pr'].includes(e.operation)) {
       if (!work || work.delivery.mode !== 'pr' || v.source.kind !== 'provider-result') fail('ASDF_ENGINE_EFFECT', 'a genuine selected ADO PR provider result is required');
-      const r = record(v.result, ['provider', 'repository', 'id', 'sourceHead', 'status', 'mergeCommit'], 'PR effect result');
+      const r = record(v.result, ['provider', 'repository', 'id', 'sourceHead', 'status', 'mergeCommit',
+        'sourceRefName', 'targetRefName', 'targetHead'], 'PR effect result');
       const context = verifyExecution(work);
       verifyCompletedEvidence(location, snapshot, 'verification'); verifyCompletedEvidence(location, snapshot, 'self-review');
       if (r.provider !== 'ado' || !sameValue(r.repository, work.delivery.repository) || r.id !== event.returnedId
@@ -944,6 +978,14 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
         || r.sourceHead !== e.inputs.head || e.operation === 'create-pr' && (r.status !== 'active' || r.mergeCommit !== null)
         || e.operation === 'merge-pr' && (r.id !== work.delivery.prId || r.status !== 'completed'
           || typeof r.mergeCommit !== 'string' || !/^[0-9a-f]{40,64}$/.test(r.mergeCommit))) fail('ASDF_ENGINE_EFFECT', 'PR result differs from the prepared repository/HEAD/identity or lacks actual merge completion');
+      const binding = e.target.binding as WorkflowSnapshot['prTarget'];
+      if (binding) {
+        verifyProof(location, binding.source);
+        if (binding.sourceHead !== context.head || r.sourceRefName !== binding.sourceRefName
+          || r.targetRefName !== binding.targetRefName || r.targetHead !== binding.targetHead) {
+          fail('ASDF_ENGINE_EFFECT', 'native PR result differs from its exact observed source/target refs and commits');
+        }
+      }
       admitted.pr = { id: r.id, repository: r.repository, sourceHead: r.sourceHead, status: r.status, mergeCommit: r.mergeCommit, source: event.source };
     } else if (event.outcome === 'confirmed') fail('ASDF_ENGINE_PROVIDER_ADAPTER_REQUIRED', 'this external operation requires its strict returned-identity adapter; no success is inferred');
   }

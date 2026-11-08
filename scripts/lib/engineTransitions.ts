@@ -196,7 +196,8 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
     if (context?.delivery.mode === 'pr' && ['delivery', 'merge'].includes(stage.id)) {
       const operation = stage.id === 'delivery' ? 'create-pr' : 'merge-pr';
       ticket.effect = { schemaVersion: 2, effectId: ticket.actionId, subject, actionId: ticket.actionId, stageId: stage.id,
-        attemptId: ticket.attemptId, operation, target: { repository: context.delivery.repository, prId: context.delivery.prId },
+        attemptId: ticket.attemptId, operation, target: { repository: context.delivery.repository, prId: context.delivery.prId,
+          ...(snapshot.prTarget ? { binding: snapshot.prTarget } : {}) },
         inputs: { head: snapshot.execution?.head ?? null, artifacts: inputs },
         reconciliation: { operation: 'read-exact-pr-target', repository: context.delivery.repository, prId: context.delivery.prId, sourceHead: snapshot.execution?.head ?? null } };
     }
@@ -262,6 +263,7 @@ export interface AdmittedEvent {
   nativeConversation?: WorkflowSnapshot['nativeConversation'];
   nativeBoundary?: NonNullable<import('./engineTypes.ts').Question['nativeBoundary']>;
   terminalFailure?: { reason: string; captures: FileProof[] };
+  prTarget?: WorkflowSnapshot['prTarget'];
 }
 function reviseDesign(snapshot: WorkflowSnapshot): void {
   const design = stagesOf(snapshot.plan).find(s => s.id === 'hld-synthesis') ?? stagesOf(snapshot.plan).find(s => s.id === 'breakdown');
@@ -283,6 +285,7 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
   if (!sameValue(event.subject, snapshot.subject)) fail('ASDF_ENGINE_BINDING', 'event subject differs');
   if (event.expectedRevision !== snapshot.revision || event.graphHash !== graphHash(snapshot.plan)) fail('ASDF_ENGINE_STALE', 'refresh the current subject revision/graph');
   if (admitted.execution) snapshot.execution = admitted.execution;
+  if (admitted.prTarget) snapshot.prTarget = admitted.prTarget;
   if (admitted.rules) snapshot.rules = admitted.rules;
   if (event.kind === 'intake-preview') {
     if (!admitted.intake || snapshot.plan.mode !== 'request') fail('ASDF_ENGINE_ADMISSION', 'a validated process-aware intake preview is required');
