@@ -30,7 +30,7 @@ import { DOCUMENT_SENSORS, TOOL_SENSORS } from './sensors.ts';
 import { verificationPolicy } from './verification.ts';
 import { selectedConversation, publishConversationIndex, promptPayload, retainPrompt, retainSelectedPrompt, retainSelectionEntry,
   conversationIndexMatches, originalConversationEntry } from './engineNativeChat.ts';
-import { parseEvent } from './engineTypes.ts';
+import { parseHostReturn, nativeTaskReturn, parseTerminalReturn as terminalReturn, nativeStartAcknowledgement } from './controllerReturn.ts';
 
 type RunDirective = Extract<Directive, { kind: 'run-stage' }>;
 export interface Invocation {
@@ -47,7 +47,7 @@ export interface NativeCapabilities {
   agents: string[]; skills: string[]; instructionExecutor?: string; terminal: 'synchronous';
 }
 export interface HostReturn {
-  text: string; nativeRunId?: string; nativeMessageId?: string;
+  text: string; nativeRunId?: string; nativeMessageId?: string; completion?: 'terminal' | 'started';
 }
 export interface StageReturn {
   outcome: 'complete' | 'ready-for-approval' | 'input-required' | 'failed' | 'skip';
@@ -325,39 +325,41 @@ export function prepareController(subject: Subject, base?: string, host?: Contro
       captureMarker: `ASDF_RESULT_CAPTURE=${JSON.stringify({ subject, actionId: d.ticket.actionId, lane: 'worker' })}` };
   });
 }
-function terminalReturn(i: Invocation, text: string, lane = 'worker'): StageReturn | ReviewReturn {
-  let result: unknown;
-  try { result = JSON.parse(text); }
-  catch { fail('ASDF_CONTROLLER_CAPTURE', 'the declared terminal JSON is required; background acknowledgements are not terminal evidence'); }
-  const review = lane !== 'worker' || i.responseContract?.kind === 'review'
-    || !i.responseContract && ['design-review', 'self-review'].includes(i.ticket.stageId) && (result as any)?.verdict !== undefined;
-  if (review) {
-    const r = record(result, ['verdict', 'findings', 'report'], 'selected review terminal return');
-    if (!['pass', 'fail'].includes(r.verdict) || !Array.isArray(r.findings)
-      || r.findings.some((f: unknown) => typeof f !== 'string' || !f.trim()) || r.verdict === 'pass' && r.findings.length) {
-      fail('ASDF_CONTROLLER_CAPTURE', 'review terminal return requires an actual verdict and unresolved findings');
-    }
-    bodyText(r.report, 'original reviewer report');
-    return r as unknown as ReviewReturn;
-  }
-  const r = record(result, ['outcome', 'outputs', 'evidence', 'indexes', 'tasks', 'question', 'failure', 'reason'], 'selected stage terminal return');
-  proofs(r.indexes);
-  parseEvent(bind(i.ticket, 'stage-result', { outcome: r.outcome, outputs: r.outputs, evidence: r.evidence,
-    ...(r.question ? { question: r.question } : {}), ...(r.failure ? { failure: r.failure } : {}), ...(r.reason ? { reason: r.reason } : {}) }, 'terminal-validation'));
-  if (r.tasks !== undefined && (!Array.isArray(r.tasks) || !r.tasks.length || new Set(r.tasks).size !== r.tasks.length
-    || r.tasks.some((n: unknown) => !Number.isSafeInteger(n) || Number(n) < 1))) fail('ASDF_CONTROLLER_TASKS', 'return distinct actual task numbers');
-  return r as unknown as StageReturn;
-}
-function hostResult(subject: Subject, actionId: string, lane: string, value: HostReturn): FileProof {
-  const v = record(value, ['text', 'nativeRunId', 'nativeMessageId'], 'host returned result');
-  bodyText(v.text, 'actual returned text');
-  if (v.nativeRunId !== undefined) string(v.nativeRunId, 'native run identity');
-  if (v.nativeMessageId !== undefined) string(v.nativeMessageId, 'native message identity');
+function hostResult(subject: Subject, actionId: string, lane: string, value: HostReturn,
+  mode: 'adapter-return' | 'native-sync' = 'adapter-return', original?: unknown): FileProof {
   const path = pathFor(subject, actionId, `${lane}.return.json`);
   if (existsSync(path)) fail('ASDF_CONTROLLER_REPLAY', 'a captured result already exists; reconcile it instead of executing again');
   atomicJson(path, { schemaVersion: 2, kind: 'controller-host-return', observedAt: new Date().toISOString(),
-    observerId: randomUUID(), result: value });
+    observerId: randomUUID(), result: value, terminal: { mode },
+    ...(original ? { original: { route: 'postToolUse', payload: original } } : {}) });
   return fingerprint(path);
+}
+function nonterminalResult(i: Invocation, lane: string, value: HostReturn, original?: unknown): never {
+  const path = pathFor(i.ticket.subject, i.ticket.actionId, `${lane}.start-${randomUUID()}.json`);
+  atomicJson(path, { schemaVersion: 2, kind: 'controller-start-return', observedAt: new Date().toISOString(),
+    result: value, ...(original ? { original: { route: 'postToolUse', payload: original } } : {}) });
+  fail('ASDF_CONTROLLER_CAPTURE', `a start acknowledgement is nonterminal; original observation retained at ${path}`);
+}
+function reportMalformed(i: Invocation, capture: FileProof, lane: string) {
+  const path = pathFor(i.ticket.subject, i.ticket.actionId, 'report.json');
+  const event = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8'))
+    : { ...bind(i.ticket, 'terminal-return-failure', { source: capture, lane }, 'malformed-terminal'),
+      expectedRevision: readSnapshot(location(i.ticket.subject))!.revision };
+  if (event.kind !== 'terminal-return-failure' || event.lane !== lane || canonical(event.source) !== canonical(capture)) {
+    fail('ASDF_CONTROLLER_REPLAY', 'an earlier report already has another meaning; preserve its original event');
+  }
+  immutableJson(path, event);
+  const mutation = engine('report', i.ticket.subject, event);
+  return { status: 'reported', stageId: i.ticket.stageId, mutation, capture,
+    failure: { kind: 'malformed-terminal-return', lane, source: capture },
+    directive: nextController(i.ticket.subject) };
+}
+function capturedReturn(i: Invocation, proof: FileProof, lane = 'worker') {
+  try { return { result: parseHostReturn(i, decodeReturn(i.ticket.subject, proof).result, lane) }; }
+  catch (error) {
+    if (!['ASDF_ENGINE_INVALID', 'ASDF_CONTROLLER_CAPTURE', 'ASDF_CONTROLLER_TASKS'].includes((error as any).code)) throw error;
+    return { failure: reportMalformed(i, proof, lane) };
+  }
 }
 function decodeReturn(subject: Subject, proof: FileProof) {
   const raw = JSON.parse(readFileSync(verifyProof(location(subject), proof), 'utf8'));
@@ -400,7 +402,9 @@ function reviewReceipt(invocation: Invocation, scope: 'design' | 'task' | 'self'
   return fingerprint(path);
 }
 export async function completeController(invocation: Invocation, worker: FileProof, host?: ControllerHost): Promise<any> {
-  const t = invocation.ticket, returned = terminalReturn(invocation, decodeReturn(t.subject, worker).result.text);
+  const t = invocation.ticket, parsed = capturedReturn(invocation, worker);
+  if (parsed.failure) return parsed.failure;
+  const returned = parsed.result!;
   if ('verdict' in returned) {
     const outputs = invocation.directive.outputs.filter(o => o.type === 'review').map(o => {
       const path = enginePath(location(t.subject), o.relativePath);
@@ -440,7 +444,6 @@ export async function completeController(invocation: Invocation, worker: FilePro
   const evidence = [...result.evidence];
   if (result.outcome === 'complete' || result.outcome === 'ready-for-approval') {
     const tasks = t.stageId === 'implementation' ? result.tasks : t.stageId === 'verification' ? [1] : [];
-    if (t.stageId === 'implementation' && (!tasks?.length || tasks.some(n => !Number.isSafeInteger(n) || n < 1))) fail('ASDF_CONTROLLER_TASKS', 'selected implementation must return actual task numbers');
     for (const taskNumber of tasks ?? []) {
       const lane = `verify-${taskNumber}`, cache = pathFor(t.subject, t.actionId, `${lane}.json`);
       if (!existsSync(cache)) {
@@ -483,9 +486,11 @@ export async function completeController(invocation: Invocation, worker: FilePro
           observedAt: new Date().toISOString() });
         const returned = await host.review({ ...invocation, context: [...invocation.context,
           ...(invocation.review?.context ?? reviewSelection().context)] }, request);
-        terminalReturn(invocation, returned.text, lane);
+        if (returned?.completion === 'started') nonterminalResult(invocation, lane, returned);
         hostResult(t.subject, t.actionId, lane, returned);
       }
+      const parsedReview = capturedReturn(invocation, fingerprint(cache), lane);
+      if (parsedReview.failure) return parsedReview.failure;
       evidence.push(reviewReceipt(invocation, r.scope, result.outputs, fingerprint(cache), r.taskNumber));
     }
   }
@@ -556,7 +561,7 @@ export async function runController(subject: Subject, host: ControllerHost = {},
     return reportEffect(i, proof);
   }
   const returned = await dispatch(i, host);
-  terminalReturn(i, returned.text);
+  if (returned?.completion === 'started') nonterminalResult(i, 'worker', returned);
   const capture = hostResult(subject, t.actionId, 'worker', returned);
   return completeController(i, capture, host);
 }
@@ -588,6 +593,7 @@ export async function reconcileController(subject: Subject, host: ControllerHost
   if (existsSync(report)) {
     const previous = JSON.parse(readFileSync(report, 'utf8')), committed = readTransition(l, previous.eventId)?.status === 'committed';
     if (!effect || !committed) {
+      if (previous.kind === 'terminal-return-failure') return reportMalformed(i, previous.source, previous.lane);
       const mutation = engine('report', subject, previous);
       return { status: 'reported', mutation, directive: engine('next', subject) };
     }
@@ -686,24 +692,16 @@ export function captureToolResult(input: unknown): { proof: FileProof } | null {
   const i = saved(subject, actionId), snapshot = readSnapshot(location(subject))!;
   const attempt = snapshot.stages[i.ticket.stageId];
   if (attempt?.state !== 'running' || attempt.actionId !== actionId || attempt.attemptId !== i.ticket.attemptId) fail('ASDF_CONTROLLER_CAPTURE', 'the exact selected invocation is no longer running');
-  if (v.toolResult?.resultType !== 'success') fail('ASDF_CONTROLLER_CAPTURE', 'a successful returned tool result is required');
-  if (v.agentId || v.parentAgentId) fail('ASDF_CONTROLLER_CAPTURE', 'capture the actual selected parent task result, not a nested worker marker');
   const laneFile = selection.lane === 'worker' ? pathFor(subject, actionId, 'invocation.json')
     : pathFor(subject, actionId, `${selection.lane}.invocation.json`);
   if (!existsSync(laneFile)) fail('ASDF_CONTROLLER_CAPTURE', 'prepare this exact selected review lane before capturing it');
   const lane = JSON.parse(readFileSync(laneFile, 'utf8'));
-  if (!lane.native) fail('ASDF_CONTROLLER_CAPTURE', 'this invocation has no declared native terminal executor; use its actual adapter or reconcile the unsupported capture mode');
-  if (lane.sessionId && lane.sessionId !== v.sessionId) fail('ASDF_CONTROLLER_CAPTURE', 'this result is from another conversation, not the invoking native session');
-  if (args.agent_type !== lane.native.agentType) fail('ASDF_CONTROLLER_CAPTURE', `selected native worker ${lane.native.agentType} differs from actual agent ${args.agent_type}`);
-  const invocationMarker = /^ASDF_INVOCATION=(\{[^\r\n]+\})$/m.exec(prompt);
-  if (!invocationMarker || canonical(JSON.parse(invocationMarker[1])) !== canonical(fingerprint(laneFile))) {
-    fail('ASDF_CONTROLLER_CAPTURE', 'the task must bind the exact supplied invocation file and required context');
+  const returned = nativeTaskReturn(lane, input, fingerprint(laneFile), { subject, actionId, lane: selection.lane });
+  if (nativeStartAcknowledgement(returned.text)) {
+    nonterminalResult(i, selection.lane, returned, input);
   }
-  terminalReturn(i, v.toolResult.textResultForLlm, selection.lane);
-  const proof = hostResult(subject, actionId, selection.lane, { text: bodyText(v.toolResult.textResultForLlm, 'actual returned tool text') });
-  const observed = JSON.parse(readFileSync(proof.path, 'utf8'));
-  atomicJson(proof.path, { ...observed, original: { route: 'postToolUse', payload: input } });
-  return { proof: fingerprint(proof.path) };
+  const proof = hostResult(subject, actionId, selection.lane, returned, 'native-sync', input);
+  return { proof };
 }
 export function prepareControllerReview(subject: Subject, native?: NativeCapabilities) {
   const snapshot = readSnapshot(location(subject))!, a = Object.entries(snapshot.stages).find(([, a]) => a.state === 'running');

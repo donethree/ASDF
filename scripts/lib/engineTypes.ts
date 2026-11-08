@@ -109,6 +109,7 @@ export type EngineEvent =
   | (EventBinding & { kind: 'native-conversation'; source: FileProof })
   | (EventBinding & { kind: 'native-question'; questionId: string; targetHash: string })
   | (EventBinding & { kind: 'dispatch-not-invoked'; source: FileProof })
+  | (EventBinding & { kind: 'terminal-return-failure'; source: FileProof; lane: string })
   | (EventBinding & { kind: 'intake-preview'; source: FileProof })
   | (EventBinding & { kind: 'input-index'; source: FileProof })
   | (EventBinding & { kind: 'sensor-decision'; source: FileProof })
@@ -225,6 +226,7 @@ export function parseEvent(value: unknown): EngineEvent {
     'native-conversation': ['source'],
     'native-question': ['questionId', 'targetHash'],
     'dispatch-not-invoked': ['source'],
+    'terminal-return-failure': ['source', 'lane'],
     'intake-preview': ['source'],
     'input-index': ['source'],
     'sensor-decision': ['source'],
@@ -253,6 +255,10 @@ export function parseEvent(value: unknown): EngineEvent {
   if (v.kind === 'native-question') {
     string(v.questionId, 'question ID'); digest(v.targetHash);
   } else if (v.kind === 'native-conversation' || v.kind === 'dispatch-not-invoked') parseProof(v.source);
+  else if (v.kind === 'terminal-return-failure') {
+    parseProof(v.source);
+    if (!/^(worker|review-(design|self)-0|review-task-[1-9]\d*)$/.test(v.lane)) invalid('unknown terminal result lane');
+  }
   else if (v.kind === 'stage-result') {
     if (!['complete', 'ready-for-approval', 'input-required', 'failed', 'skip'].includes(v.outcome)) invalid('unknown stage outcome');
     proofs(v.outputs); proofs(v.evidence);

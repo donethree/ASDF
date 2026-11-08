@@ -36,6 +36,8 @@ import { captureAdapterSource, adapterEvent } from './engineAdapters.ts';
 import { readSnapshot, readTransition, transitions } from './engineStore.ts';
 import { creationPreview, existingPreview, intakeRoots, parseProcess, validateItemObservation, parseItem, type IntakeState } from './backlogIntake.ts';
 import { admitNativeConversation, admitNativeResponse } from './engineNativeChat.ts';
+import { nativeTaskReturn, nativeStartAcknowledgement, parseHostReturn } from './controllerReturn.ts';
+import type { Invocation } from './controller.ts';
 
 // Only a real in-process execution supplies this admission capability. The
 // committed journal makes its exact receipt reusable across later processes.
@@ -352,6 +354,61 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       || observed.actionId !== event.actionId || observed.attemptId !== event.attemptId || observed.stageId !== event.stageId) {
       fail('ASDF_CONTROLLER_INVOCATION_UNCERTAIN', 'only the original provably not-invoked controller observation can recover this attempt');
     }
+    return admitted;
+  }
+  if (event.kind === 'terminal-return-failure') {
+    const path = (...parts: string[]) => enginePath(location, 'engine', 'controller', hashContent(event.actionId), ...parts);
+    const original = proofValue(location, event.source) as any;
+    const i = proofValue(location, fingerprint(path('invocation.json'))) as Invocation;
+    const a = snapshot.stages[event.stageId], t = i.ticket;
+    if (verifyProof(location, event.source) !== path(`${event.lane}.return.json`) || original.schemaVersion !== 2
+      || original.kind !== 'controller-host-return' || !Number.isFinite(Date.parse(original.observedAt))
+      || typeof original.observerId !== 'string' || !original.observerId
+      || i.schemaVersion !== 2 || i.kind !== 'controller-invocation' || !sameValue(t.subject, snapshot.subject)
+      || t.actionId !== event.actionId || t.attemptId !== event.attemptId || t.stageId !== event.stageId
+      || t.graphHash !== event.graphHash || t.graphHash !== graphHash(snapshot.plan)
+      || !sameValue(t.inputs, a?.inputs) || a?.state !== 'running' || a.actionId !== t.actionId
+      || a.attemptId !== t.attemptId || t.effect || original.result?.completion === 'started') {
+      fail('ASDF_ENGINE_EVIDENCE', 'malformed failure requires this exact original final worker/review capture and running invocation');
+    }
+    const captures = [event.source];
+    if (event.lane !== 'worker') {
+      const worker = fingerprint(path('worker.return.json')), captured = proofValue(location, worker) as any;
+      const result = parseHostReturn(i, captured.result);
+      if ('verdict' in result) fail('ASDF_ENGINE_EVIDENCE', 'a review-only worker cannot supply another worker review lane');
+      const expected = event.lane === 'review-design-0' ? !i.responseContract && t.stageId === 'design-review'
+        : event.lane === 'review-self-0' ? !i.responseContract && t.stageId === 'self-review'
+        : t.stageId === 'implementation' && result.tasks?.includes(Number(event.lane.slice('review-task-'.length)));
+      if (!expected || !['complete', 'ready-for-approval'].includes(result.outcome)) fail('ASDF_ENGINE_EVIDENCE', 'this review lane was not selected by the actual worker return');
+      captures.push(worker);
+    }
+    if (original.terminal?.mode === 'native-sync') {
+      const laneFile = path(event.lane === 'worker' ? 'invocation.json' : `${event.lane}.invocation.json`);
+      const lane = proofValue(location, fingerprint(laneFile)) as any;
+      if (original.original?.route !== 'postToolUse') fail('ASDF_ENGINE_EVIDENCE', 'native terminal failure needs its original host payload');
+      const returned = nativeTaskReturn(lane, original.original.payload, fingerprint(laneFile),
+        { subject: snapshot.subject, actionId: t.actionId, lane: event.lane });
+      if (returned.text !== original.result?.text || nativeStartAcknowledgement(returned.text)) {
+        fail('ASDF_ENGINE_EVIDENCE', 'a native start acknowledgement or rewritten reply cannot authorize terminal failure');
+      }
+    } else if (original.terminal?.mode === 'adapter-return' || !original.terminal && !original.original) {
+      const dispatch = proofValue(location, fingerprint(path(event.lane === 'worker' ? 'dispatch.json' : `${event.lane}.dispatch.json`))) as any;
+      if (original.original || dispatch.state !== 'invoked' || dispatch.schemaVersion !== 2
+        || dispatch.kind !== (event.lane === 'worker' ? 'controller-dispatch' : 'controller-review-dispatch')
+        || !sameValue(dispatch.subject, snapshot.subject) || dispatch.actionId !== t.actionId
+        || dispatch.attemptId !== t.attemptId || dispatch.stageId !== t.stageId
+        || event.lane !== 'worker' && dispatch.lane !== event.lane) {
+        fail('ASDF_ENGINE_EVIDENCE', 'a final adapter return must come from its original invoked lane, not an uncertain callback');
+      }
+    } else fail('ASDF_ENGINE_EVIDENCE', 'the original capture has no established terminal delivery mode');
+    let reason: string | undefined;
+    try { parseHostReturn(i, original.result, event.lane); }
+    catch (error) {
+      if (!['ASDF_ENGINE_INVALID', 'ASDF_CONTROLLER_CAPTURE', 'ASDF_CONTROLLER_TASKS'].includes((error as any).code)) throw error;
+      reason = (error as Error).message;
+    }
+    if (!reason) fail('ASDF_ENGINE_EVIDENCE', 'a valid declared terminal return cannot be relabeled malformed');
+    admitted.terminalFailure = { reason: `The final ${event.lane} reply was retained but does not satisfy its return contract: ${reason}. Address this failure and explicitly retry the exact failed attempt.`, captures };
     return admitted;
   }
   const work = location.work, ticket = event.kind === 'start' ? event.ticket : ticketFromEvent(snapshot, event);

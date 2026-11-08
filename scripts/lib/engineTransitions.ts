@@ -261,6 +261,7 @@ export interface AdmittedEvent {
   sensorDecision?: { id: string; proof: FileProof };
   nativeConversation?: WorkflowSnapshot['nativeConversation'];
   nativeBoundary?: NonNullable<import('./engineTypes.ts').Question['nativeBoundary']>;
+  terminalFailure?: { reason: string; captures: FileProof[] };
 }
 function reviseDesign(snapshot: WorkflowSnapshot): void {
   const design = stagesOf(snapshot.plan).find(s => s.id === 'hld-synthesis') ?? stagesOf(snapshot.plan).find(s => s.id === 'breakdown');
@@ -467,6 +468,15 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
       if (effect.status !== 'prepared') fail('ASDF_ENGINE_EFFECT', 'an observed or uncertain effect cannot be declared uninvoked');
       effect.status = 'not-applied'; effect.source = event.source;
     }
+  } else if (event.kind === 'terminal-return-failure') {
+    const a = admittedBinding(snapshot, event);
+    if (a.state !== 'running' || !admitted.terminalFailure) fail('ASDF_ENGINE_TRANSITION', 'only an admitted final malformed return can fail this running attempt');
+    a.evidence = [...a.evidence, ...admitted.terminalFailure.captures]
+      .filter((p, index, all) => all.findIndex(other => sameValue(p, other)) === index);
+    a.state = 'failed';
+    snapshot.error = { code: 'ASDF_ENGINE_MALFORMED_TERMINAL_RETURN', message: admitted.terminalFailure.reason };
+    snapshot.state = 'active'; snapshot.blocker = null;
+    recordFailedReply(snapshot, event.stageId, event.eventId);
   } else if (event.kind === 'start') {
     if (snapshot.state !== 'active') fail('ASDF_ENGINE_TRANSITION', 'start requires an active workflow');
     const directive = nextFromSnapshot(context, snapshot);

@@ -11,7 +11,10 @@ import { requestLocation, readSnapshot } from '../scripts/lib/engineStore.ts';
 import { createLocalWork, resolveWork } from '../scripts/lib/work.ts';
 import { setSettings } from '../scripts/lib/settings.ts';
 import { setLocalConfig } from '../scripts/lib/localConfig.ts';
-import { independentNodeTests, newFolder, proofFixture, REPO } from './helpers.ts';
+import { recordWorkCheckout } from '../scripts/lib/sourceBranch.ts';
+import { runBaseline } from '../scripts/lib/sdd.ts';
+import { fingerprint } from '../scripts/lib/engineEvidence.ts';
+import { independentNodeTests, newFolder, proofFixture, newRepoWithTwoCommits, git, REPO } from './helpers.ts';
 
 let sequence = 0;
 const native = { agents: ['general-purpose'], skills: [], instructionExecutor: 'general-purpose', terminal: 'synchronous' as const };
@@ -25,22 +28,50 @@ function ok(result: ReturnType<typeof cli>) {
   assert.equal(result.code, 0, JSON.stringify(result));
   return result.value;
 }
-function fixture(request = false, select = true) {
+function fixture(request = false, select = true, repository = false) {
   const root = newFolder('repair-a-fix-1');
   process.env.ASDF_SETTINGS = join(root, 'settings.json');
   process.env.COPILOT_HOME = join(root, 'copilot-home');
   setSettings(join(root, 'context'));
-  setLocalConfig({ schemaVersion: 2, userName: 'jdoe', workspaces: [] });
-  const work = request ? null : createLocalWork({ title: 'Exact bounded failure', profile: 'feature' });
+  const code = repository ? newRepoWithTwoCommits() : null;
+  if (code) {
+    git('-C', code.repo, 'switch', '-qc', 'user/jdoe/fix-1');
+    proofFixture(code.repo, 'app.js', 'export const answer = 42;\n');
+    proofFixture(code.repo, 'acceptance.test.js', "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {answer} from './app.js'; test('bounded answer',()=>assert.equal(answer,42));\n");
+    proofFixture(code.repo, 'package.json', { type: 'module', scripts: { test: 'node --test acceptance.test.js' } });
+    proofFixture(code.repo, '.asdf-verification.json', { schemaVersion: 2, kind: 'verification-policy', checks: [
+      { id: 'test', command: { executable: process.execPath, args: ['--test', 'acceptance.test.js'] }, timeoutMs: 30000, result: 'exit-code' },
+    ] });
+    git('-C', code.repo, 'add', '.'); git('-C', code.repo, 'commit', '-qm', 'Actual bounded acceptance fixture');
+  }
+  setLocalConfig({ schemaVersion: 2, userName: 'jdoe', workspaces: code ? [code.repo] : [] });
+  let work = request ? null : createLocalWork({ title: 'Exact bounded failure', profile: code ? 'express' : 'feature',
+    ...(code ? { workspacePath: code.repo } : {}) });
+  if (code) {
+    recordWorkCheckout(work!, code.repo, 'Existing controlled fixture checkout');
+    work = resolveWork(work!.key);
+    independentNodeTests(() => runBaseline(work!, '', `"${process.execPath}" --check app.js`));
+  }
+  const facts = work ? Object.fromEntries(Object.entries({
+    breakdownRequired: false, contractAffected: false, nfrAffected: false, outcomeClear: true, acceptanceClear: true,
+    smallIndependent: true, crossRepository: false, contractDesignRequired: false, migrationRequired: false, newDependency: false,
+    nfrDecisionRequired: false, securityDesignRequired: false, repositoryUnderstood: true, verificationUnderstood: true,
+    sourceOfTruthUnderstood: true, governingDesignRequired: false, implementationRequested: true,
+  }).map(([fact, value]) => [fact, { value, evidence: [proofFixture(work!.artifactRoot, `fact-${fact}.json`, {
+    schemaVersion: 2, kind: 'fact', workKey: work!.key, fact, value,
+    source: { kind: 'host-message', role: 'user', sessionId: 'legacy-fixture', messageId: fact,
+      text: 'Implement only the bounded answer.', observedAt: new Date().toISOString() },
+  }).path] }])) : undefined;
   const opened = ok(cli(root, 'engine', 'open', request
     ? { eventId: `open-${++sequence}`, request: { title: 'Retry the exact local creation', tracking: 'local',
       selection: { profile: 'feature', options: { delivery: 'local' } } } }
-    : { eventId: `open-${++sequence}`, work: work!.key, selection: { profile: 'feature', options: { delivery: 'local' } } }));
+    : { eventId: `open-${++sequence}`, work: work!.key, selection: { profile: code ? 'express' : 'feature',
+      options: { delivery: 'local', ...(facts ? { facts } : {}) } } }));
   const subject = request ? opened.directive.subject : { kind: 'work', key: work!.key };
   if (select) ok(cli(root, 'controller', 'select-session', { subject, observation: {
     sessionId: 'fix-1-session', timestamp: 1, cwd: root, prompt: 'Continue this exact selected ASDF work.',
   } }));
-  return { root, work, subject };
+  return { root, work, subject, code };
 }
 function observed(root: string, text: string, sessionId = 'fix-1-session', timestamp = Date.now()) {
   const result = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'user-prompt.ts')],
@@ -173,4 +204,112 @@ it('repair A fix 1 retained legacy retry source remains admissible without a nat
     actionId: a.actionId!, kind: 'decision', decision: 'retry', source: receipt }));
   assert.equal(resumed.operationApplied, true);
   assert.equal(JSON.parse(runEngine(['next', '-Work', f.work!.key]).output).kind, 'run-stage');
+});
+
+function stageReturn(f: ReturnType<typeof fixture>, i: controller.Invocation) {
+  return { outcome: 'complete', evidence: [], indexes: [],
+    outputs: i.directive.outputs.map(o => proofFixture(f.work!.artifactRoot, o.relativePath,
+      o.id === 'request' ? { scope: 'Return the bounded answer.', acceptance: ['R-answer'] }
+        : o.id === 'implementation' ? { schemaVersion: 2, tasks: [1] }
+        : `# ${o.id}\n## Scope\nReturn the bounded answer.\n## Acceptance criteria\nR-answer: Answer remains 42.\n## Requirements\nR-answer.\n## Design\nKeep the existing answer.\n## Verification\nRun the actual acceptance test.\n`)),
+    ...(i.ticket.stageId === 'implementation' ? { tasks: [1] } : {}) };
+}
+async function advance(f: ReturnType<typeof fixture>, target: string) {
+  for (let n = 0; n < 8; n++) {
+    const d = JSON.parse(runEngine(['next', '-Work', f.work!.key]).output);
+    if (d.stageId === target) return;
+    const r = await controller.runController(f.subject, { executeInstructions: async i => ({ text: JSON.stringify(stageReturn(f, i)) }) },
+      f.code?.base);
+    assert.equal(r.status, 'reported');
+  }
+  assert.fail(`Did not reach ${target}`);
+}
+function assertMalformed(f: ReturnType<typeof fixture>, result: any, text: string, stageId: string) {
+  assert.equal(result.status, 'reported');
+  assert.equal(result.failure.kind, 'malformed-terminal-return');
+  const raw = JSON.parse(readFileSync(result.capture.path, 'utf8'));
+  assert.equal(raw.result.text, text, 'the original final text must remain byte-for-byte unchanged');
+  const state = loadWorkflow(resolveWork(f.work!.key)).snapshot;
+  assert.equal(state.stages[stageId].state, 'failed');
+  assert.ok(state.stages[stageId].evidence.some(p => p.sha256 === result.capture.sha256));
+  assert.ok(result.directive.retry);
+  assert.equal(Object.keys(state.approvals).length, 0);
+  return state;
+}
+
+for (const [name, text] of [
+  ['prose', 'The task finished; here is a prose reply instead of the declared JSON.'],
+  ['fenced JSON', '```json\n{"outcome":"complete","outputs":[],"evidence":[],"indexes":[]}\n```'],
+  ['missing fields', '{"outcome":"complete"}'],
+] as const) {
+  it(`repair A fix 1 malformed final worker ${name} is retained and admits failure/retry without redispatch`, async () => {
+    const f = fixture();
+    const partial = proofFixture(f.work!.artifactRoot, 'request.json', 'Actual partial output survives malformed final text.\n');
+    let calls = 0;
+    const result = await controller.runController(f.subject, { executeInstructions: async () => { calls++; return { text }; } });
+    const state = assertMalformed(f, result, text, 'intake');
+    assert.equal(readFileSync(partial.path, 'utf8'), 'Actual partial output survives malformed final text.\n');
+    assert.equal(state.artifacts.request, undefined, 'malformed text cannot publish an invented output proof');
+    const reconciled = await controller.reconcileController(f.subject);
+    assert.notEqual(reconciled.status, 'wait');
+    assert.equal(calls, 1);
+    const capture = observed(f.root, `Retry the captured ${name} failure.`);
+    assert.equal(ok(cli(f.root, 'controller', 'respond', responseInput(f, state, 'intake', result.capture, capture))).directive.kind, 'run-stage');
+  });
+}
+
+it('repair A fix 1 malformed final review-only worker does not create passing reviewer authority', async () => {
+  const f = fixture();
+  await advance(f, 'design-review');
+  const text = '{"verdict":"pass","findings":[]}';
+  const result = await controller.runController(f.subject, { executeInstructions: async () => ({ text }) });
+  const state = assertMalformed(f, result, text, 'design-review');
+  assert.equal(state.artifacts['design-review'], undefined);
+  assert.equal(state.stages['design-review'].evidence.some(p => JSON.parse(readFileSync(p.path, 'utf8')).kind === 'review'), false);
+});
+
+it('repair A fix 1 malformed final separate task-review callback is captured after real tests and never redispatched', async () => {
+  const f = fixture(false, true, true);
+  await advance(f, 'implementation');
+  const text = 'The task reviewer returned prose, not its required verdict/findings/report.';
+  let reviews = 0;
+  const result = await controller.runController(f.subject, {
+    executeInstructions: async i => ({ text: JSON.stringify(stageReturn(f, i)) }),
+    review: async (_i, request) => { assert.equal(request.scope, 'task'); reviews++; return { text }; },
+  }, f.code!.base);
+  const state = assertMalformed(f, result, text, 'implementation');
+  assert.ok(Object.keys(state.checkRuns ?? {}).length, 'the actual verification owner ran, not a fabricated test receipt');
+  const reconciled = await controller.reconcileController(f.subject);
+  assert.notEqual(reconciled.status, 'wait');
+  assert.equal(reviews, 1);
+  const capture = observed(f.root, 'Retry the exact malformed task-review failure.');
+  assert.equal(ok(cli(f.root, 'controller', 'respond', responseInput(f, state, 'implementation', result.capture, capture))).directive.kind, 'run-stage');
+});
+
+function nativePayload(f: ReturnType<typeof fixture>, p: any, text: string) {
+  return { sessionId: 'fix-1-session', timestamp: Date.now(), cwd: f.root, toolName: 'task',
+    toolArgs: { agent_type: 'general-purpose', prompt: `${p.captureMarker}\n${p.invocationMarker}\nRead the actual invocation.` },
+    toolResult: { resultType: 'success', textResultForLlm: text } };
+}
+it('repair A fix 1 native synchronous malformed final hook preserves the actual payload and reports a retryable failure', () => {
+  const f = fixture();
+  const p = controller.prepareController(f.subject, undefined, undefined, native);
+  const text = 'Actual final synchronous prose reply.';
+  const payload = nativePayload(f, p, text);
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
+    { cwd: REPO, env: process.env, encoding: 'utf8', input: JSON.stringify(payload) }));
+  assert.equal(hook.status, 0, hook.stderr);
+  const result = ok(cli(f.root, 'controller', 'reconcile', { subject: f.subject }));
+  assertMalformed(f, result, text, 'intake');
+  assert.deepEqual(JSON.parse(readFileSync(result.capture.path, 'utf8')).original.payload, payload);
+});
+
+it('repair A fix 1 a native start acknowledgement remains nonterminal and cannot authorize a malformed-result failure', () => {
+  const f = fixture(), p = controller.prepareController(f.subject, undefined, undefined, native);
+  const ack = JSON.stringify({ agent_id: 'controlled-background-start', status: 'running' });
+  assert.throws(() => controller.captureToolResult(nativePayload(f, p, ack)), /acknowledgement|terminal/i);
+  const state = loadWorkflow(resolveWork(f.work!.key)).snapshot;
+  assert.equal(state.stages.intake.state, 'running');
+  const dir = p.invocationFile.replace(/\\invocation\.json$/, '');
+  assert.equal(existsSync(join(dir, 'worker.return.json')), false);
 });
