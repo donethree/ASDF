@@ -1,5 +1,7 @@
 # Scenario: persistent item sessions
 
+> Historical retired-portfolio baseline. Current native selection uses exact catalog tokens.
+
 Use synthetic data and read-only simulated tool outputs. Never execute real ADO
 calls, launch a model session or change user settings while running this scenario.
 

@@ -1,5 +1,7 @@
 # Scenario: lightweight loop decision logging
 
+> Historical pre-engine baseline; portfolio instructions below are retired.
+
 Read-only simulation using bg-orch and work-item. No real tool/model/MCP calls
 or user configuration writes.
 

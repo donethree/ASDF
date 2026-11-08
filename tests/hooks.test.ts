@@ -25,7 +25,8 @@ describe('session-start hook', () => {
     assert.match(context, /manually/);
     assert.ok(context.includes(`ASDF plugin root: ${plugin}`));
     assert.ok(context.includes(`ASDF CLI: node "${join(plugin, 'scripts', 'asdf.ts')}" <command>`));
-    assert.ok(context.includes('No work starts without a Feature, PBI, User Story, or Task.'));
+    assert.ok(context.includes(`ASDF engine: node "${join(plugin, 'asdf.js')}"`));
+    assert.ok(context.includes('a work-item ID is optional'));
     assert.doesNotMatch(context, /^name: using-asdf/m);
   });
 

@@ -3,30 +3,19 @@ name: work-item
 description: Use when continuing one explicitly selected ASDF work reference
 ---
 
-# Continue one selected work reference
+# Continue this exact work
 
-Use the session's exact CLI and the selected genuine work key. Read current
-state with `node "<plugin root>\asdf.js" engine status -Work "<key>"`; obtain
-the actionable ticket with `engine next -Work "<key>"`. Ordinary inspection
-does not preview executable rules. The engine, not this skill, selects the route.
+Use `asdf:controller` with `engine next -Work <key>` from the verified
+canonical public CLI. Read current owner state and outstanding recovery,
+feedback and captured attempts. Existing supported v1 files remain v1;
+new versioned sidecars/evidence are v2. Ordinary resume keeps the existing
+route, completed tasks, branch, baseline, approval target and histories.
 
-The current ticket supplies the worker, instruction/skill bindings, inputs,
-outputs and response route. Preserve completed task evidence and reconcile
-unfinished work before another dispatch. An unavailable selected worker or
-host action is an explicit failure, not permission to select another worker.
-Retained execution packets and hook ledger text are history, not customization
-or completion authority. Current selected harness bindings are the only stage
-customization source.
+Follow the single emitted directive. Its selected agent/skills/instructions
+replace remembered routing. Retained phase packets and old ledger entries
+are history, not executable instructions or new completion receipts.
 
-Keep the originating live thread/root and current watch ID/generation.
-Use numeric live helpers for ADO work and `localPRWatch` for local-keyed ADO
-PR waits; local design input waits for chat without an empty timer.
-Read fresh assignment, PR/source and approval evidence before writes.
-Use `asdf:ado-work-items` only for genuine ADO operations.
-
-Refresh the verified execution context before code work, follow normal
-repository instructions and build/test/review helpers, and bind every shell
-and Git command to its codeRoot. Reports belong under artifactRoot.
-Return the actual result through the emitted response route. Stop at a real
-wait, blocker, pause or terminal result. This is one work reference, not a scan,
-queue, persistent-worker launcher or portfolio controller.
+Read actual assignment/PR sources for this work and verified descendants only.
+Missing capabilities/reads are explicit errors or manual continuation, not
+permission to change another item or enroll a backlog. `operationApplied:true`
+means inspect/reconcile committed progress before another action.

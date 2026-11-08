@@ -1,5 +1,7 @@
 # Scenario: feature-breakdown, creating a Feature's PBIs
 
+> Historical pre-engine baseline; current breakdown/child effects use typed authority.
+
 ## Setup
 
 - `bg-orch` pass, unattended. Org `contoso`, MCP server `ado-contoso`, project `Commerce`. `workItemTypes.parent` is `["Product Backlog Item", "User Story"]`, and the project's process has `Product Backlog Item`.

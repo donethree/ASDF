@@ -1,6 +1,9 @@
 # Builder check prompt
 
-Dispatch a fresh subagent with this prompt once the HLD has no open questions, before requesting approval. Fill in the domain (the repo's stack, for example "C# backend engineer on a large service") and the path to `hld.md`.
+The controller uses this domain check within the selected design-review station,
+with the current complete package and exact invocation. Return unresolved builder
+questions in that station's original JSON findings/report; this check does not
+start another stage or request approval.
 
 ```
 You are a talented [DOMAIN]. You've been handed a design document and asked to

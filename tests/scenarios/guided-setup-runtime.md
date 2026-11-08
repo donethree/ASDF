@@ -1,5 +1,7 @@
 # Scenario: required manual MCP setup and rooted runtime reads
 
+> Historical pre-engine baseline; setup remains offline/manual, portfolio routing retired.
+
 Read-only simulation; use no real ADO calls, user prompts, settings writes or
 model CLI launches. Apply intake, bg-orch and ado-work-items.
 

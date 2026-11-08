@@ -1,7 +1,7 @@
 { "name": "asdf",
-  "description": "ASDF (Automated Software Development Workflow): runs the HLD, plan, TDD, review, PR and merge cycle against Azure DevOps work items, with the steering automated.",
+  "description": "ASDF: one engine and four development profiles for ideas or owned ADO work, with selected workers, actual tests/review and local or ADO PR delivery.",
   "version": "0.2.1",
   "license": "MIT",
   "skills": "skills",
   "hooks": "hooks/hooks.json",
-  "postInstallMessage": "In a terminal, from the ASDF plugin directory, run node asdf.js --init. The numbered wizard configures local context, checkouts and dedicated remote ADO MCP entries at Save; it does not log in or contact Azure DevOps." }
+  "postInstallMessage": "Run the quoted ASDF setup command printed at session start manually in a terminal. Enter :local for offline local setup, or configure ADO destinations. Save writes reviewed local configuration only; it does not sign in or contact Azure DevOps." }

@@ -13,7 +13,7 @@ import { enginePath, requestLocation, readSnapshot } from './engineStore.ts';
 import { atomicJson } from './localState.ts';
 import { fingerprint, prepareIntakeEnrollment } from './engineEvidence.ts';
 import { newItem, newIntakeItem } from './itemStore.ts';
-import { resolveWork, createIntakeLocalWork } from './work.ts';
+import { resolveWork, createIntakeLocalWork, type WorkContext } from './work.ts';
 
 export interface Destination extends WatchSource { id: string; label: string }
 export interface Connection { id: string; org: string }
@@ -331,7 +331,8 @@ export function intakeProfile(input: unknown) {
   return { selection, policy: plan.policy };
 }
 
-export function executeLocalIntake(requestId: string): { workKey: string } {
+export type IntakeFactResolver = (work: WorkContext) => NonNullable<Selection['options']['facts']>;
+export function executeLocalIntake(requestId: string, factsForWork?: IntakeFactResolver): { workKey: string } {
   const location = requestLocation(requestId), s = readSnapshot(location);
   if (!s || s.plan.mode !== 'request' || s.plan.tracking !== 'local' || !s.plan.selection) fail('ASDF_INTAKE_REQUEST', 'open this explicit local request/profile');
   if (s.plan.resolvedWork) return { workKey: s.plan.resolvedWork };
@@ -342,7 +343,8 @@ export function executeLocalIntake(requestId: string): { workKey: string } {
   }
   const work = createIntakeLocalWork({ title: s.plan.title, profile: s.plan.selection.profile,
     delivery: s.plan.selection.options.delivery, ...(s.plan.workspacePath ? { workspacePath: s.plan.workspacePath } : {}) }, requestId);
-  invoke('open', enginePath(location, 'local-open.json'), { eventId: `local-open-${e.effectId}`, work: work.key, selection: s.plan.selection });
+  const selection = factsForWork ? { ...s.plan.selection, options: { ...s.plan.selection.options, facts: factsForWork(work) } } : s.plan.selection;
+  invoke('open', enginePath(location, 'local-open.json'), { eventId: `local-open-${e.effectId}`, work: work.key, selection });
   const path = enginePath(location, 'local-result.json');
   atomicJson(path, { schemaVersion: 2, kind: 'effect-observation', subject: s.subject, effectId: e.effectId,
     operation: e.operation, outcome: 'confirmed', returnedId: work.key, result: {},
@@ -355,7 +357,7 @@ export function executeLocalIntake(requestId: string): { workKey: string } {
 
 // Local enrollment is its own prepared effect, after all authorized provider
 // steps. If it was interrupted, reuse the exact returned ID, never the title.
-export function adoptIntake(requestId: string): { workKey: string } {
+export function adoptIntake(requestId: string, factsForWork?: IntakeFactResolver): { workKey: string } {
   const location = requestLocation(requestId), s = readSnapshot(location);
   if (!s || s.plan.mode !== 'request' || !s.plan.intake) fail('ASDF_INTAKE_REQUEST', 'open and confirm this exact intake request');
   if (s.plan.resolvedWork) return { workKey: s.plan.resolvedWork };
@@ -371,7 +373,8 @@ export function adoptIntake(requestId: string): { workKey: string } {
   else newIntakeItem(input, requestId);
   const work = resolveWork(`ado:${result.org}:${result.id}`);
   if (!intake.preexistingWork) {
-    invoke('open', enginePath(location, 'enrollment-open.json'), { eventId: `intake-open-${e.effectId}`, work: work.key, selection: s.plan.selection });
+    const selection = factsForWork && s.plan.selection ? { ...s.plan.selection, options: { ...s.plan.selection.options, facts: factsForWork(work) } } : s.plan.selection;
+    invoke('open', enginePath(location, 'enrollment-open.json'), { eventId: `intake-open-${e.effectId}`, work: work.key, selection });
   }
   const proof = enginePath(location, 'enrollment-result.json');
   atomicJson(proof, { schemaVersion: 2, kind: 'effect-observation', subject: s.subject, effectId: e.effectId, operation: e.operation,
@@ -387,6 +390,7 @@ function invoke(operation: string, path: string, input: unknown): void {
   const r = runEngine([operation, '-File', path]);
   if (r.exitCode) {
     const error = JSON.parse(r.output);
-    fail(error.error, error.message);
+    const subject = (input as any).subject ?? ((input as any).work ? { kind: 'work', key: (input as any).work } : undefined);
+    throw Object.assign(new AsdfError(error.error, error.message), error, ...(subject ? [{ ownerSubject: subject }] : []));
   }
 }

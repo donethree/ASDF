@@ -13,4 +13,9 @@ Reviews run: {reviewers}. Findings fixed: {fixed}. Declined: {declined, with rea
 ## Tests
 {test summary: command and result}
 
+## Checks and delivery
+{actual selected profile, required checks and visible advisory findings; local
+work omits fictitious work-item links and PR approval. Mention skipped stages
+only where they change the reviewer's judgement.}
+
 <sub>Opened by ASDF</sub>

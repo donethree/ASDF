@@ -95,6 +95,7 @@ function ownedImage(location: EngineLocation, path: string): boolean {
     || inside(enginePath(location, 'live-interactions'), path)
     || /^[0-9a-f]{64}\.json$/.test(basename(path)) && dirname(path) === enginePath(location, 'engine', 'rules')
     || path === enginePath(location, 'live-watch.json')
+    || location.work !== null && path === enginePath(location, 'session', 'host.json')
     || location.work?.ref.kind === 'local' && path === enginePath(location, 'session', 'live-watch.local.json')
     || path === enginePath(location, 'baseline.json')
     || path === enginePath(location, 'sdd', 'ledger.md')

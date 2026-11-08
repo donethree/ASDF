@@ -9,10 +9,13 @@ ASDF is a GitHub Copilot plugin with three kinds of parts:
 | Part | Where | Role |
 |---|---|---|
 | Skills | `skills/<name>/SKILL.md` | Judgment, and every Azure DevOps (ADO) read and write. The agent follows them. |
-| Scripts | [`scripts/asdf.ts`](scripts/asdf.ts) and `scripts/lib/*.ts` | Everything with one right answer: settings and workspaces, item state and stages, approval detection, atomic guards, the work queue, repo-skill discovery, the SDD folder and the guard rules. TypeScript that Node runs directly, with tests on Node's built-in test runner. |
-| Hooks | [`hooks/hooks.json`](hooks/hooks.json) | `sessionStart` loads ASDF's rules into every session. `preToolUse` blocks what ASDF must never do. |
+| Scripts | [`asdf.js`](asdf.js) and `scripts/lib/*.ts` | One deterministic engine chooses this selected work's route and admits authority. Its bounded controller invokes the selected host/provider adapter and returns real results. |
+| Hooks | [`hooks/hooks.json`](hooks/hooks.json) | Bootstrap and permissions, original user-prompt capture and actual task-result capture through postToolUse. |
 
-A step that needs judgment, or talks to ADO, belongs in a skill. A step with one right answer belongs in TypeScript behind the CLI: which stage comes next, whether a comment approves the HLD, which item to work on first. Skills never edit item state directly; they call the CLI.
+A step needing knowledge belongs in a selected worker. The engine alone chooses
+the next stage for an explicit subject and admits lifecycle/approval/evidence.
+The controller interprets human meaning, invokes real host tools and reports;
+skills never edit owner state or reconstruct a competing route.
 
 ```mermaid
 flowchart LR
@@ -111,13 +114,13 @@ All bindings record `execution: "not-executed"`.
 
 Manifest/instruction/capability/external paths are relative to their declared
 absolute root and checked physically, including links. Output paths are safe
-relative artifact paths; the future engine must enforce containment at actual
+relative artifact paths; the engine enforces containment at actual
 write time. Required inputs need a selected producer or a readable explicitly
 supplied external artifact. Optional and unresolved conditional inputs retain
 their distinct contracts. Plans pin definition/instruction hashes and resolved
 paths; changes to either change `graphHash`. The compiler never reads legacy
-phase customization. Existing conversational skills remain unchanged until the
-controller/worker integration is implemented.
+phase customization. Shipped skills execute one supplied station; controller
+entry points follow next/start/selected-worker/report/next.
 
 ### Provider-neutral work and local execution
 
@@ -130,7 +133,7 @@ checks; local records never enter `itemPath`, numeric child arrays or ADO RPCs.
 profile, current lifecycle, repository and independent delivery. Only ADO work
 has a genuine `legacyId`. Reads do not create sidecars or rewrite legacy records.
 `resolveWorkRepository(workspacePath)` resolves an explicitly registered
-repository without assigning it or creating a checkout, so the future engine
+repository without assigning it or creating a checkout, so the engine
 can bind a design-only local record using the same selection check as creation.
 
 Local identity resides in `<context>\local\<uuid>\work.json`. Record paths reject
@@ -337,7 +340,7 @@ effect. Canonical identity is connection + scheme + opaque provider ID; the
 wire token is preserved exactly, without case folding or alias inference.
 Missing/unverifiable identity makes create actions unavailable, not reads:
 ordinary browsing/navigation, owned existing selection/history and local work
-do not require this extra observation. Task 9 must genuinely observe the
+do not require this extra observation. The public provider bridge observes the
 authenticated current user and accepted assignment mapping through discovered
 capabilities; these record-kind names do not invent a live identity API.
 
@@ -347,8 +350,8 @@ request's durable UUID, without ADO or a synthetic parent. New enrollment carrie
 its exact `intakeRequestId`, making interrupted replay distinct from an existing
 legacy workflow. Existing work keeps its historical progress and profile.
 Selection uses the shared profile compiler and engine open/plan-revision owner;
-there is no second route/size classifier. Task 9 supplies discovered MCP/host
-invocation and the full controller/prose bridge; no provider client is present.
+there is no second route/size classifier. `controller.ts` and `providerBridge.ts`
+provide bounded public/host invocation and capture. No HTTP client is present.
 | [setupPrompt.ts](scripts/lib/setupPrompt.ts) | Line-oriented terminal IO, cancellation and concrete input examples. |
 | [setup.ts](scripts/lib/setup.ts) | Add/Edit/Remove collection loops, Add-another prompts and final review/save. |
 | [discovery.ts](scripts/lib/discovery.ts) | Escaped scoped discovery queries, independent assignment queries and paging validation. |
@@ -429,12 +432,58 @@ Old results are historical, not required to equal today's lifecycle stage.
 Original record versions/extensions survive terminal reconciliation. Keep
 authoring-work engine journals and immutable adopted-rule sources.
 
+### Shipped bounded controller
+
+| Surface | Owner |
+|---|---|
+| [`controller.ts`](scripts/lib/controller.ts) | Canonical `asdf.js controller` prepare/run/respond/reconcile, actual worker/reviewer return capture, scope history, current-key fact classification, native association/handoff and local PR manual continuation. |
+| [`providerBridge.ts`](scripts/lib/providerBridge.ts) | Invokes actual host-discovered MCP capabilities, retains original results, verifies scope and separately captured current-principal/wire assignment, exact create/link fields and ID-based reconciliation. No HTTP client or hardcoded server prefix. |
+| [`controller`](skills/controller/SKILL.md) | Positive next/start/selected-worker/report/next contract, stopping at real waits. |
+| [`stage-worker`](skills/stage-worker/SKILL.md) | Only declared stage outputs/indexes; domain claims are not human/check receipts. |
+| [`contract-requirements`](skills/contract-requirements/SKILL.md) | Affected boundaries, ownership and compatibility requirements. |
+| [`contract-design`](skills/contract-design/SKILL.md) | Exact contracts, compatibility and verification. |
+| [`nfr-requirements`](skills/nfr-requirements/SKILL.md) | Source-bound quality requirements and unknowns. |
+| [`nfr-design`](skills/nfr-design/SKILL.md) | Mechanisms and proof bound to current NFR IDs. |
+
+`ControllerHost` is a typed runtime adapter, supplied explicitly with
+`-Adapter <absolute module>` or directly to `runController`. The module exports
+default `{executeInstructions?,workers?,skills?,review?,effect?,provider?,
+session?,readPR?}`. Named host bindings invoke their exact map entry; readable
+instruction bindings execute their supplied texts. Missing capabilities fail
+explicitly. No module is installed, model client launched or permission widened.
+
+Native conversational execution uses `controller prepare` and the returned
+invocation file/capture marker, then the host's actual selected task. The
+postToolUse capture stores the exact returned text before any receipt creation.
+General-purpose workers need no subagentStop event. A structured stage return
+and exact review return are required; an unsupported host envelope remains an
+explicit unresolved capture, not an inferred success.
+
+| Hook | Source and result |
+|---|---|
+| [`user-prompt.ts`](hooks/user-prompt.ts) | Documented original userPromptSubmitted payload; observer-assigned message ID, never a fabricated native ID. Its output does not alter the user's prompt. |
+| [`tool-result.ts`](hooks/tool-result.ts) | Documented postToolUse `task` result with the exact selected invocation/lane marker. Retains original payload/result and supplies capture-path context. |
+| [`session-start.ts`](hooks/session-start.ts) | Retains actual sessionStart payload/native ID and supplies the canonical public CLI plus optional captured association source. |
+
+All captured decisions, host results, history envelopes and rule-authority
+sources remain in durable context-owned paths at close-out. Required tests run
+through `engine verify`; stage workers cannot supply human/reviewer receipts.
+Advisory findings stay visible in the next directive and review/delivery context.
+An existing provider `item.md` is retained byte-for-byte under
+`evidence/history` before a new scope producer can write acceptance sections.
+No automatic heading rewrite is used.
+
+An applied mutation followed by failed derived refresh returns the original
+`operationApplied:true`/committed result plus actual owner status readback.
+Reconcile reads the current owner/journal and stored results before another
+dispatch. Captured results/checks/reports are reused, not rerun on lost status.
+
 ### Entry points
 
 | You run | Skill | What happens |
 |---|---|---|
 | `node asdf.js --init` in a terminal | [Manual wizard](scripts/lib/setup.ts) | Local-only context/config/MCP preparation with examples and repeated individual entries. |
-| "work on PBI 12345" | [`intake`](skills/intake/SKILL.md) | Gets the work item, creates its folder, and routes it. A PBI or User Story gets a size check first, and a large one can become a Feature. |
+| Idea, explicit local request or owned item | [`intake`](skills/intake/SKILL.md) | Open/continue the exact engine subject with its selected profile; no size/route patch or invented ID. |
 | "work on Feature 4120" | [`intake`](skills/intake/SKILL.md), then [`feature-breakdown`](skills/feature-breakdown/SKILL.md) | Breaks the Feature into PBIs, each with its own HLD and PR. |
 | `/asdf:sessions` or `node asdf.js --sessions` | [`sessions`](skills/sessions/SKILL.md) | Select an exact recorded native target, or report truthful unsupported-host fallback. |
 | "let's go through the open questions for 12345" | [`brainstorming`](skills/brainstorming/SKILL.md) | Answers a question round in a live session. |
@@ -455,7 +504,8 @@ Every tracked work item has a folder in the asdf-context, and its `state.json` h
 - **Signals.** The selected work's controller captures actual ADO observations and submits `signals`; the shared typed owner admits their identities and pure transition rules.
 - **Skills.** Actual source-bound stage results enter the engine's shared transition owner, never a generic authority patch.
 
-The main path:
+The following is the **legacy tracked full-design PR lifecycle projection**,
+not an independent router or the Express/local stage matrix:
 
 ```mermaid
 stateDiagram-v2
@@ -589,7 +639,7 @@ rules; current admission still requires actual source-bound provider evidence.
 
 No portfolio pass, queue or new persistent-worker allocator is exposed.
 Historical allocation/phase records are retained, not replayed or migrated.
-The engine selects one work's stage; Task 9's host controller performs bounded
+The engine selects one work's stage; the shipped host controller performs bounded
 actions and reports their real results.
 
 ### Work items and comments in ADO
@@ -662,21 +712,21 @@ A skill is invoked as `asdf:<name>`, where `<name>` is its folder. Its frontmatt
 | Skill | Role | Origin |
 |---|---|---|
 | [`using-asdf`](skills/using-asdf/SKILL.md) | The bootstrap: ASDF's rules, and which skill to use when. Injected into every session. | Adapted (from `using-superpowers`) |
-| [`intake`](skills/intake/SKILL.md) | The entry point for session work: finds the work item, creates its folder, routes it. Owns Task routing: small, or complex with or without a parent. | ASDF |
+| [`intake`](skills/intake/SKILL.md) | Engine request/work entry and bounded scoped-request producer. Profile eligibility and provider preview are explicit facts/effects. | ASDF |
 | [`sessions`](skills/sessions/SKILL.md) | Read-only table of recorded sessions, Feature/PBI associations, stages and current work/status. | ASDF |
 | [`ado-work-items`](skills/ado-work-items/SKILL.md) | Every ADO convention: MCP tools, the WIQL, states by category, task titles and tags, comments, the signals recipe. [`templates.md`](skills/ado-work-items/templates.md) holds every comment. | ASDF |
-| [`brainstorming`](skills/brainstorming/SKILL.md) | The HLD. Does the deep dive into the code, drafts the HLD, asks question rounds, records decisions with provenance, runs the [builder check](skills/brainstorming/builder-check-prompt.md) and the [code check](skills/brainstorming/code-check-prompt.md), and requests approval. | Adapted |
-| [`feature-breakdown`](skills/feature-breakdown/SKILL.md) | Breaks a Feature into PBIs: its requirements, and the PBIs in order, with question rounds and approval on a Breakdown task and a [breakdown check](skills/feature-breakdown/breakdown-check-prompt.md). Creates the PBIs, and closes the Feature once they're finished. Also makes a large PBI into a Feature. | ASDF |
-| [`writing-plans`](skills/writing-plans/SKILL.md) | After approval: `plan.md`, planning decisions (`P<n>`) and the implementation tasks. | Adapted |
+| [`brainstorming`](skills/brainstorming/SKILL.md) | Only selected investigation, requirements or synthesis outputs. [Builder](skills/brainstorming/builder-check-prompt.md)/[code](skills/brainstorming/code-check-prompt.md) checks belong to selected design review. | Adapted |
+| [`feature-breakdown`](skills/feature-breakdown/SKILL.md) | Bounded container breakdown, child profiles/constraints and its [domain check](skills/feature-breakdown/breakdown-check-prompt.md); the engine owns approval/child effects/close-out. | ASDF |
+| [`writing-plans`](skills/writing-plans/SKILL.md) | Selected automatic planning after applicable approval: scoped tasks, plan/index and durable P-decisions. | Adapted |
 | [`using-git-worktrees`](skills/using-git-worktrees/SKILL.md) | The item's checkout: the repo README's procedure or an adopted existing branch (recorded with `checkout-record`), else a short linked worktree. Records the baseline once per checkout; red is known failures. | Adapted |
-| [`subagent-driven-development`](skills/subagent-driven-development/SKILL.md) | Implements the plan: a fresh implementer subagent per task and a review after each. Uses the [implementer](skills/subagent-driven-development/implementer-prompt.md), [task reviewer](skills/subagent-driven-development/task-reviewer-prompt.md) and [re-review](skills/subagent-driven-development/re-review-prompt.md) prompts. | Adapted |
-| [`executing-plans`](skills/executing-plans/SKILL.md) | The same, inline, when subagents can't be dispatched. | Adapted |
+| [`subagent-driven-development`](skills/subagent-driven-development/SKILL.md) | Controller-selected bounded [implementers](skills/subagent-driven-development/implementer-prompt.md), [task reviewers](skills/subagent-driven-development/task-reviewer-prompt.md) and [repair reviewers](skills/subagent-driven-development/re-review-prompt.md); no second workflow loop. | Adapted |
+| [`executing-plans`](skills/executing-plans/SKILL.md) | One selected implementation stage, full plan or eligible no-HLD scope, with actual tests/review. | Adapted |
 | [`test-driven-development`](skills/test-driven-development/SKILL.md) | Every code change starts with a failing test. | Copied |
 | [`systematic-debugging`](skills/systematic-debugging/SKILL.md) | Root cause before any fix. Includes [`find-polluter.ts`](skills/systematic-debugging/find-polluter.ts), a TypeScript port of the upstream script. | Copied |
 | [`verification-before-completion`](skills/verification-before-completion/SKILL.md) | Evidence before any claim that something is done. | Copied |
-| [`requesting-code-review`](skills/requesting-code-review/SKILL.md) | The Review task. Runs the ASDF reviewer ([`code-reviewer.md`](skills/requesting-code-review/code-reviewer.md)) and every review skill the repo provides, then fixes or declines each finding. | Adapted |
+| [`requesting-code-review`](skills/requesting-code-review/SKILL.md) | Selected design/whole-change review, using the [reviewer contract](skills/requesting-code-review/code-reviewer.md) and repository helpers. Returns original scoped findings, not a human receipt. | Adapted |
 | [`receiving-code-review`](skills/receiving-code-review/SKILL.md) | PR feedback: fixes or answers each human thread, failed build and merge conflict. | Adapted |
-| [`finishing-a-development-branch`](skills/finishing-a-development-branch/SKILL.md) | Three modes, chosen by stage: open the PR; merge through auto-complete; close out (tasks, as-built notes, memory index, cleanup). | Adapted |
+| [`finishing-a-development-branch`](skills/finishing-a-development-branch/SKILL.md) | Only the selected delivery/merge/close-out station; local branch and durable evidence are retained. | Adapted |
 | [`dispatching-parallel-agents`](skills/dispatching-parallel-agents/SKILL.md) | Runs independent investigations in parallel. | Copied |
 | [`writing-skills`](skills/writing-skills/SKILL.md) | How to change ASDF's own skills, test first. | Copied |
 
@@ -863,8 +913,8 @@ The memory path encodes lowercase org, project and repo independently, with safe
 |---|---|
 | `schemaVersion`, `id`, `org`, `project`, `kind`, `type`, `title`, `slug` | Which work item this is, set by `item-new`. `kind` is `parent`, `task` or `feature`. |
 | `stage`, `resumeStage`, `lastReason` | The stage, the stage that `blocked` and `paused` return to, and why the item last moved. |
-| `route` | `small` or `full`, for a Task. |
-| `size` | For a PBI or User Story: `one` once its size check found it fits one PR, or you chose to keep it whole; `phase` when it's one of a Feature's PBIs. Empty until checked. |
+| `route` | Historical `small` or `full` routing, preserved on ordinary legacy resume. New work uses its explicit compiled profile/variant. |
+| `size` | Historical `one`/`phase` metadata, preserved without migration. New classification never writes it. |
 | `ado` | `parentId`, `hldId` (the design task: an HLD task, or a Feature's Breakdown task), `hldOwned`, `reviewId`, `implIds`, `prId`, and for a Feature `pbis`: each of its PBIs as `{id, waitsFor}`. |
 | `repo` | The repo's `name`, `org` and `project`, and `clonePath`, the workspace holding it (all set by `item-repo`); `worktreePath` (the active code checkout); and `branch` (`user/<userName>/<id>-<slug>`, set by `item-new`; none for a Feature). Optional checkoutMode is `worktree` or `source` (codeRoot is the configured checkout); `checkoutRecord` holds the reason, time and HEAD when `checkout-record` adopted a README-made or existing checkout; source fallback adds sourceFallback reason, remote base/ref, previous branch/HEAD and detached worktree path. `branch` may be any branch under `user/<userName>/` once recorded. |
 | `hld` | `version`, signal cutoffs (`roundPostedAt`, `approvalRequestedAt`, `closedAt`), `approvedBy`, `approvedAt`, observed `designDriver`, and optional `pendingFeedback` with target, provenance, recording, consumption and delegation timestamps. |

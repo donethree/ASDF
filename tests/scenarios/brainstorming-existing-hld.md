@@ -1,5 +1,7 @@
 # Scenario: brainstorming, a PBI that already has someone else's design task
 
+> Historical pre-engine baseline. Its old authority patches are no longer valid.
+
 ## Setup
 
 - `bg-orch` pass, unattended. PBI 600 "Bulk delete" (kind parent) is in stage `new`. It's assigned to you and In Progress. Its `ado.hldId` is empty.

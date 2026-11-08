@@ -145,10 +145,12 @@ export function parseDisplayPatch(value: unknown): Record<string, string> {
   return value as Record<string, string>;
 }
 export function parseCapturedUser(value: unknown): Record<string, any> {
-  const v = record(value, ['kind', 'sessionId', 'messageId', 'role', 'text', 'observedAt'], 'human source');
+  const v = record(value, ['kind', 'sessionId', 'messageId', 'role', 'text', 'observedAt', 'messageIdSource', 'capture'], 'human source');
   if (v.kind !== 'host-message' || v.role !== 'user') fail('ASDF_ENGINE_HUMAN_SOURCE', 'use the original captured user message');
   string(v.sessionId, 'session ID'); string(v.messageId, 'message ID'); bodyText(v.text, 'original user message');
   if (!Number.isFinite(Date.parse(v.observedAt))) fail('ASDF_ENGINE_HUMAN_SOURCE', 'source observation time is required');
+  if (v.messageIdSource !== undefined && !['native', 'observer'].includes(v.messageIdSource)) invalid('unknown message identity provenance');
+  if (v.capture !== undefined) parseProof(v.capture);
   return v;
 }
 export function string(value: unknown, label: string): string {

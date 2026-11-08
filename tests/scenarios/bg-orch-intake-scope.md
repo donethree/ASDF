@@ -1,5 +1,7 @@
 # Scenario: intake-scoped background orchestration
 
+> Historical retired-portfolio baseline, not executable current guidance.
+
 Read-only simulation. Do not execute real ADO, CLI or model calls or change
 settings. Apply bg-orch, ado-work-items, intake, work-item and using-asdf.
 

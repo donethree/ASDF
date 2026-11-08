@@ -1,6 +1,8 @@
 # Code check prompt
 
-Dispatch a fresh subagent with this prompt at the same time as the builder check, once per HLD version, before requesting approval. Fill in:
+Use within the controller's selected design-review invocation, not a separate
+router or approval round. Return actual findings in its original JSON result.
+The supplied source index names:
 
 - the domain (the repo's stack, for example "C# backend engineer on a large service");
 - the item's workspace, and the other configured workspaces;

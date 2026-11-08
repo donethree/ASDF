@@ -3,9 +3,9 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
 import { canonical, hashContent } from './harness.ts';
-import { inside, physical, atomicJson, stat } from './localState.ts';
+import { inside, physical, atomicJson, stat, uuid } from './localState.ts';
 import { workArtifactPath, resolveWork, resolveWorkRepository, internalWorkStore, type WorkContext } from './work.ts';
-import { workCodePath, workExecutionContext, requireBaseline, type WorkExecutionContext } from './execution.ts';
+import { workCodePath, workExecutionContext, requireBaseline, verifyWorkRepository, type WorkExecutionContext } from './execution.ts';
 import { planTaskNumbers, runVerificationCommand } from './sdd.ts';
 import { getItem, itemPath } from './itemStore.ts';
 import { assertDesignCanAdvance, designRevisionBlocks } from './approval.ts';
@@ -76,9 +76,9 @@ function source(value: unknown, role: 'user' | 'reviewer' | 'process' | 'provide
   string(v.runId, 'actual run ID'); parseProof(v.capture); return v;
 }
 function runCapture(location: EngineLocation, captured: Record<string, any>, ticket: ActionTicket, scope: string,
-  head: string, base: string, outputs: FileProof[], result: Record<string, unknown>, taskNumber?: number): void {
+  head: string | null, base: string | null, outputs: FileProof[], result: Record<string, unknown>, taskNumber?: number): void {
   const v = record(proofValue(location, parseProof(captured.capture)), ['schemaVersion', 'kind', 'subject', 'stageId', 'attemptId',
-    'actionId', 'runId', 'role', 'status', 'observedAt', 'scope', 'inputs', 'outputs', 'head', 'base', 'taskNumber', 'finalMessage'], 'captured host result');
+    'actionId', 'runId', 'role', 'status', 'observedAt', 'scope', 'inputs', 'outputs', 'head', 'base', 'taskNumber', 'finalMessage', 'provenance'], 'captured host result');
   if (v.schemaVersion !== 2 || v.kind !== 'host-observation' || !sameValue(v.subject, ticket.subject)
     || v.stageId !== ticket.stageId || v.attemptId !== ticket.attemptId || v.actionId !== ticket.actionId
     || v.runId !== captured.runId || v.role !== 'reviewer' || v.status !== 'completed' || v.observedAt !== captured.observedAt
@@ -90,6 +90,14 @@ function runCapture(location: EngineLocation, captured: Record<string, any>, tic
   try { original = JSON.parse(message.text); } catch { fail('ASDF_ENGINE_REVIEW_SOURCE', 'captured reviewer result must use its actual structured return contract'); }
   record(original, Object.keys(result), 'original reviewer result');
   if (!sameValue(original, result)) fail('ASDF_ENGINE_REVIEW_SOURCE', 'the receipt is not the actual captured reviewer/check result');
+  if (v.provenance) {
+    const p = record(v.provenance, ['route', 'runId', 'messageId', 'original'], 'returned result provenance');
+    if (p.route !== 'returned-tool-result' || !['native', 'observer'].includes(p.runId) || !['native', 'observer'].includes(p.messageId)) fail('ASDF_ENGINE_REVIEW_SOURCE', 'unknown result capture route');
+    const observed = proofValue(location, parseProof(p.original)) as any;
+    if (observed.kind !== 'controller-host-return' || observed.result?.text !== message.text
+      || (observed.result.nativeRunId ?? observed.observerId) !== v.runId
+      || (observed.result.nativeMessageId ?? observed.observerId) !== message.id) fail('ASDF_ENGINE_REVIEW_SOURCE', 'result differs from original returned-tool capture');
+  }
 }
 export function verifyFacts(location: EngineLocation, snapshot: WorkflowSnapshot): void {
   if (snapshot.plan.mode !== 'profile') return;
@@ -142,12 +150,28 @@ function verifyPublishedDesign(location: EngineLocation): void {
   if (![1, 2].includes(manifest.schemaVersion) || manifest.kind !== 'design-manifest' || !sameValue(manifest.subject, location.subject)
     || manifest.version !== hld.version) fail('ASDF_ENGINE_PUBLICATION', 'the actual published manifest no longer matches this design version');
 }
-function currentRange(context: WorkExecutionContext, head: unknown, base: unknown): void {
+function currentRange(context: Pick<WorkExecutionContext, 'head' | 'codeRoot'>, head: unknown, base: unknown): void {
   if (head !== context.head || typeof base !== 'string' || !/^[0-9a-f]{40,64}$/.test(base)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'receipt must bind the current checkout HEAD and exact range');
   // workCodePath reuses the repository/path owner; Git ancestry is checked
   // through taskDone at execution and again here for both provider modes.
   const r = spawnSync('git', ['-C', context.codeRoot, 'merge-base', '--is-ancestor', base, context.head], { encoding: 'utf8' });
   if (r.status !== 0) fail('ASDF_ENGINE_EVIDENCE_STALE', 'receipt base is not an ancestor of the current checkout HEAD');
+}
+export function designReviewContext(work: WorkContext, location?: EngineLocation): { head: string | null; codeRoot: string | null } {
+  if (!work.repository) return { head: null, codeRoot: null };
+  const actual = resolveWorkRepository(work.repository.workspacePath);
+  if (!sameValue(actual.identity, work.repository.identity) || actual.workspacePhysicalPath !== work.repository.workspacePhysicalPath) fail('ASDF_ENGINE_SOURCE', 'registered design source identity changed');
+  const root = actual.workspacePath, head = git(root, ['rev-parse', '--verify', 'HEAD']).out.trim();
+  if (!/^[0-9a-f]{40,64}$/.test(head)) fail('ASDF_ENGINE_SOURCE', 'actual registered design source commit is unavailable');
+  if (location) {
+    const directory = resolve(root, git(root, ['rev-parse', '--git-dir']).out.trim());
+    const common = resolve(root, git(root, ['rev-parse', '--git-common-dir']).out.trim());
+    const ref = git(root, ['symbolic-ref', '--quiet', 'HEAD']).out.trim();
+    for (const path of [join(directory, 'HEAD'), join(common, 'config'), join(common, 'packed-refs'), ...(ref ? [join(common, ref)] : [])]) {
+      if (stat(path)) captureGitMetadata(location, path);
+    }
+  }
+  return { head, codeRoot: root };
 }
 function reviewReceipt(location: EngineLocation, proof: FileProof, ticket: ActionTicket, scope: string, outputs: FileProof[]): void {
   const v = record(proofValue(location, proof), ['schemaVersion', 'kind', 'subject', 'stageId', 'attemptId', 'actionId', 'scope',
@@ -159,7 +183,11 @@ function reviewReceipt(location: EngineLocation, proof: FileProof, ticket: Actio
   const captured = source(v.source, 'reviewer');
   const reportPath = verifyProof(location, parseProof(v.report));
   if (scope === 'task' && (!Number.isSafeInteger(v.taskNumber) || v.taskNumber <= 0)) fail('ASDF_ENGINE_TASK_REQUIRED', 'task review must name its actual task number');
-  currentRange(verifyExecution(location.work!, scope !== 'design'), v.head, v.base);
+  if (scope === 'design') {
+    const source = designReviewContext(location.work!, location);
+    if (source.codeRoot && source.head) currentRange({ codeRoot: source.codeRoot, head: source.head }, v.head, v.base);
+    else if (v.head !== null || v.base !== null) fail('ASDF_ENGINE_REVIEW_SOURCE', 'artifact-only design review must not fabricate Git identity');
+  } else currentRange(verifyExecution(location.work!), v.head, v.base);
   runCapture(location, captured, ticket, scope, v.head, v.base, outputs,
     { verdict: v.verdict, findings: v.findings, report: readFileSync(reportPath, 'utf8') }, v.taskNumber);
 }
@@ -330,7 +358,13 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       verifyProof(location, snapshot.children.source);
     }
     if (!container && !externallyCompleted && event.kind === 'start' && ['checkout', 'implementation', 'verification', 'self-review', 'delivery', 'close-out', 'merge', 'pr-review'].includes(event.stageId)) {
-      verifyExecution(work, event.stageId !== 'checkout'); verifyFacts(location, snapshot);
+      if (event.stageId === 'checkout' && !work.repository?.checkout) {
+        if (!work.repository) fail('ASDF_ENGINE_REPOSITORY', 'select the actual registered repository before checkout');
+        verifyWorkRepository(work.repository, work.repository.workspacePath, work.repository.workspacePhysicalPath);
+        const common = resolve(work.repository.workspacePath, git(work.repository.workspacePath, ['rev-parse', '--git-common-dir']).out.trim());
+        captureGitMetadata(location, join(common, 'config'));
+      } else verifyExecution(work, event.stageId !== 'checkout');
+      verifyFacts(location, snapshot);
       if (event.stageId !== 'checkout') governing(work, snapshot, location);
       if (['delivery', 'close-out', 'merge', 'pr-review'].includes(event.stageId)) {
         verifyCompletedEvidence(location, snapshot, 'verification'); verifyCompletedEvidence(location, snapshot, 'self-review');
@@ -646,6 +680,24 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
   } else if (event.kind === 'observation') {
     const raw = proofValue(location, event.source) as Record<string, unknown>;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('ASDF_ENGINE_OBSERVATION', 'observation source must be a validated record');
+    if (raw.kind === 'host-session-observation') {
+      const h = record(raw, ['schemaVersion', 'kind', 'subject', 'nativeSessionId', 'threadId', 'capture'], 'native session association');
+      if (!work || h.schemaVersion !== 2 || !sameValue(h.subject, snapshot.subject) || !uuid(h.nativeSessionId)
+        || !(h.threadId === null || uuid(h.threadId))) fail('ASDF_SESSION_MAPPING_INVALID', 'bind an actual canonical work and separately observed native identity');
+      const capture = proofValue(location, parseProof(h.capture)) as any, payload = capture.payload;
+      if (capture.schemaVersion !== 2 || capture.kind !== 'host-session-start' || capture.nativeSessionId !== h.nativeSessionId
+        || (payload?.sessionId ?? payload?.session_id) !== h.nativeSessionId || !['startup', 'resume', 'new'].includes(payload?.source)
+        || !payload?.cwd || !Number.isFinite(Date.parse(capture.observedAt))) fail('ASDF_SESSION_MAPPING_INVALID', 'association differs from the original captured sessionStart');
+      admitted.sourceIdentity = `native-session:${capture.observerId}`; admitted.sourceHash = event.source.sha256;
+      admitted.records = [{ path: workArtifactPath(work, 'session', 'host.json'), value: {
+        schemaVersion: 2, kind: 'host-session', backend: 'copilot-cli', workKey: work.key,
+        nativeSessionId: h.nativeSessionId, threadId: h.threadId,
+        source: { kind: 'sessionStart', sessionId: h.nativeSessionId, source: payload.source,
+          cwd: payload.cwd, timestamp: capture.observedAt, capture: h.capture },
+      } }];
+      admitted.legacyProjection = { stage: work.lifecycle.stage };
+      return admitted;
+    }
     if (raw.kind === 'host-observation') {
       const h = record(raw, ['schemaVersion', 'kind', 'subject', 'stageId', 'attemptId', 'actionId', 'runId', 'role', 'status',
         'observedAt', 'scope', 'inputs', 'outputs', 'head', 'base', 'taskNumber', 'finalMessage'], 'host observation');

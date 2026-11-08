@@ -1,0 +1,206 @@
+// MCP is supplied by the current host, not an HTTP client or a saved server
+// prefix. Every call retains its original return before normalization.
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicJson } from './localState.ts';
+import { fingerprint, verifyProof } from './engineEvidence.ts';
+import { requestLocation, enginePath, readSnapshot } from './engineStore.ts';
+import { runEngine } from './engine.ts';
+import { browseRequest, browsePage, parseProcess, type Connection, type CurrentUser, type ProcessObservation } from './backlogIntake.ts';
+import { canonical, hashContent } from './harness.ts';
+import { fail, AsdfError } from './util.ts';
+import { record, parseProof, type FileProof } from './engineTypes.ts';
+import type { WatchSource } from './watchScopes.ts';
+import type { Invocation } from './controller.ts';
+
+export interface McpCapability {
+  id: string; connectionId: string;
+  operation: 'process' | 'page' | 'items' | 'current-user' | 'create-ado-work' | 'link-ado-parent' | 'read-effect' | 'create-pr' | 'merge-pr';
+  parameters: Partial<Record<'org' | 'project' | 'type' | 'fields' | 'id' | 'parentId' | 'relation' | 'level' | 'cursor' | 'breadcrumb', string>>;
+  fixed: Record<string, unknown>;
+  fields?: string[]; fieldFormat?: 'object' | 'name-value-array'; assignmentFormats?: CurrentUser['assignment']['format'][];
+  parent?: boolean; relation?: string;
+}
+export interface McpCall {
+  connection: Connection; scope: WatchSource; observedAt: string; nativeCallId?: string; result: unknown;
+}
+export interface McpRuntime {
+  discover(): Promise<McpCapability[]>;
+  call(capability: McpCapability, arguments_: Record<string, unknown>, artifactRoot: string): Promise<McpCall>;
+  normalize(capability: McpCapability, call: McpCall): unknown;
+}
+function select(capabilities: McpCapability[], operation: McpCapability['operation'], id?: unknown) {
+  const found = capabilities.filter(c => c.operation === operation && (id === undefined || c.id === id));
+  if (found.length !== 1) fail('ASDF_PROVIDER_CAPABILITY', `one actual ${operation} binding is required; discovered ${found.length}`);
+  return found[0];
+}
+function argumentsFor(c: McpCapability, values: Record<string, unknown>) {
+  const args = { ...c.fixed };
+  for (const [key, value] of Object.entries(values)) {
+    if (value === null || value === undefined || Array.isArray(value) && value.length === 0) continue;
+    const argument = c.parameters[key as keyof McpCapability['parameters']];
+    if (key === 'org' && !argument) continue;
+    if (!argument) fail('ASDF_PROVIDER_CAPABILITY', `${c.id} has no supported argument for ${key}`);
+    if (key === 'fields' && !['object', 'name-value-array'].includes(c.fieldFormat ?? '')) fail('ASDF_PROVIDER_CAPABILITY', 'actual fields wire format is required');
+    if (Object.hasOwn(args, argument)) fail('ASDF_PROVIDER_CAPABILITY', `conflicting actual argument ${argument}`);
+    args[argument] = key === 'fields' && c.fieldFormat === 'name-value-array'
+      ? Object.entries(value as Record<string, unknown>).map(([name, value]) => ({ name, value })) : value;
+  }
+  return args;
+}
+async function call(runtime: McpRuntime, root: string, capability: McpCapability, values: Record<string, unknown>, scope: WatchSource) {
+  const args = argumentsFor(capability, values), returned = await runtime.call(capability, args, root);
+  const observerId = randomUUID(), id = returned.nativeCallId ?? observerId;
+  const path = join(root, `mcp-${observerId}.json`);
+  atomicJson(path, { schemaVersion: 2, kind: 'mcp-call-capture', observerId, callId: id,
+    callIdSource: returned.nativeCallId ? 'native' : 'observer', capability, arguments: args, original: returned });
+  const selectedScope = { org: scope.org, project: scope.project, scope: scope.scope };
+  if (canonical(returned.scope) !== canonical(selectedScope) || returned.connection.org !== scope.org
+    || returned.connection.id !== capability.connectionId || !Number.isFinite(Date.parse(returned.observedAt))) {
+    throw Object.assign(new AsdfError('ASDF_PROVIDER_SCOPE', 'actual call connection/scope differs from its transport and selected destination'),
+      { returnedId: (returned.result as any)?.id ?? (returned.result as any)?.returnedId, original: fingerprint(path) });
+  }
+  try { return { value: runtime.normalize(capability, returned), original: fingerprint(path), id, returned }; }
+  catch (error) {
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { original: fingerprint(path),
+      returnedId: (returned.result as any)?.id ?? (returned.result as any)?.returnedId });
+  }
+}
+function save(root: string, name: string, value: unknown) {
+  const path = join(root, `${name}-${randomUUID()}.json`);
+  atomicJson(path, value); return fingerprint(path);
+}
+export async function intakeBridge(input: unknown, runtime: McpRuntime): Promise<any> {
+  const v = record(input, ['requestId', 'operation', 'scope', 'levelId', 'breadcrumb', 'cursor', 'draft', 'existing'], 'public intake operation');
+  if (!['browse', 'preview'].includes(v.operation)) fail('ASDF_PROVIDER_CAPABILITY', 'choose browse or preview');
+  const l = requestLocation(v.requestId), snapshot = readSnapshot(l);
+  if (!snapshot || snapshot.plan.mode !== 'request') fail('ASDF_INTAKE_REQUEST', 'open one bounded request first');
+  const capabilities = await runtime.discover();
+  const processCall = await call(runtime, l.root, select(capabilities, 'process'), { org: v.scope.org, project: v.scope.project }, v.scope);
+  const bound = capabilities.filter(c => c.connectionId === processCall.returned.connection.id);
+  const raw = record(processCall.value, ['revision', 'complete', 'levels', 'types', 'areas', 'iterations'], 'actual process result');
+  const creates = bound.filter(c => c.operation === 'create-ado-work'), links = bound.filter(c => c.operation === 'link-ado-parent');
+  const create = creates.length === 1 ? creates[0] : undefined, link = links.length === 1 ? links[0] : undefined;
+  const process: ProcessObservation = parseProcess({ schemaVersion: 2, runtimeCapability: 'asdf-backlog-v2',
+    kind: 'backlog-process', observationId: randomUUID(), ...raw, connection: processCall.returned.connection, scope: processCall.returned.scope,
+    observedAt: processCall.returned.observedAt, source: { kind: 'mcp-result', callId: processCall.id },
+    capabilities: { ...(create ? { create: { id: create.id, fields: create.fields ?? [], parent: create.parent === true } } : {}),
+      ...(link ? { linkParent: { id: link.id, relation: link.relation } } : {}) } });
+  const processProof = save(l.root, 'process', process);
+  if (v.operation === 'browse') {
+    const request = browseRequest(process, v.levelId, v.breadcrumb ?? [], v.cursor ?? null);
+    const page = await call(runtime, l.root, select(bound, 'page'), { org: v.scope.org, project: v.scope.project, level: v.levelId,
+      cursor: request.cursor, breadcrumb: request.breadcrumb }, v.scope);
+    return browsePage(process, request, { schemaVersion: 2, runtimeCapability: 'asdf-backlog-v2', kind: 'backlog-page',
+      observationId: randomUUID(), request, connection: page.returned.connection, observedAt: page.returned.observedAt,
+      source: { kind: 'mcp-result', callId: page.id }, ...(page.value as object) });
+  }
+  let identity: FileProof | undefined, items: FileProof | undefined;
+  if (!v.existing) {
+    const identityCall = await call(runtime, l.root, select(bound, 'current-user'), { org: v.scope.org }, v.scope);
+    const currentUser = identityCall.value as CurrentUser;
+    if (!create?.assignmentFormats?.includes(currentUser.assignment?.format)) fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'the actual create capability has no supported exact current-principal assignment mapping');
+    const capture = save(l.root, 'current-user-capture', { schemaVersion: 2, kind: 'mcp-current-user-result', operation: 'current-user',
+      connection: identityCall.returned.connection, callId: identityCall.id, observedAt: identityCall.returned.observedAt, complete: true, currentUser });
+    identity = save(l.root, 'current-user', { schemaVersion: 2, runtimeCapability: 'asdf-backlog-v2', kind: 'backlog-current-user',
+      observationId: randomUUID(), connection: identityCall.returned.connection, scope: identityCall.returned.scope,
+      processId: process.observationId, processRevision: process.revision, observedAt: identityCall.returned.observedAt,
+      complete: true, currentUser, source: { kind: 'mcp-result', operation: 'current-user', callId: identityCall.id, capture } });
+    save(l.root, 'identity-normalization', { schemaVersion: 2, kind: 'mcp-normalization', original: identityCall.original, observation: identity, capture });
+  }
+  const selectedId = v.existing?.id ?? v.draft?.parent?.id;
+  let draft = v.draft;
+  if (selectedId) {
+    const read = await call(runtime, l.root, select(bound, 'items'), { org: v.scope.org, project: v.scope.project, id: selectedId }, v.scope);
+    const actual = read.value as { complete: boolean; items: { id: number }[] };
+    items = save(l.root, 'items', { schemaVersion: 2, runtimeCapability: 'asdf-backlog-v2', kind: 'backlog-items',
+      observationId: randomUUID(), connection: read.returned.connection, scope: read.returned.scope,
+      observedAt: read.returned.observedAt, source: { kind: 'mcp-result', callId: read.id }, ...actual });
+    const item = actual.items.find(i => i.id === selectedId);
+    if (!item) fail('ASDF_INTAKE_STALE', 'the actual selected item is absent');
+    draft = v.existing ? { existing: item } : { ...v.draft, parent: item };
+  }
+  const source = save(l.root, 'preview', { schemaVersion: 2, kind: 'intake-preview', subject: snapshot.subject, process: processProof,
+    ...(items ? { items } : {}), ...(identity ? { identity } : {}), draft });
+  const path = enginePath(l, 'preview-submit.json'), eventId = randomUUID();
+  atomicJson(path, { schemaVersion: 2, eventId, subject: snapshot.subject, expectedRevision: snapshot.revision,
+    graphHash: snapshot.plan.graphHash, stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow', kind: 'intake-preview', source });
+  const result = runEngine(['observe', '-File', path]);
+  if (result.exitCode) throw Object.assign(new Error(result.output), JSON.parse(result.output));
+  return { mutation: JSON.parse(result.output), directive: JSON.parse(runEngine(['next', '-Request', v.requestId]).output) };
+}
+export async function providerEffectBridge(i: Invocation, reconcile: boolean, runtime: McpRuntime): Promise<FileProof> {
+  const effect = i.ticket.effect!;
+  if (effect.subject.kind !== 'request') fail('ASDF_PROVIDER_CAPABILITY', 'this MCP bridge requires an intake request; supply the selected PR host adapter');
+  const l = requestLocation(effect.subject.id), snapshot = readSnapshot(l)!;
+  if (snapshot.plan.mode !== 'request' || !snapshot.plan.intake) fail('ASDF_INTAKE_REQUEST', 'exact admitted preview required');
+  const p = snapshot.plan.intake.preview, capabilities = (await runtime.discover()).filter(c => c.connectionId === p.connection.id);
+  const previous = snapshot.effects[effect.effectId];
+  if (reconcile && previous?.source) {
+    const retained = JSON.parse(readFileSync(verifyProof(l, previous.source), 'utf8'));
+    if (retained.result?.scopeMismatch === true) fail('ASDF_PROVIDER_SCOPE', 'the actual returned ID belongs to an unexpected connection/scope; resolve that exact captured call before any lookup or retry in the requested organization');
+  }
+  const operation = reconcile ? 'read-effect' : effect.operation;
+  if (!['read-effect', 'create-ado-work', 'link-ado-parent'].includes(operation)) fail('ASDF_PROVIDER_CAPABILITY', `unsupported actual operation ${operation}`);
+  const id = snapshot.effects[effect.effectId]?.returnedId ?? effect.target.id;
+  if (reconcile && !id) fail('ASDF_ENGINE_EFFECT_PENDING', 'no returned provider ID or uniquely queryable effect identity; verify the created item before any retry');
+  const capability = select(capabilities, operation as McpCapability['operation'], reconcile ? undefined : effect.target.capabilityId);
+  const values = reconcile ? { org: p.destination.org, project: p.destination.project, id }
+    : effect.operation === 'create-ado-work' ? { org: p.destination.org, project: p.destination.project, type: p.type, fields: effect.inputs.fields,
+      parentId: effect.target.parentId } : { org: p.destination.org, project: p.destination.project, id, parentId: effect.target.parentId, relation: effect.target.relation };
+  const verifySources = () => {
+    const preview = JSON.parse(readFileSync(verifyProof(l, effect.inputs.preview as FileProof), 'utf8'));
+    verifyProof(l, preview.process);
+    if (preview.items) verifyProof(l, preview.items);
+    const identity = preview.identity ? JSON.parse(readFileSync(verifyProof(l, preview.identity), 'utf8')) : null;
+    if (identity) verifyProof(l, identity.source.capture);
+    return identity;
+  };
+  const identity = verifySources();
+  if (p.mode === 'create') {
+    const refreshed = await call(runtime, l.root, select(capabilities, 'current-user'), { org: p.destination.org }, p.destination);
+    const current = refreshed.value as CurrentUser;
+    const samePrincipal = identity && current?.scheme === identity.currentUser.scheme && current?.id === identity.currentUser.id;
+    if (!samePrincipal || !reconcile && effect.operation === 'create-ado-work' && canonical(current) !== canonical(identity.currentUser)) {
+      fail('ASDF_INTAKE_IDENTITY_BINDING', 'actual current principal/assignment changed; no new provider mutation was invoked');
+    }
+    if (!reconcile && effect.operation === 'create-ado-work' && !capability.assignmentFormats?.includes(current.assignment.format)) {
+      fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'the current create capability no longer supports the exact observed assignment token');
+    }
+  }
+  verifySources();
+  let returned;
+  try { returned = await call(runtime, l.root, capability, values, p.destination); }
+  catch (error) {
+    const e = error as any, observationId = randomUUID(), observedAt = new Date().toISOString();
+    const actualId = e.returnedId ?? id ?? null;
+    const original = e.original ?? save(l.root, 'effect-call-error', { schemaVersion: 2, kind: 'mcp-call-failure', capability,
+      observationId, observedAt, returnedId: actualId, code: e.code ?? null, message: e.message });
+    const proof = save(l.root, 'effect-result', { schemaVersion: 2, kind: 'effect-observation', subject: effect.subject,
+      effectId: effect.effectId, operation: effect.operation, outcome: 'uncertain', returnedId: actualId,
+      result: { scopeMismatch: e.code === 'ASDF_PROVIDER_SCOPE', failure: { code: e.code ?? 'ASDF_PROVIDER_NORMALIZATION', message: e.message, original } },
+      source: { kind: 'provider-result', id: observationId, observedAt, complete: true } });
+    save(l.root, 'effect-normalization', { schemaVersion: 2, kind: 'mcp-normalization', original, observation: proof });
+    return proof;
+  }
+  const result = returned.value as any;
+  // The normalizer may supply an actual uncertainty envelope. Never erase an ID.
+  let outcome = result?.outcome ?? 'confirmed', item = result?.outcome ? result.result : result?.item ?? result;
+  const returnedId = result?.outcome ? result.returnedId ?? id : item?.id ?? id;
+  if (outcome === 'confirmed' && p.mode === 'create') {
+    if (canonical(identity.connection) !== canonical(returned.returned.connection)
+      || canonical(result.assignedIdentity) !== canonical({ scheme: identity.currentUser.scheme, id: identity.currentUser.id })) {
+      outcome = 'uncertain'; item = null;
+    } else {
+      // The adapter resolved the actual immutable identity reference, not its
+      // display label. The preview's observed accepted token stays exact.
+      item = { ...item, assignee: identity.currentUser.assignment.value, assignedToMe: true };
+    }
+  }
+  const proof = save(l.root, 'effect-result', { schemaVersion: 2, kind: 'effect-observation', subject: effect.subject,
+    effectId: effect.effectId, operation: effect.operation, outcome, returnedId, result: item,
+    source: { kind: 'provider-result', id: returned.id, observedAt: returned.returned.observedAt, complete: true } });
+  save(l.root, 'effect-normalization', { schemaVersion: 2, kind: 'mcp-normalization', original: returned.original, observation: proof });
+  return parseProof(proof);
+}

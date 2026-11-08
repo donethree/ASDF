@@ -8,13 +8,15 @@ const root = process.env.ASDF_PLUGIN_ROOT || dirname(dirname(fileURLToPath(impor
 const SETUP_COMMAND = `node "${join(root, 'asdf.js')}" --init`;
 const NOT_INITIALIZED = `ASDF is not initialized. Run ${SETUP_COMMAND} manually before any ASDF work.`;
 
-// The hook input isn't needed, but Copilot writes it, so read it to the end.
-async function drainInput(): Promise<void> {
-  if (process.stdin.isTTY) return;
+async function captureInput(): Promise<string | null> {
+  if (process.stdin.isTTY) return null;
   try {
-    for await (const chunk of process.stdin) void chunk;
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { captureSessionStart } = await import('../scripts/lib/controller.ts');
+    return captureSessionStart(JSON.parse(input)).proof.path;
   } catch {
-    // No input to read.
+    return null;
   }
 }
 
@@ -38,13 +40,15 @@ function bootstrap(): string {
   }
 }
 
-await drainInput();
+const nativeCapture = await captureInput();
 const lines = [
   'ASDF is active.',
   `ASDF plugin root: ${root}`,
-  `ASDF CLI: node "${join(root, 'scripts', 'asdf.ts')}" <command>`,
+  `ASDF engine: node "${join(root, 'asdf.js')}"`,
+  `ASDF CLI: node "${join(root, 'scripts', 'asdf.ts')}" <command> (compatibility only)`,
   `ASDF setup: ${SETUP_COMMAND} (run manually in a terminal, not as a skill)`,
   await contextLine(),
+  ...(nativeCapture ? [`ASDF native sessionStart capture: ${nativeCapture} (bind only the explicitly selected work)`] : []),
   '',
   bootstrap(),
 ];

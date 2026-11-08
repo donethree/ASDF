@@ -1,5 +1,7 @@
 # Scenario: bg-orch, ASDF's own tasks, a missing WIQL tool, and an abandoned PR
 
+> Historical retired-portfolio baseline, not executable current guidance.
+
 ## Setup
 
 - Unattended automation run. Config orgs:

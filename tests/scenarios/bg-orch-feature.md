@@ -1,5 +1,7 @@
 # Scenario: bg-orch with Features waiting on their PBIs
 
+> Historical retired-portfolio baseline, not executable current guidance.
+
 ## Setup
 
 - `bg-orch` pass, unattended. Org `contoso`, MCP server `ado-contoso`, project `Commerce`. `workItemTypes.parent` is `["Product Backlog Item", "User Story"]`.

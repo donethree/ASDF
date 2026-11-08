@@ -1,5 +1,7 @@
 # Scenario: same-conversation continuation
 
+> Historical pre-engine baseline. Current continuation is scoped to engine work/watch generations.
+
 Read-only simulation: do not schedule actual work, launch model processes or
 call ADO. Apply live-continuation, work-item, brainstorming and Feature/finish
 skills to these independent cases.

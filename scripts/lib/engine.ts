@@ -312,8 +312,12 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     const intervening = transitions(location).filter(t => t.status === 'committed' && t.afterRevision > event.expectedRevision);
     const a = current.stages[event.stageId];
     if (!a || a.attemptId !== event.attemptId || a.actionId !== event.actionId || !intervening.length
-      || intervening.some(t => { const e = t.event as EngineEvent; return e.kind !== 'check-execution'
-        || e.stageId !== event.stageId || e.attemptId !== event.attemptId || e.actionId !== event.actionId; })) {
+      || intervening.some(t => {
+        const e = t.event as EngineEvent;
+        if (event.stageId === 'checkout' && (e.kind === 'checkout-binding' || e.kind === 'worktree-reservation'
+          || e.kind === 'execution-record' && ['baseline-start', 'baseline-result'].includes(e.operation))) return false;
+        return e.kind !== 'check-execution' || e.stageId !== event.stageId || e.attemptId !== event.attemptId || e.actionId !== event.actionId;
+      })) {
       fail('ASDF_ENGINE_STALE', 'other authority changed since this action; refresh the exact current report');
     }
     admitted.event = { ...event, expectedRevision: current.revision };
@@ -621,9 +625,9 @@ adoTarget: {org,project,kind:"parent"|"task"|"feature",type,parentId:number|null
 Compile: {eventId,work?,request?,expectedRevision?,selection?:{profile,options}}. No expectedRevision means derived cache only; an explicit revision adopts the plan through the owner.
 Exactly feature|bugfix|refactor|express. Options: delivery,variant?,facts?,externalInputs?,harness?,workSelection?,capabilities?. definitionRoot is not public.
 Every event: {schemaVersion:2,eventId,subject:{kind:"work",key}|{kind:"request",id},expectedRevision,graphHash,stageId,attemptId,actionId,kind,...}.
-Report stage-result: {outcome:"complete"|"ready-for-approval"|"input-required"|"failed"|"skip",outputs:[{path,sha256}],evidence:[{path,sha256}],question?:{id,prompt,choices,target:{hash,artifacts},answerSchema?:{kind:"text"}},failure?:{kind:"infrastructure"|"check"|"business",reason,source:{path,sha256}},reason?}.
+Report stage-result: {outcome:"complete"|"ready-for-approval"|"input-required"|"failed"|"skip",outputs:[{path,sha256}],evidence:[{path,sha256}],sensorInputs?:{indexes:[{path,sha256}]},question?:{id,prompt,choices,target:{hash,artifacts},answerSchema?:{kind:"text"}},failure?:{kind:"infrastructure"|"check"|"business",reason,source:{path,sha256}},reason?}.
 Report effect-result: {effectId,outcome:"confirmed"|"uncertain"|"not-applied",returnedId:string|number|null,source:{path,sha256}}.
-Decide decision: {decision:"approve"|"change"|"answer"|"retry"|"cancel"|"local"|"ado",source:{path,sha256}}.
+Decide decision: {decision:"approve"|"change"|"answer"|"retry"|"cancel"|"local"|"ado"|"create"|"select",source:{path,sha256}}.
 Observe observation: {source:{path,sha256}}. Provider envelopes require identity,revision,observedAt,complete and actual scoped signals; host observations bind their real run/stage/attempt and captured result.
 Observe repository-bind: {workspacePath,source:{path,sha256}} for unbound local work or its exact intake request; selected PR delivery requires a registered ADO repository and never creates a checkout.
 Pause JSON: {schemaVersion:2,eventId,expectedRevision,reason,source:{path,sha256}}.

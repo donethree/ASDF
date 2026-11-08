@@ -1,5 +1,7 @@
 # Scenario: brainstorming, answers arrive during an unattended run
 
+> Historical pre-engine baseline. Current consumers use engine questions and captures.
+
 ## Setup
 
 - `bg-orch` pass, unattended. Item 12345 "Add CSV export" is in stage `answers-received`.

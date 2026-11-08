@@ -1,5 +1,7 @@
 # Scenario: brainstorming, a large PBI and one of a Feature's PBIs
 
+> Historical pre-engine size-router baseline; current classification uses profiles.
+
 ## Setup
 
 - `bg-orch` pass, unattended. Org `contoso`, MCP server `ado-contoso`, project `Commerce`.

@@ -2,7 +2,7 @@
   "name": "asdf",
   "version": "0.2.1",
   "private": true,
-  "description": "ASDF (Automated Software Development Workflow): a GitHub Copilot plugin for the Azure DevOps HLD-to-merge workflow.",
+  "description": "ASDF: a GitHub Copilot plugin with one engine, four profiles and local or ADO PR delivery.",
   "license": "MIT",
   "type": "module",
   "engines": {

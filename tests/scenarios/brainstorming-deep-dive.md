@@ -1,5 +1,7 @@
 # Scenario: brainstorming, the deep dive into existing code
 
+> Historical pre-engine baseline. Current stage consumers use `engine-controller.md`.
+
 ## Setup
 
 - `bg-orch` pass, unattended. Org `contoso`, MCP server `ado-contoso`, project `Commerce`. `maxQuestionsPerRound` is 4.

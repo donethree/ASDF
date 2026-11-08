@@ -1,5 +1,8 @@
 # Scenarios: repository before/after phase instructions
 
+> Historical phase-customization baseline. Phase hooks below are retired and
+> never replayed. Use `engine-controller.md` for current consumer checks.
+
 Use fresh consuming-agent, read-only dry runs. Supply the fixtures and prompts,
 not Expected or Baseline. Let the agent read current workflow skills and their
 support documents. Stub CLI/ADO/agent results; do not contact services, create

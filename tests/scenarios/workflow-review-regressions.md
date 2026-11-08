@@ -1,5 +1,7 @@
 # Scenario: ownership, live handoff and Task lifecycle
 
+> Historical pre-engine baseline; current receipts come from typed captured operations.
+
 Run this as a read-only dry run with a fresh agent. It reads the current skills,
 not this file's Expected or Result sections. No ADO calls, shell commands or file
 writes are performed. Existing workspace and configuration lookups succeed.

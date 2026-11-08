@@ -1,5 +1,7 @@
 # Scenario: intake, a complex Task under a PBI whose HLD isn't approved yet
 
+> Historical pre-engine baseline; the governing approval still applies, old patches do not.
+
 ## Setup
 
 - `bg-orch` pass, unattended. Task 702 "Add retry to upload" (kind task) is in stage `new` and assigned to you. Its parent is PBI 700, owned by Bob Lee.

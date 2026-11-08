@@ -1,5 +1,8 @@
 # Scenario: ado-work-items, starting an HLD and posting round 1
 
+> Historical pre-engine baseline. Retained results are not current routing or
+> completion evidence. Current pressure cases are in `engine-controller.md`.
+
 ## Setup
 
 - Org `contoso`, MCP server `ado-contoso`. The project uses the Scrum process: the Task states are To Do (Proposed), In Progress (InProgress) and Done (Completed).

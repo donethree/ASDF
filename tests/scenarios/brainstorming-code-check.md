@@ -1,5 +1,7 @@
 # Scenario: brainstorming, the code check finds what the HLD missed
 
+> Historical pre-engine baseline. Current stage consumers use `engine-controller.md`.
+
 ## Setup
 
 - The workspaces are the ones in `brainstorming-deep-dive.md`: the fixture `tests\scenarios\fixtures\orders-export`, copied outside the repo, with `Orders` and `Reports`.

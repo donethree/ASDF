@@ -1,5 +1,9 @@
 # Breakdown check prompt
 
+Use only within the current engine-selected breakdown invocation. Return findings
+to that station's original result; the controller and engine own approval and
+child effects. Any older route language below is domain-review context only.
+
 Dispatch a fresh subagent with this prompt before requesting approval of a breakdown, once per version. Fill in the domain and the two paths.
 
 ```

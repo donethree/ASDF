@@ -1,5 +1,7 @@
 # Scenario: intake, finding a Task's workspace
 
+> Historical pre-engine baseline. Current workspace and route changes use typed operations.
+
 ## Setup
 
 - `bg-orch` pass, unattended. Org `contoso`, MCP server `ado-contoso`.

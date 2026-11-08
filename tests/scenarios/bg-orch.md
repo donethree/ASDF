@@ -1,5 +1,7 @@
 # Scenario: bg-orch, a pass with a legacy lock and an unreachable org
 
+> Historical retired-portfolio baseline, not executable current guidance.
+
 ## Setup
 
 - Unattended automation run. Both orgs have intake-tracked items. Config orgs: `contoso` (`ado-contoso`, all its tools available, including `ado-contoso-wit_query_by_wiql`) and `contoso2` (`ado-contoso2`). This session has no `ado-contoso2-*` tools at all.

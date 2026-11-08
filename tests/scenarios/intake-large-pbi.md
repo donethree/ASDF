@@ -1,5 +1,7 @@
 # Scenario: intake, a large PBI, a small PBI and a Feature
 
+> Historical size-router baseline. Current selection preserves size and uses profiles.
+
 ## Setup
 
 - A live Copilot session. ASDF is initialized. Org `contoso`, MCP server `ado-contoso`, project `Commerce`.

@@ -2,18 +2,31 @@
 
 https://github.com/user-attachments/assets/c8d0a4b3-d73d-4a56-9f36-43b54ba5d26e
 
-ASDF is a plugin for **GitHub Copilot** (the Copilot CLI and the GitHub Copilot app). It takes an **Azure DevOps** work item from assignment to a merged pull request.
+ASDF is a **GitHub Copilot** plugin that takes an idea or an explicitly selected
+Azure DevOps work item through a source-backed development workflow. It can
+deliver a tested, reviewed local branch without creating an ADO item or PR.
 
 It follows the same cycle as Superpowers (design, plan, test-driven implementation, review, finish). What ASDF adds is the steering between those steps:
 
-- You assign a Feature, PBI, User Story or Task to yourself and start it through
-  `/asdf:intake`. Assignment alone does not enroll it in background work.
-- ASDF drafts a high-level design (HLD), asks the questions it can't settle on its own, and waits for your approval.
-- After approval it works on its own. It plans, implements one task at a time with TDD, reviews its own work, opens the PR, handles review comments, and merges.
+- Start through `/asdf:intake` with an idea, an owned work-item reference, or an
+  explicit local implementation request. Assignment alone enrolls nothing.
+- Choose Feature, Bugfix, Refactor or Express. Full routes gather one complete
+  design approval; applicable contract/NFR stages add no routine approval gates.
+- Eligible Express implements the bounded request without an HLD or mini-plan
+  approval. Every delivering route still requires baseline, tests and review.
+- The engine supplies the next action; the controller executes only its selected
+  worker and reports actual evidence. Delivery is the explicitly selected local
+  branch or supported ADO PR, never a fabricated merge.
 
-You step in for three things only: answering the HLD's questions, approving the HLD, and reviewing the PR. Every key decision is recorded in Azure DevOps, along with how it was made. Everything ASDF writes lives in a local context folder, outside your repos.
+You decide unresolved questions, applicable breakdown/design targets and real
+PR review. Decisions and adopted-rule provenance remain durable in the context;
+tracked work also uses its actual ADO transports. Workflow artifacts stay outside
+product repositories; product code remains on its authorized branch.
 
 ## How it works
+
+The diagram below is the full-design tracked PR route. Express omits its HLD/
+planning gate; local delivery ends at a retained reviewed branch, not a PR merge.
 
 ```mermaid
 flowchart LR
@@ -28,7 +41,7 @@ flowchart LR
   G --> H[Close tasks, as-built notes,<br>memory bank]
 ```
 
-- **Design first.**
+- **Full-design routes.**
   - For each PBI or User Story, ASDF creates an **HLD task** and a **Review task** under it. A Feature gets a breakdown into PBIs instead (see [Large work](#large-work-features-and-their-pbis)).
   - Before drafting, it does a **deep dive** into the code:
     - how it works today;
@@ -43,7 +56,10 @@ flowchart LR
   - The full design, mermaid diagrams included, is attached to the HLD task as markdown.
   - ASDF's comments, and the descriptions it writes in full, are Markdown, with tables for questions, decisions and summaries. A description someone else wrote keeps its format; ASDF never converts it.
   - If the PBI already has an HLD task (tagged `asdf-hld`, or titled `HLD...` or `Design...`), ASDF uses it rather than creating a second one. It drives that design only if the task is assigned to you and this item owns the design. Replies on a shared HLD never authorize ASDF to rewrite it.
-- **The approval gate.** Nothing gets built until the HLD is approved. To approve, comment `approved` on the HLD task, or mark the task Done.
+- **The applicable approval gate.** Full routes require the current complete
+  design's approval; eligible Express/small routes have no HLD gate. Governing/
+  shared approval still applies. Actual current ADO or captured chat decisions
+  are admitted by the engine; a worker's summary is not approval.
 - **Hands-off after approval.**
   - ASDF writes the plan and creates the **implementation tasks** under the PBI.
   - Before implementation starts, it reads the repo's README and worktree/
@@ -67,7 +83,8 @@ flowchart LR
   - After the merge, ASDF closes its tasks. It closes the parent too, but only if the parent is yours and all of its child tasks are done.
   - It then adds as-built notes to the HLD and records the HLD and its decisions in a local **memory bank**, which future designs reuse.
 - **Changing your mind.** Reopening an approved HLD task stops build work and sends the item back to design. This works until the PR is set to auto-complete. After that, the PR still merges.
-- **Single Tasks and Bugs.** ASDF posts a short comment saying whether it treats each one as small or complex.
+- **Single Tasks and Bugs.** Profile/variant selection records explicit evidence,
+  rather than writing historical size/route fields.
   - Design tasks and implementation Tasks governed by an already tracked PBI stay in that parent's workflow, not separate branches.
   - **Small** (a few lines, no new interfaces or dependencies, nothing to decide): it goes straight to TDD and a PR, with no HLD and no new work items. Review uses the Task description, and its summary is in the PR rather than a nonexistent Review task.
   - **Complex, with no parent:** ASDF asks you to parent the Task to a PBI or User Story, and waits.
@@ -226,8 +243,10 @@ selection and local work do not gain an identity-lookup requirement.
 New classification selects a profile/eligible variant through engine open or
 explicit plan revision, never writes `route`/`size` patches, and preserves legacy
 resume. Bugfix/Refactor small and Express remain distinct.
-Actual discovered host-tool invocation and the conversational controller bridge
-are separate integration work; the library itself never calls ADO.
+`controller intake` supplies the actual invocation bridge through an explicitly
+provided current-host MCP adapter. It retains original results, observes scope
+and maps literal fields to the discovered schema. No adapter means an explicit
+unavailable capability, not a guessed tool call; local work remains available.
 
 Re-run the same command to edit setup. All valid configuration updates are
 allowed, including context, checkout, organization and branch-user changes,
@@ -261,7 +280,8 @@ replayed. Normal repository instructions and build/test/review helpers remain.
 
 | You want to | Do this |
 |---|---|
-| Start work on something | In a session, say "work on PBI 12345" (an id or a URL). If you don't name a Feature, PBI, User Story or Task, ASDF asks for one. It never works without one. |
+| Start work on something | Name an owned item, or describe an idea and choose a backlog/create preview or local work. |
+| Small explicit implementation | Select eligible Express; no HLD or mini-plan approval, with actual tests and review. |
 | Start large work | Name a Feature instead of a PBI. ASDF breaks it into PBIs, each with its own HLD and PR. If you name a PBI that looks too big for one PR, ASDF suggests making it a Feature, and you decide. |
 | Answer design questions | Reply on the HLD task, for example `Q1 A, Q2 B` or `go with your recommendations`. Or, in a session: "let's go through the open questions for 12345". |
 | Approve the HLD | Post `approved` on the HLD task, or mark that task Done after the request. You can also approve the current version in an interactive session. Conditional approval/change requests require revision. |
@@ -298,10 +318,16 @@ Each decision is recorded with how it was made:
 
 ## Large work: Features and their PBIs
 
-Azure DevOps has no level between a PBI and a Task, so large work is a **Feature**, built as one or more **PBIs**. Each PBI gets its own HLD and its own reviewable PR, instead of one very large PR.
+The project's actual process supplies hierarchy levels and supported types.
+An ADO Feature container gets breakdown/approval and verified child deliveries;
+it is not the same as the Feature implementation profile. Each child selects
+its own profile and applicable approval/delivery route.
 
 - **Name a Feature,** and ASDF goes straight to its breakdown: what the Feature needs, and the PBIs to build it in, in order. For example, "move the subscription files into a database" becomes two PBIs: import the existing data, then move the readers to the new tables.
-- **Name a large PBI,** and ASDF checks its size before designing anything. If it would ship as separate steps, or touches more than one repo, ASDF explains why and suggests making it a Feature. You decide. On a yes, ASDF creates the Feature, puts your PBI under it, and parks the PBI until the breakdown is approved. When in doubt, ASDF treats work as not large.
+- **Separate deliveries:** ASDF proposes explicit decomposition/applicability
+  facts and a supported parent/type creation preview. You authorize that exact
+  change. Existing work adopts a changed route only through admitted revision;
+  historical size values are preserved, not patched.
 - **The breakdown** works like a lighter HLD: a deep dive into the code across the Feature, then question rounds and approval on the Feature's **Breakdown task**, with every decision recorded. It holds the requirements, the PBIs, and only the decisions that span PBIs. Each PBI's detailed design stays in its own HLD.
 - **After approval,** ASDF creates the PBIs the breakdown lists, assigned to you, and starts the ones that wait for nothing. Each one then runs the normal flow, and its HLD starts from the breakdown, so settled questions aren't asked again.
 - **You start a PBI that waits for another,** by moving it to In Progress. ASDF never starts it; its run summary tells you when what it waits for is done. That way, for example, you can wait until an import has actually run in production.
@@ -410,7 +436,9 @@ Incomplete/unavailable inventory returns manual-only without registration or
 cancellation. Complete inventory may request one registration, adopt an exact
 matching schedule or cancel only an older generation of the same work/watch.
 Binding requires the real returned schedule ID. The engine never calls ADO or
-a scheduler; Task 9's host/provider adapter owns those actual invocations.
+a scheduler. The public controller bridge reads only this selected PR and exact
+watch generation. Unsupported scheduling returns manual continuation; no
+daemon or portfolio loop is substituted.
 
 `validateLocalPRResume` requires a current complete version-2
 `local-pr-watch-observation`: exact work/watch/generation/target, observedAt,
@@ -492,9 +520,8 @@ watch generations and five-to-sixty-minute backoff are retained.
 
 Old and nested numeric record versions stay 1 or 2 as originally stored; only
 new engine sidecars use 2. Compiler eligibility remains runtime evidence, never
-authorization. Conversational controller/worker changes are separate; older
-instructions that prescribe authority patches must use these typed result
-boundaries instead.
+authorization. Shipped controller/stage skills use exact start/selected-worker/
+report contracts instead of independently routing or patching lifecycle fields.
 
 ### Local work foundation
 
@@ -571,7 +598,7 @@ source using the repository procedure and `checkout-record`. A reserved
 `worktree-path` is not a created checkout.
 
 Local delivery retains the verified/reviewed branch; it does not push, delete
-the delivered checkout or claim a PR merge. The future engine owns completion
+the delivered checkout or claim a PR merge. The engine owns completion
 and review/verification evidence admission. An ADO repository may separately
 select `delivery: "pr"` without a work item; its PR metadata contains no invented
 work-item link. Actual PR operations still require real ADO MCP results,
@@ -658,7 +685,7 @@ Use `asdf.ts memory-path -Org <org> -Project <project> -Repo <repo>` for the enc
 - **How it fits together:** [ARCHITECTURE.md](ARCHITECTURE.md) describes the flow, the hooks, the skills and the scripts.
 - **Deterministic logic** is TypeScript under `scripts/lib/`, behind the CLI `scripts/asdf.ts`. Node runs it as is, with no build step and no runtime packages:
   - settings, and item state and stages;
-  - approval detection, atomic guards and the work queue;
+  - approval evidence, atomic guards and one selected work's route;
   - repo-skill discovery and the SDD workspace;
   - the guard.
 - **Judgment and Azure DevOps calls** live in the skills, under `skills/`.
