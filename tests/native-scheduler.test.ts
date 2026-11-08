@@ -1,17 +1,18 @@
 // Controlled public host-tool payloads, never actual user schedules.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { it } from 'node:test';
 import { localPRFixture } from './task7-helpers.ts';
 import { REPO, independentNodeTests, proofFixture, newContext, fixtureStage, fixtureItem, fixtureLiveWatch } from './helpers.ts';
-import { newItem } from '../scripts/lib/itemStore.ts';
+import { newItem, itemPath } from '../scripts/lib/itemStore.ts';
 import { selectControllerConversation, captureUserPrompt } from '../scripts/lib/controller.ts';
 import { loadWorkflow } from '../scripts/lib/engine.ts';
 import { readLocalPRWatch, prepareLocalPRWait } from '../scripts/lib/localPRWatch.ts';
 import { readLiveWatch } from '../scripts/lib/liveWatch.ts';
 import { bindLiveSchedule } from '../scripts/lib/liveContinuation.ts';
+import { prepareLiveWait } from '../scripts/lib/liveContinuation.ts';
 
 let sequence = 0;
 const tools = ['list', 'create', 'stop'].map(action => ({
@@ -39,10 +40,10 @@ function fixture(available = true) {
 function schedule(f: ReturnType<typeof fixture>, operation: string, extra: object = {}) {
   return cli(f.root, 'schedule', { workKey: f.key, operation, ...extra });
 }
-function capture(f: ReturnType<typeof fixture>, plan: any, result: unknown) {
+function capture(f: { root: string; subject: any; ctx: ReturnType<typeof newContext>; sessionId?: string }, plan: any, result: unknown) {
   const start = cli(f.root, 'tool-start', { subject: f.subject, callId: plan.callId });
   assert.equal(start.code, 0, JSON.stringify(start));
-  const payload = { sessionId: 'selected-schedule-session', timestamp: Date.now(), cwd: f.ctx.workspace,
+  const payload = { sessionId: f.sessionId ?? 'selected-schedule-session', timestamp: Date.now(), cwd: f.ctx.workspace,
     toolName: plan.toolName, toolArgs: plan.arguments, toolResult: { resultType: 'success', textResultForLlm: JSON.stringify(result) } };
   const r = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
     { cwd: REPO, env: process.env, input: JSON.stringify(payload), encoding: 'utf8' }));
@@ -50,6 +51,7 @@ function capture(f: ReturnType<typeof fixture>, plan: any, result: unknown) {
   const call = cli(f.root, 'tool-state', { subject: f.subject, callId: plan.callId });
   assert.equal(call.code, 0, JSON.stringify(call));
   assert.deepEqual(JSON.parse(readFileSync(call.value.capture.path, 'utf8')).payload, payload);
+  return call.value;
 }
 function prepared(f: ReturnType<typeof fixture>) {
   const r = schedule(f, 'prepare', { threadId: f.threadId, rootWorkKey: f.key });
@@ -201,3 +203,80 @@ it('repair B public manual live check needs no fabricated timer message', () => 
   assert.equal(r.value.watch.intervalSeconds, 600);
   assert.equal(r.value.mergeAuthorized, false);
 });
+
+function b2Fixture(available = true, selected = true, interval = 300) {
+  const ctx = newContext();
+  newItem({ id: 42, org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', title: 'B2 numeric watch' });
+  fixtureStage(42, 'pr-open');
+  fixtureItem(42, { ado: { prId: 71 } });
+  const key = 'ado:contoso:42', subject = { kind: 'work' as const, key };
+  const threadId = 'b06bb5c8-1024-45b1-b5c8-28e310981a2b';
+  const historical = prepareLiveWait(42, '', threadId, 42);
+  if (interval !== 300) writeFileSync(join(itemPath(42)!, 'live-watch.json'),
+    JSON.stringify({ ...historical, intervalSeconds: interval }));
+  const f = { ctx, key, subject, root: itemPath(42)!, threadId, sessionId: 'b2-s1' };
+  if (selected) b2Select(f, available ? tools : []);
+  return f;
+}
+function b2Select(f: ReturnType<typeof b2Fixture>, bindings: unknown[] = tools) {
+  selectControllerConversation({ subject: f.subject, observation: { sessionId: f.sessionId,
+    timestamp: Date.now(), cwd: f.ctx.workspace, prompt: 'Continue this selected work.' } });
+  const r = cli(f.root, 'tools', { subject: f.subject, tools: bindings });
+  assert.equal(r.code, 0, JSON.stringify(r));
+}
+function b2Schedule(f: ReturnType<typeof b2Fixture>, operation: string, extra: object = {}) {
+  return cli(f.root, 'schedule', { workKey: f.key, operation, ...extra });
+}
+function b2Bound(f: ReturnType<typeof b2Fixture>) {
+  const inventory = b2Schedule(f, 'inventory');
+  assert.equal(inventory.code, 0, JSON.stringify(inventory));
+  capture(f, inventory.value.call, { complete: true, schedules: [] });
+  const create = b2Schedule(f, 'reconcile');
+  assert.equal(create.code, 0, JSON.stringify(create));
+  capture(f, create.value.call, { id: 123, prompt: create.value.call.arguments.prompt });
+  const bound = b2Schedule(f, 'bind');
+  assert.equal(bound.code, 0, JSON.stringify(bound));
+  return { ...bound.value, prompt: create.value.call.arguments.prompt, create: create.value.call };
+}
+it('repair B2 S1 to S2 manual check and stop retire only selected transport lineage', () => {
+  const f = b2Fixture(), first = b2Bound(f);
+  f.sessionId = 'b2-s2'; b2Select(f, []);
+  const r = cli(f.root, 'live', { workKey: f.key, operation: 'check' });
+  assert.equal(r.code, 0, JSON.stringify(r));
+  assert.equal(r.value.mergeAuthorized, false);
+  assert.notEqual(r.value.watch.scheduleId, 123);
+  assert.ok(r.value.watch.generation > first.watch.generation);
+  const retired = JSON.parse(readFileSync(join(f.root, 'engine', 'native-tools', 'schedule-transport.json'), 'utf8'));
+  assert.ok(retired.history.some((t: any) => t.sessionId === 'b2-s1'
+    && t.registrations.some((r: any) => r.callId === first.create.callId)));
+  const stopped = b2Schedule(f, 'stop');
+  assert.equal(stopped.code, 0, JSON.stringify(stopped));
+  assert.equal(readLiveWatch(42)!.status, 'stopped');
+  assert.equal(stopped.value.call, undefined, 'S2 cannot inspect/cancel S1 local timers');
+});
+it('repair B2 no selection remains honest manual continuation rather than binding failure', () => {
+  const f = b2Fixture(false, false);
+  const r = b2Schedule(f, 'prepare', { threadId: f.threadId, rootWorkKey: f.key });
+  assert.equal(r.code, 0, JSON.stringify(r));
+  assert.equal(r.value.continuation, 'manual-only');
+  assert.equal(r.value.call, undefined);
+  const checked = b2Schedule(f, 'check');
+  assert.equal(checked.code, 0, JSON.stringify(checked));
+  assert.equal(checked.value.mergeAuthorized, false);
+});
+it('repair B2 known scheduler schema failure preflights before watch preparation or handoff mutation', () => {
+  const f = b2Fixture(), first = b2Bound(f);
+  f.sessionId = 'b2-s2';
+  b2Select(f, tools.map(t => t.operation !== 'schedule-list' ? t : { ...t,
+    inputSchema: { ...t.inputSchema, required: ['action', 'unsupportedArgument'] } }));
+  const before = readLiveWatch(42), revision = loadWorkflow((awaitWork(f))).snapshot.revision;
+  const r = b2Schedule(f, 'prepare', { threadId: '0150debf-3a8c-4924-bd20-d0e2ac7b8a64', rootWorkKey: f.key });
+  assert.equal(r.code, 1);
+  assert.equal(r.value.error, 'ASDF_NATIVE_SCHEMA');
+  assert.deepEqual(readLiveWatch(42), before);
+  assert.equal(loadWorkflow(awaitWork(f)).snapshot.revision, revision);
+  assert.equal(first.watch.scheduleId, 123);
+});
+
+import { resolveWork } from '../scripts/lib/work.ts';
+function awaitWork(f: ReturnType<typeof b2Fixture>) { return resolveWork(f.key); }

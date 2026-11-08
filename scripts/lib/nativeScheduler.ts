@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { resolveWork, type WorkContext } from './work.ts';
 import { loadWorkflow, runEngine } from './engine.ts';
 import { graphHash } from './engineTransitions.ts';
-import { chatLocation } from './engineNativeChat.ts';
+import { selectedConversation } from './engineNativeChat.ts';
 import { atomicJson } from './localState.ts';
 import { fingerprint, verifyProof } from './engineEvidence.ts';
 import { canonical, hashContent } from './harness.ts';
@@ -16,33 +16,43 @@ import { prepareLiveWait, bindLiveSchedule, enterLiveCheck, finishLiveCheck, sus
   reconcileLiveSchedules } from './liveContinuation.ts';
 import { readLocalPRWatch, prepareLocalPRWait, bindLocalPRSchedule, enterLocalPRCheck, finishLocalPRCheck,
   suspendLocalPRWatch, stopLocalPRWatch, validateLocalPRResume, reconcileLocalPRSchedules } from './localPRWatch.ts';
-import { nativeTools, nativeRuntime, nativeNeeded, NativeToolNeeded, nativeResultData, consumeNativeHostCall,
-  nativeToolState, saveNative, type NativeTool } from './nativeTools.ts';
+import { nativeTools, nativeRuntime, nativeNeeded, NativeToolNeeded, consumeNativeHostCall,
+  saveNative, validateNativeArguments, type NativeTool } from './nativeTools.ts';
 import { timerPrompt, watchTimer, type WatchTimer } from './watchTimer.ts';
 import { reconcileSchedules } from './watchCadence.ts';
 import { getItem } from './itemStore.ts';
 
 interface Transport {
-  schemaVersion: 2; kind: 'native-schedule-transport'; workKey: string; sessionId: string;
+  schemaVersion: 2; kind: 'native-schedule-transport'; workKey: string; sessionId: string | null; selectionId?: string;
   inventoryJob?: string; inventoryCall?: string; registrations: { key: LiveKey; jobId: string; callId: string; prompt: string }[];
   cancellations: { id: number; key: LiveKey; jobId: string; callId: string }[];
   ticks: Record<string, unknown>;
+  history?: Omit<Transport, 'history'>[];
 }
 function path(work: WorkContext) { return join(work.artifactRoot, 'engine', 'native-tools', 'schedule-transport.json'); }
+function selection(work: WorkContext) {
+  const c = loadWorkflow(work).snapshot.nativeConversation, current = c && selectedConversation(c.sessionId);
+  return c && current?.selected.selectionId === c.selectionId
+    && canonical(current.location.subject) === canonical({ kind: 'work', key: work.key }) ? c : null;
+}
 function transport(work: WorkContext): Transport {
-  const c = loadWorkflow(work).snapshot.nativeConversation;
-  if (!c) fail('ASDF_NATIVE_BINDING', 'select the actual conversation for this work before scheduling');
+  const c = selection(work);
   if (existsSync(path(work))) {
     const prior = JSON.parse(readFileSync(path(work), 'utf8'));
-    if (prior.sessionId !== c.sessionId) fail('ASDF_NATIVE_BINDING', 'reconcile the earlier session schedule before selecting new scheduling tools');
-    return prior;
+    if (prior.sessionId === (c?.sessionId ?? null) && (!prior.selectionId || prior.selectionId === c?.selectionId)) return prior;
+    const { history = [], ...old } = prior;
+    return { schemaVersion: 2, kind: 'native-schedule-transport', workKey: work.key,
+      sessionId: c?.sessionId ?? null, ...(c ? { selectionId: c.selectionId } : {}),
+      registrations: [], cancellations: [], ticks: {}, history: [...history, old] };
   }
-  return { schemaVersion: 2, kind: 'native-schedule-transport', workKey: work.key, sessionId: c.sessionId,
+  return { schemaVersion: 2, kind: 'native-schedule-transport', workKey: work.key, sessionId: c?.sessionId ?? null,
+    ...(c ? { selectionId: c.selectionId } : {}),
     registrations: [], cancellations: [], ticks: {} };
 }
 function watch(work: WorkContext) { return work.ref.kind === 'local' ? readLocalPRWatch(work) : readLiveWatch(work.legacyId!); }
 function keyOf(w: NonNullable<ReturnType<typeof watch>>): LiveKey { return { watchId: w.watchId, generation: w.generation }; }
 function tools(work: WorkContext): NativeTool[] {
+  if (!selection(work)) return [];
   try { return nativeTools({ kind: 'work', key: work.key }); }
   catch (e) { if ((e as any).code === 'ASDF_PROVIDER_CAPABILITY') return []; throw e; }
 }
@@ -52,6 +62,21 @@ function capability(bindings: NativeTool[], op: NativeTool['operation']) {
   return matches[0];
 }
 function save(work: WorkContext, t: Transport) { atomicJson(path(work), t); }
+function retireTransport(work: WorkContext, t: Transport) {
+  if (!existsSync(path(work))) return;
+  const old = JSON.parse(readFileSync(path(work), 'utf8'));
+  if (old.sessionId === t.sessionId && (!old.selectionId || old.selectionId === t.selectionId)) return;
+  const w = watch(work);
+  if (w && !['working', 'stopped'].includes(w.status)) {
+    const key = keyOf(w);
+    if (work.ref.kind === 'local') {
+      enterLocalPRCheck(work, key); finishLocalPRCheck(work, key, null, undefined, true);
+    } else {
+      enterLiveCheck(work.legacyId!, key, ''); finishLiveCheck(work.legacyId!, key, '', false, undefined, true);
+    }
+  }
+  save(work, t);
+}
 async function invoke(work: WorkContext, t: Transport, jobId: string, tool: NativeTool, arguments_: object) {
   const subject: Subject = { kind: 'work', key: work.key };
   try { return (await nativeRuntime(subject, jobId).call(tool as any, arguments_ as Record<string, unknown>, work.artifactRoot)).result; }
@@ -108,6 +133,23 @@ export async function nativeSchedule(input: unknown): Promise<any> {
   const v = record(input, ['workKey', 'operation', 'threadId', 'rootWorkKey', 'key', 'timer'], 'selected session scheduling');
   const work = resolveWork(string(v.workKey, 'selected work key')), bindings = tools(work);
   let w = watch(work);
+  const available = ['schedule-list', 'schedule-create', 'schedule-stop']
+    .every(op => bindings.filter(t => t.operation === op).length === 1);
+  // Known transport errors are settled before a preparation/retirement writes
+  // the watch. Missing capabilities instead leave a usable manual route.
+  if (available && v.operation !== 'check') {
+    const list = capability(bindings, 'schedule-list'), create = capability(bindings, 'schedule-create'),
+      cancel = capability(bindings, 'schedule-stop');
+    validateNativeArguments(list.inputSchema, list.fixed);
+    validateNativeArguments(create.inputSchema, { ...create.fixed, interval: `${(w?.intervalSeconds ?? 300) / 60}m`,
+      prompt: timerPrompt({ schemaVersion: 2, kind: 'asdf-watch-tick', workKey: work.key,
+        sessionId: selection(work)!.sessionId, watchId: w?.watchId ?? randomUUID(), generation: (w?.generation ?? 0) + 1, nonce: randomUUID() }) });
+    validateNativeArguments(cancel.inputSchema, { ...cancel.fixed, id: w?.scheduleId ?? 1 });
+  }
+  const t = transport(work);
+  if (v.key) assertKey(work, v.key);
+  retireTransport(work, t);
+  w = watch(work);
   if (v.operation === 'prepare') {
     if (work.ref.kind === 'local') {
       if (!['pr-open', 'merging'].includes(work.lifecycle.stage)) return manual(work, 'Local design waits use chat input; there is no remote source to poll.');
@@ -119,19 +161,18 @@ export async function nativeSchedule(input: unknown): Promise<any> {
     }
   }
   if (!w) fail('ASDF_LIVE_NOT_WAITING', 'prepare the selected watch first');
-  const t = transport(work);
   if (v.operation === 'check') {
     const manual = v.timer === undefined;
     const input = manual ? { kind: 'manual-watch-check', workKey: work.key, sessionId: t.sessionId,
       key: v.key ?? keyOf(w), revision: loadWorkflow(work).snapshot.revision } : v.timer;
     return tick(work, t, input, bindings, manual);
   }
-  if (!['schedule-list', 'schedule-create', 'schedule-stop'].every(op => bindings.filter(t => t.operation === op).length === 1)) {
-    return manual(work, 'Actual session-local list/create/stop scheduling capability is unavailable. Continue and refresh manually; no daemon was started.');
-  }
-  if (v.key) assertKey(work, v.key);
   if (v.operation === 'suspend') { w = suspend(work, keyOf(w)); t.inventoryJob = undefined; }
   if (v.operation === 'stop' && w.status !== 'stopped') { w = stop(work, keyOf(w)); t.inventoryJob = undefined; }
+  if (!available) {
+    save(work, t);
+    return manual(work, 'Actual selected session-local list/create/stop scheduling capability is unavailable. Continue and refresh manually; no daemon was started.');
+  }
   if (['prepare', 'inventory', 'suspend', 'stop'].includes(v.operation)) {
     if (v.operation === 'inventory' || !t.inventoryJob) t.inventoryJob = `schedule-inventory:${randomUUID()}`;
     save(work, t);
@@ -183,6 +224,7 @@ export async function nativeSchedule(input: unknown): Promise<any> {
     const old = t.registrations.findLast(r => canonical(r.key) === canonical(key));
     if (old) return { continuation: 'manual-only', watch: w, mergeAuthorized: false,
       reason: 'Registration outcome remains unknown and inventory has no exact match. Resolve the original host call; no duplicate registration.' };
+    if (!t.sessionId) return manual(work, 'Select the actual conversation before registering its session-local timer.');
     const marker: WatchTimer = { schemaVersion: 2, kind: 'asdf-watch-tick', workKey: work.key,
       sessionId: t.sessionId, watchId: key.watchId, generation: key.generation, nonce: randomUUID() };
     return await register(work, t, bindings, { key, jobId: `schedule-register:${marker.nonce}`, callId: '', prompt: timerPrompt(marker) }, w);
