@@ -1,11 +1,11 @@
 // The parent agent calls its discovered host tools. This module binds only the
 // selected pending call and retains the original hook payload before projection.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { atomicJson, withDirectoryGuard } from './localState.ts';
 import { chatLocation, selectedConversation } from './engineNativeChat.ts';
-import { enginePath, readSnapshot } from './engineStore.ts';
+import { enginePath, readSnapshot, readTransition } from './engineStore.ts';
 import { fingerprint, verifyProof } from './engineEvidence.ts';
 import { canonical, hashContent } from './harness.ts';
 import { contextPath } from './settings.ts';
@@ -53,9 +53,42 @@ function readCall(subject: Subject, id: string): NativeCall {
   }
   return call;
 }
-function current(call: NativeCall) {
+function sameEffect(call: NativeCall, effect: NonNullable<ActionTicket['effect']>) {
+  return call.effect && ['effectId', 'subject', 'actionId', 'stageId', 'attemptId', 'operation', 'target', 'inputs', 'reconciliation']
+    .every(key => canonical((call.effect as any)[key]) === canonical((effect as any)[key]));
+}
+function mutationCall(call: NativeCall) {
+  return call.effect?.operation === call.operation && ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr'].includes(call.operation);
+}
+function originalSelection(call: NativeCall) {
+  const l = chatLocation(call.subject), transition = readTransition(l, call.selectionId);
+  if (transition?.status !== 'committed' || (transition.event as any)?.kind !== 'native-conversation') return false;
+  verifyProof(l, (transition.event as any).source);
+  return transition.images.some(image => {
+    const snapshot = JSON.parse(image.after);
+    return canonical(snapshot.subject) === canonical(call.subject)
+      && snapshot.nativeConversation?.selectionId === call.selectionId && snapshot.nativeConversation?.sessionId === call.sessionId;
+  });
+}
+function current(call: NativeCall, recovery = false) {
   const c = selected(call.subject);
-  if (c.sessionId !== call.sessionId || c.selectionId !== call.selectionId) fail('ASDF_NATIVE_BINDING', 'pending call belongs to the earlier selection; reconcile its original result before rebinding');
+  if (c.sessionId === call.sessionId && c.selectionId === call.selectionId) return;
+  const e = call.effect && readSnapshot(chatLocation(call.subject))?.effects[call.effect.effectId];
+  // Explicit selection changes dispatch authority, not the lineage of an
+  // already invoked effect. Only that exact original outcome is recoverable.
+  if (recovery && call.state !== 'prepared' && mutationCall(call) && e && sameEffect(call, e) && originalSelection(call)) return;
+  fail('ASDF_NATIVE_BINDING', 'pending call belongs to the earlier selection; reconcile only its exact original effect/result');
+}
+function invokedEffectCall(subject: Subject, effect: NonNullable<ActionTicket['effect']>) {
+  const dir = join(root(subject), 'calls');
+  if (!existsSync(dir)) return null;
+  const calls = readdirSync(dir).filter(name => /^[0-9a-f]{64}\.json$/.test(name))
+    .map(name => readCall(subject, name.slice(0, -5)))
+    .filter(call => call.state !== 'prepared' && mutationCall(call) && call.effect?.effectId === effect.effectId);
+  if (calls.length > 1 || calls.some(call => !sameEffect(call, effect))) {
+    fail('ASDF_NATIVE_INVOCATION_UNCERTAIN', 'the original effect/call lineage is ambiguous; controller reconcile before any mutation');
+  }
+  return calls[0] ?? null;
 }
 // Validate the discovered wire shape, not a guessed signature. Unknown schema
 // assertions are refused rather than silently treated as supported.
@@ -150,11 +183,15 @@ export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNulla
   async function one(tool: NativeTool, args: Record<string, unknown>, operation = tool.operation, mutation = effect) {
     validateNativeArguments(tool.inputSchema, args);
     const c = selected(subject), callId = hashContent(canonical({ subject, selectionId: c.selectionId, jobId, tool, args, operation }));
-    const path = callPath(subject, callId);
-    const call: NativeCall = existsSync(path) ? readCall(subject, callId) : { schemaVersion: 2, kind: 'native-tool-call',
+    const prior = mutation && operation === mutation.operation ? invokedEffectCall(subject, mutation) : null;
+    const path = callPath(subject, prior?.callId ?? callId);
+    const call: NativeCall = prior ?? (existsSync(path) ? readCall(subject, callId) : { schemaVersion: 2, kind: 'native-tool-call',
       callId, subject, sessionId: c.sessionId, selectionId: c.selectionId, jobId, operation,
-      toolName: tool.toolName, arguments: args, tool, state: 'prepared', ...(mutation ? { effect: mutation } : {}) };
-    current(call);
+      toolName: tool.toolName, arguments: args, tool, state: 'prepared', ...(mutation ? { effect: mutation } : {}) });
+    current(call, true);
+    if (prior && (canonical(prior.tool) !== canonical(tool) || canonical(prior.arguments) !== canonical(args))) {
+      fail('ASDF_NATIVE_BINDING', 'preserve the original mutation binding; controller reconcile uses an exact readonly lookup, not another create');
+    }
     if (!existsSync(path)) {
       const index = activeIndex(c.sessionId);
       let outstanding: { subject: Subject; callId: string }[] = [];
@@ -208,17 +245,20 @@ export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNulla
 export function nativeToolState(input: unknown) {
   const v = record(input, ['subject', 'callId'], 'native call selection'), subject = parseSubject(v.subject);
   const call = readCall(subject, v.callId);
-  current(call);
+  current(call, true);
   return call;
 }
 export function startNativeTool(input: unknown) {
   const call = nativeToolState(input), path = callPath(call.subject, call.callId);
-  return withDirectoryGuard(`${path}.guard`, () => {
+  return withDirectoryGuard(mutationCall(call) ? join(root(call.subject), `effect-${hashContent(call.effect!.effectId)}.guard`) : `${path}.guard`, () => {
     const fresh = readCall(call.subject, call.callId);
+    current(fresh);
     if (fresh.state !== 'prepared') fail('ASDF_NATIVE_INVOCATION_UNCERTAIN', 'this exact host call may have run; retain/reconcile its original outcome, never invoke twice');
     if (call.effect && ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr'].includes(call.operation)) {
       const e = readSnapshot(chatLocation(call.subject))?.effects[call.effect.effectId];
       if (!e || e.actionId !== call.effect.actionId || !['prepared', 'uncertain'].includes(e.status)) fail('ASDF_ENGINE_EFFECT', 'start the exact engine effect before the real mutation');
+      const original = invokedEffectCall(call.subject, e);
+      if (mutationCall(call) && original) fail('ASDF_NATIVE_INVOCATION_UNCERTAIN', 'this exact effect already has an invoked native call; controller reconcile, never create again after handoff');
     }
     if (call.operation === 'schedule-create' || call.operation === 'schedule-stop') validateNativeScheduleCall(call);
     atomicJson(path, { ...fresh, state: 'invoked' });
@@ -360,7 +400,7 @@ function strings(value: unknown): string[] {
 }
 export function submitNativeTool(input: unknown) {
   const v = record(input, ['subject', 'callId', 'capture', 'value'], 'typed native normalization'), subject = parseSubject(v.subject);
-  const call = readCall(subject, v.callId); current(call);
+  const call = readCall(subject, v.callId); current(call, true);
   const capture = parseProof(v.capture), l = chatLocation(subject);
   if (!call.capture || canonical(call.capture) !== canonical(capture)) fail('ASDF_NATIVE_BINDING', 'submit the original capture of this exact pending call');
   const raw = JSON.parse(readFileSync(verifyProof(l, capture), 'utf8'));

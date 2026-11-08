@@ -346,6 +346,68 @@ it('repair B invented relation URL is rejected against original parent evidence'
     value: { connection, scope, result: value } });
   assert.equal(corrected.code, 0, JSON.stringify(corrected));
 });
+function handoff(f: ReturnType<typeof fixture>) {
+  f.sessionId = 'explicit-provider-session-two';
+  selectControllerConversation({ subject: f.subject, observation: { sessionId: f.sessionId, timestamp: Date.now(),
+    cwd: f.ctx.src, prompt: 'Continue this exact request here; preserve the original uncertain creation.' } });
+  const registered = command(f.root, 'tools', { subject: f.subject, tools });
+  assert.equal(registered.code, 0, JSON.stringify(registered));
+}
+it('repair B1 handoff run cannot dispatch another create against an uncertain original invocation', () => {
+  const f = fixture(), p = createPlan(f);
+  assert.equal(command(f.root, 'tool-start', { subject: f.subject, callId: p.callId }).code, 0);
+  handoff(f);
+  let r = command(f.root, 'run', { subject: f.subject });
+  // A readonly principal refresh may precede the deterministic mutation fence.
+  if (r.value.call?.operation === 'current-user') {
+    captured(f, r.value.call, actualRaw(principal), principal);
+    r = command(f.root, 'run', { subject: f.subject });
+  }
+  assert.equal(r.code, 0, JSON.stringify(r));
+  assert.equal(r.value.status, 'awaiting-tool-result');
+  assert.equal(r.value.call.callId, p.callId);
+  assert.match(r.value.next, /reconcile/);
+  assert.equal(command(f.root, 'tool-start', { subject: f.subject, callId: p.callId }).code, 1);
+  assert.equal(Object.keys(readSnapshot(requestLocation(f.subject.id))!.effects).length, 1);
+});
+it('repair B1 captured earlier create remains source-bound after explicit handoff with readonly reconciliation', () => {
+  const f = fixture(), p = createPlan(f), raw = { ...actualRaw({ id: 96 }), id: 96 };
+  const state = captureOnly(f, p, raw), bytes = readFileSync(state.capture.path);
+  handoff(f);
+  const visible = command(f.root, 'tool-state', { subject: f.subject, callId: p.callId });
+  assert.equal(visible.code, 0, JSON.stringify(visible));
+  assert.equal(visible.value.sessionId, 'native-provider-session');
+  assert.equal(visible.value.selectionId, p.selectionId);
+  const wrongSource = proofFixture(f.root, 'unrelated-result.json', { ...raw, id: 97 });
+  assert.equal(command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: wrongSource,
+    value: { connection, scope, result: { id: 97 } } }).code, 1);
+  const accepted = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: { outcome: 'uncertain', returnedId: 96, result: null } } });
+  assert.equal(accepted.code, 0, JSON.stringify(accepted));
+  assert.deepEqual(readFileSync(state.capture.path), bytes);
+  let r = command(f.root, 'reconcile', { subject: f.subject });
+  assert.equal(r.code, 0, JSON.stringify(r));
+  captured(f, r.value.call, actualRaw(principal), principal);
+  r = command(f.root, 'reconcile', { subject: f.subject });
+  assert.equal(r.code, 0, JSON.stringify(r));
+  assert.equal(r.value.call.operation, 'read-effect');
+  assert.equal(r.value.call.arguments.id, 96);
+  assert.equal(r.value.call.sessionId, f.sessionId);
+});
+it('repair B1 handoff does not admit an unrelated earlier intake capture or altered effect target', () => {
+  const f = fixture(), input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
+  const p = command(f.root, 'intake', input).value.call;
+  captureOnly(f, p, actualRaw(processResult));
+  handoff(f);
+  assert.equal(command(f.root, 'tool-state', { subject: f.subject, callId: p.callId }).code, 1);
+  const g = fixture(), create = createPlan(g), state = captureOnly(g, create, { ...actualRaw({ id: 96 }), id: 96 });
+  const callPath = state.capture.path.replace('.capture.json', '.json');
+  const changed = JSON.parse(readFileSync(callPath, 'utf8'));
+  changed.effect.target.org = 'other-org';
+  writeFileSync(callPath, JSON.stringify(changed));
+  handoff(g);
+  assert.equal(command(g.root, 'tool-state', { subject: g.subject, callId: create.callId }).code, 1);
+});
 it('repair B1 MCP structured success and text success retain coherent real identities', () => {
   const f = fixture(), p = createPlan(f);
   const raw = { ...actualRaw({ id: 96 }), id: 96 };
