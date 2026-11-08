@@ -15,7 +15,7 @@ function decode(value: string): string {
   if (!decoded.trim() || /[\\/\u0000-\u001f\u007f]/.test(decoded) || decoded === '.' || decoded === '..') invalid('URL contains an empty or invalid identity segment');
   return decoded;
 }
-function adoUrl(input: string): { org: string; parts: string[] } {
+export function adoUrl(input: string): { org: string; parts: string[] } {
   let url: URL;
   try { url = new URL(input); } catch { return invalid('paste a full Azure DevOps URL'); }
   if (url.protocol !== 'https:' || url.password || url.port) invalid('use an HTTPS Azure DevOps URL without a password or custom port');

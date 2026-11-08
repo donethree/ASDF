@@ -15,6 +15,7 @@ import { runEngine } from './engine.ts';
 import { graphHash } from './engineTransitions.ts';
 import type { McpCapability, McpRuntime, McpCall } from './providerBridge.ts';
 import { validateNativeScheduleCall } from './nativeScheduler.ts';
+import { adoUrl } from './setupInputs.ts';
 
 export type NativeOperation = McpCapability['operation'] | 'observation' | 'read-pr' | 'process-source'
   | 'schedule-list' | 'schedule-create' | 'schedule-stop';
@@ -350,34 +351,51 @@ function resultUrls(data: any): string[] {
     ...(Array.isArray(node?.relations) ? node.relations.map((r: any) => r?.url) : []),
   ]).filter(u => typeof u === 'string'))] as string[];
 }
+function entitySelfUrls(data: any): string[] {
+  const nodes = [data, resultBody(data), resultEntity(data), ...resultRows(data)];
+  return [...new Set(nodes.flatMap(node => [node?.url, node?._links?.self?.href])
+    .filter(url => typeof url === 'string'))] as string[];
+}
+function ownUrlScope(data: any) {
+  return entitySelfUrls(data).flatMap(text => {
+    try { return [adoUrl(text)]; } catch { return []; }
+  });
+}
 function sourceOrgs(data: any): string[] {
   const nodes = [data, resultBody(data), resultEntity(data), ...resultRows(data)];
-  const found = nodes.flatMap(node => [node?.connection?.org, node?.org, node?.repository?.org]).filter(org => typeof org === 'string');
-  for (const url of resultUrls(data)) {
-    try {
-      const u = new URL(url);
-      if (u.hostname.toLowerCase() === 'dev.azure.com') found.push(decodeURIComponent(u.pathname.split('/')[1]));
-      else if (u.hostname.toLowerCase().endsWith('.visualstudio.com')) found.push(u.hostname.split('.')[0]);
-    } catch { /* not a provider URL */ }
-  }
+  const found = nodes.flatMap(node => [node?.connection?.org, node?.org, node?.scope?.org, node?.repository?.org])
+    .filter(org => typeof org === 'string');
+  found.push(...ownUrlScope(data).map(url => url.org));
   return [...new Set(found)];
 }
+const projectGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function sourceScope(data: any) {
   const nodes = [data, resultBody(data), resultEntity(data), ...resultRows(data)];
-  const projects = nodes.flatMap(node => [typeof node?.project === 'string' ? node.project : node?.project?.name,
-    node?.scope?.project, node?.fields?.['System.TeamProject'], node?.repository?.project?.name])
+  const projects = nodes.flatMap(node => [node?.project?.name, node?.fields?.['System.TeamProject'],
+    node?.repository?.project?.name]).filter(project => typeof project === 'string');
+  const projectIds = nodes.flatMap(node => [node?.projectId, node?.project?.id, node?.repository?.project?.id])
+    .filter(id => typeof id === 'string');
+  const selectors = nodes.flatMap(node => [node?.project, node?.scope?.project, node?.repository?.project])
     .filter(project => typeof project === 'string');
   const teams = nodes.flatMap(node => [typeof node?.team === 'string' ? node.team : node?.team?.name,
     node?.scope?.scope?.kind === 'team' ? node.scope.scope.team : undefined]).filter(team => typeof team === 'string');
-  for (const text of resultUrls(data)) {
-    try {
-      const u = new URL(text);
-      const part = u.hostname.toLowerCase() === 'dev.azure.com' ? u.pathname.split('/')[2]
-        : u.hostname.toLowerCase().endsWith('.visualstudio.com') ? u.pathname.split('/')[1] : undefined;
-      if (part && !part.startsWith('_')) projects.push(decodeURIComponent(part));
-    } catch { /* not structured scope evidence */ }
+  for (const url of ownUrlScope(data)) if (url.parts[0] && !url.parts[0].startsWith('_')) selectors.push(url.parts[0]);
+  for (const selector of selectors) {
+    if (projectGuid.test(selector)) projectIds.push(selector);
+    else projects.push(selector);
   }
-  return { projects: [...new Set(projects)], teams: [...new Set(teams)] };
+  return { projects: [...new Set(projects)], projectIds: [...new Set(projectIds)], teams: [...new Set(teams)] };
+}
+function projectConflict(source: ReturnType<typeof sourceScope>, wanted: unknown) {
+  if (source.projects.length > 1 || source.projectIds.length > 1) return true;
+  if (typeof wanted !== 'string') return false;
+  if (source.projects.includes(wanted) || source.projectIds.includes(wanted)) return false;
+  // A GUID alone does not contradict (or establish) a human project name.
+  return typeof wanted === 'string' && (projectGuid.test(wanted) ? source.projectIds.length > 0 : source.projects.length > 0);
+}
+function verifiedProject(source: ReturnType<typeof sourceScope>, wanted: unknown) {
+  return typeof wanted === 'string'
+    && (source.projects.includes(wanted) || source.projectIds.includes(wanted)) && !projectConflict(source, wanted);
 }
 function validateProjection(call: NativeCall, decoded: NativeResult, value: any) {
   const reject = (message: string): never => fail('ASDF_PROVIDER_NORMALIZATION', message);
@@ -465,8 +483,7 @@ export function submitNativeTool(input: unknown) {
   const actualScope = sourceScope(data);
   if (value.connection?.id !== call.tool.connectionId || !sourceOrgs(data).includes(value.connection?.org)
     || sourceOrgs(data).some(org => org !== value.connection?.org)
-    || value.scope?.org !== value.connection.org || !actualScope.projects.includes(value.scope?.project)
-    || actualScope.projects.some(project => project !== value.scope?.project)
+    || value.scope?.org !== value.connection.org || !verifiedProject(actualScope, value.scope?.project)
     || value.scope.scope?.kind === 'team' && !actualScope.teams.includes(value.scope.scope.team)) {
     fail('ASDF_PROVIDER_SCOPE_UNVERIFIED', 'positive organization/project/team evidence must come from the original result, not tool registration or desired arguments');
   }
@@ -509,18 +526,19 @@ export function captureNativeTool(input: unknown): { proof: FileProof } | null {
     const observedAt = new Date(v.timestamp).toISOString();
     atomicJson(callPath(call.subject, call.callId), { ...fresh, state: 'captured', capture: proof, observedAt, returnedId });
     if (call.effect && ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr'].includes(call.operation)) {
-      retainNativeEffectIdentity(call, proof, returnedId, observedAt, sourceOrgs(data));
+      retainNativeEffectIdentity(call, proof, returnedId, observedAt, data);
     }
     return { proof };
   });
 }
-function retainNativeEffectIdentity(call: NativeCall, original: FileProof, returnedId: number | null, observedAt: string, orgs: string[]) {
+function retainNativeEffectIdentity(call: NativeCall, original: FileProof, returnedId: number | null, observedAt: string, data: unknown) {
   const e = call.effect!, l = chatLocation(call.subject), s = readSnapshot(l)!;
   const wanted = e.target.org ?? (e.target.repository as any)?.org;
+  const wantedProject = e.target.project ?? (e.target.repository as any)?.project;
   const source = callPath(call.subject, call.callId).replace('.json', '.uncertain.json');
   atomicJson(source, { schemaVersion: 2, kind: 'effect-observation', subject: call.subject, effectId: e.effectId,
     operation: e.operation, outcome: 'uncertain', returnedId,
-    result: { scopeMismatch: orgs.some(org => org !== wanted),
+    result: { scopeMismatch: sourceOrgs(data).some(org => org !== wanted) || projectConflict(sourceScope(data), wantedProject),
       failure: { code: 'ASDF_NATIVE_NORMALIZATION_PENDING', message: 'Original result retained; typed normalization or exact reconciliation is pending.', original } },
     source: { kind: 'provider-result', id: call.callId, observedAt, complete: true } });
   const event = { schemaVersion: 2, eventId: `native-returned-${call.callId}`, subject: call.subject, expectedRevision: s.revision,

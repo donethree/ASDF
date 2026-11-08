@@ -533,3 +533,146 @@ it('repair B1 an original parent URL for a different entity cannot authorize the
   assert.equal(proposed.code, 1, JSON.stringify(proposed));
   assert.equal(proposed.value.error, 'ASDF_PROVIDER_NORMALIZATION');
 });
+function parentReadPlan(f: ReturnType<typeof fixture>) {
+  const input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
+  let p = command(f.root, 'intake', input);
+  captured(f, p.value.call, actualRaw(processResult), processResult);
+  p = command(f.root, 'intake', input);
+  captured(f, p.value.call, actualRaw(principal), principal);
+  p = command(f.root, 'intake', input);
+  assert.equal(p.value.call.operation, 'items');
+  return p.value.call;
+}
+function rawWorkItem(id: number, url: string, relations: object[] = []) {
+  return { id, rev: 4, url, _links: { self: { href: url } }, relations,
+    fields: { 'System.TeamProject': 'Storage', 'System.Title': 'Owned repair', 'System.WorkItemType': 'Task',
+      'System.AssignedTo': { descriptor: 'actual-immutable-owner', uniqueName: 'owner@example.test' },
+      'System.AreaPath': 'Storage\\Team', 'System.IterationPath': 'Storage\\Sprint 1', 'Custom.Cost': 3 } };
+}
+it('repair B1 fix 1 cross-project Hyperlink does not block browsing and owned adoption', () => {
+  const f = fixture(tools.filter(t => t.operation !== 'current-user'));
+  const owned = { ...parent, id: 82, title: 'Owned existing', assignee: 'owner@example.test', assignedToMe: true };
+  const raw = { ...owned, url: 'https://dev.azure.com/contoso/_apis/wit/workItems/82',
+    relations: [{ rel: 'Hyperlink', url: 'https://dev.azure.com/contoso/Other/_workitems/edit/999' }] };
+  const browse = { requestId: f.subject.id, operation: 'browse', scope, levelId: 'requirements' };
+  let p = command(f.root, 'intake', browse);
+  captured(f, p.value.call, actualRaw(processResult), processResult);
+  p = command(f.root, 'intake', browse);
+  captured(f, p.value.call, { items: [raw] }, { items: [owned], end: 'complete', nextCursor: null });
+  const done = command(f.root, 'intake', browse);
+  assert.equal(done.code, 0, JSON.stringify(done));
+  assert.equal(done.value.items[0].id, 82);
+  const select = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'requirements', existing: { id: 82 } };
+  p = command(f.root, 'intake', select);
+  captured(f, p.value.call, actualRaw(processResult), processResult);
+  p = command(f.root, 'intake', select);
+  captured(f, p.value.call, { complete: true, items: [raw] }, { complete: true, items: [owned] });
+  const preview = command(f.root, 'intake', select);
+  assert.equal(preview.code, 0, JSON.stringify(preview));
+  assert.equal(command(f.root, 'prepare', { subject: f.subject }).code, 0);
+  const capture = captureUserPrompt({ sessionId: f.sessionId, timestamp: Date.now(), cwd: f.ctx.src,
+    prompt: 'Select the exact owned existing work.' })!.proof;
+  const selected = command(f.root, 'respond', { subject: f.subject, questionId: preview.value.directive.questionId,
+    targetHash: preview.value.directive.target.hash, decision: 'select', answer: 'select', capture });
+  assert.equal(selected.code, 0, JSON.stringify(selected));
+  const adopted = command(f.root, 'run', { subject: f.subject });
+  assert.equal(adopted.code, 0, JSON.stringify(adopted));
+  assert.equal(adopted.value.workKey, 'ado:contoso:82');
+});
+it('repair B1 fix 1 remote cross-org links cannot poison an actual returned ID or its handoff reconciliation', () => {
+  const f = fixture(), p = createPlan(f);
+  const source = rawWorkItem(96, 'https://dev.azure.com/contoso/_apis/wit/workItems/96', [
+    { rel: 'System.LinkTypes.Remote.Dependency-Forward', url: 'https://dev.azure.com/other-org/Other/_apis/wit/workItems/999' },
+    { rel: 'AttachedFile', url: 'https://other-org.visualstudio.com/DefaultCollection/_apis/wit/attachments/fixture' },
+  ]);
+  const state = captureOnly(f, p, source), bytes = readFileSync(state.capture.path);
+  const effect = readSnapshot(requestLocation(f.subject.id))!.effects[p.effect.effectId];
+  assert.equal(effect.returnedId, 96);
+  assert.equal(JSON.parse(readFileSync(effect.source!.path, 'utf8')).result.scopeMismatch, false);
+  handoff(f);
+  assert.equal(command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: { outcome: 'uncertain', returnedId: 96, result: null } } }).code, 0);
+  let read = command(f.root, 'reconcile', { subject: f.subject });
+  assert.equal(read.code, 0, JSON.stringify(read));
+  captured(f, read.value.call, actualRaw(principal), principal);
+  read = command(f.root, 'reconcile', { subject: f.subject });
+  assert.equal(read.code, 0, JSON.stringify(read));
+  assert.equal(read.value.call.operation, 'read-effect');
+  assert.equal(read.value.call.arguments.id, 96);
+  const item = { ...parent, id: 96, type: 'Task', title: 'Owned repair', assignee: 'owner@example.test',
+    assignedToMe: true, fields: { 'Custom.Cost': 3 } };
+  captured(f, read.value.call, source, { item, assignedIdentity: { scheme: 'ado-subject-descriptor', id: 'actual-immutable-owner' } });
+  const settled = command(f.root, 'reconcile', { subject: f.subject });
+  assert.equal(settled.code, 0, JSON.stringify(settled));
+  assert.equal(readSnapshot(requestLocation(f.subject.id))!.effects[p.effect.effectId].status, 'confirmed');
+  assert.deepEqual(readFileSync(state.capture.path), bytes);
+});
+it('repair B1 fix 1 a foreign own entity stays foreign despite requested-org links and diagnostics', () => {
+  const f = fixture(), p = createPlan(f);
+  const source = { ...rawWorkItem(96, 'https://other-org.visualstudio.com/DefaultCollection/_apis/wit/workItems/96', [
+    { rel: 'Hyperlink', url: 'https://dev.azure.com/contoso/Storage/_workitems/edit/96' },
+  ]), diagnostics: { org: 'contoso', project: 'Storage' } };
+  const state = captureOnly(f, p, source);
+  assert.equal(state.returnedId, 96);
+  const effect = readSnapshot(requestLocation(f.subject.id))!.effects[p.effect.effectId];
+  assert.equal(JSON.parse(readFileSync(effect.source!.path, 'utf8')).result.scopeMismatch, true);
+  const proposed = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: { outcome: 'uncertain', returnedId: 96, result: null } } });
+  assert.equal(proposed.code, 1, JSON.stringify(proposed));
+  assert.equal(command(f.root, 'reconcile', { subject: f.subject }).value.error, 'ASDF_PROVIDER_SCOPE');
+});
+it('repair B1 fix 1 an actual foreign own project poisons no requested-project lookup', () => {
+  const f = fixture(), p = createPlan(f);
+  const source = rawWorkItem(96, 'https://dev.azure.com/contoso/Other/_apis/wit/workItems/96', [
+    { rel: 'Hyperlink', url: 'https://dev.azure.com/contoso/Storage/_workitems/edit/96' },
+  ]);
+  source.fields['System.TeamProject'] = 'Other';
+  const state = captureOnly(f, p, source);
+  assert.equal(state.returnedId, 96);
+  const effect = readSnapshot(requestLocation(f.subject.id))!.effects[p.effect.effectId];
+  assert.equal(JSON.parse(readFileSync(effect.source!.path, 'utf8')).result.scopeMismatch, true);
+  assert.equal(command(f.root, 'reconcile', { subject: f.subject }).value.error, 'ASDF_PROVIDER_SCOPE');
+});
+const projectId = '11111111-1111-4111-8111-111111111111';
+for (const [label, url, metadata, want] of [
+  ['organization-level self with TeamProject', 'https://dev.azure.com/contoso/_apis/wit/workItems/81', {}, 0],
+  ['named project self', 'https://dev.azure.com/contoso/Storage/_apis/wit/workItems/81', {}, 0],
+  ['GUID self with actual TeamProject name', `https://dev.azure.com/contoso/${projectId}/_apis/wit/workItems/81`, {}, 0],
+  ['observed name and ID mapping', `https://dev.azure.com/contoso/${projectId}/_apis/wit/workItems/81`,
+    { project: { name: 'Storage', id: projectId } }, 0],
+  ['contradictory explicit project ID', `https://dev.azure.com/contoso/${projectId}/_apis/wit/workItems/81`,
+    { project: { name: 'Storage', id: '22222222-2222-4222-8222-222222222222' } }, 1],
+  ['GUID alone does not establish a project name', `https://dev.azure.com/contoso/${projectId}/_apis/wit/workItems/81`,
+    { fields: {} }, 1],
+  ['legacy collection-level self', 'https://contoso.visualstudio.com/DefaultCollection/_apis/wit/workItems/81', {}, 0],
+  ['legacy collection plus named project', 'https://contoso.visualstudio.com/DefaultCollection/Storage/_apis/wit/workItems/81', {}, 0],
+  ['legacy named project without collection', 'https://contoso.visualstudio.com/Storage/_apis/wit/workItems/81', {}, 0],
+  ['foreign own project name', 'https://dev.azure.com/contoso/Other/_apis/wit/workItems/81', {}, 1],
+  ['contradictory explicit project name', 'https://dev.azure.com/contoso/Storage/_apis/wit/workItems/81',
+    { project: { name: 'Other' } }, 1],
+] as const) {
+  it(`repair B1 fix 1 source scope ${label}`, () => {
+    const f = fixture(), p = parentReadPlan(f);
+    const actual = { ...rawWorkItem(81, url), ...metadata };
+    const state = captureOnly(f, p, { complete: true, items: [actual] });
+    const submitted = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+      value: { connection, scope, result: { complete: true, items: [parent], url } } });
+    assert.equal(submitted.code, want, JSON.stringify(submitted));
+    if (want) assert.equal(submitted.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
+    assert.equal(command(f.root, 'tool-state', { subject: f.subject, callId: p.callId }).value.capture.sha256, state.capture.sha256);
+  });
+}
+it('repair B1 fix 1 mixed own-entity scopes cannot be normalized as one requested project', () => {
+  const f = fixture(), input = { requestId: f.subject.id, operation: 'browse', scope, levelId: 'requirements' };
+  let p = command(f.root, 'intake', input);
+  captured(f, p.value.call, actualRaw(processResult), processResult);
+  p = command(f.root, 'intake', input);
+  const state = captureOnly(f, p.value.call, { items: [parent, {
+    ...parent, id: 82, org: 'other-org', url: 'https://dev.azure.com/other-org/Storage/_apis/wit/workItems/82',
+    relations: [{ rel: 'Hyperlink', url: 'https://dev.azure.com/contoso/Storage/_workitems/edit/82' }],
+  }] });
+  const proposed = command(f.root, 'tool-submit', { subject: f.subject, callId: p.value.call.callId, capture: state.capture,
+    value: { connection, scope, result: { items: [parent], end: 'unknown', nextCursor: null } } });
+  assert.equal(proposed.code, 1, JSON.stringify(proposed));
+  assert.equal(proposed.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
+});

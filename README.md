@@ -252,6 +252,9 @@ are supported. Actual IDs survive before normalization; unsupported IDs,
 assignee identities and relation URLs are refused before the projection is
 frozen, so a corrected source-bound submission remains possible. Failed or
 ambiguous originals never become success or proof that a write did not happen.
+Scope comes from the item's own self URLs and structured organization/project
+facts, not Hyperlinks, remote relations or attachments. Project names and IDs
+remain distinct evidence; a GUID URL alone cannot establish a project name.
 
 Re-run the same command to edit setup. All valid configuration updates are
 allowed, including context, checkout, organization and branch-user changes,
