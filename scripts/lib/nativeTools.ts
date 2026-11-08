@@ -1,0 +1,306 @@
+// The parent agent calls its discovered host tools. This module binds only the
+// selected pending call and retains the original hook payload before projection.
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { atomicJson, withDirectoryGuard } from './localState.ts';
+import { chatLocation, selectedConversation } from './engineNativeChat.ts';
+import { enginePath, readSnapshot } from './engineStore.ts';
+import { fingerprint, verifyProof } from './engineEvidence.ts';
+import { canonical, hashContent } from './harness.ts';
+import { contextPath } from './settings.ts';
+import { record, parseSubject, parseProof, string, type Subject, type FileProof, type ActionTicket } from './engineTypes.ts';
+import { fail, AsdfError } from './util.ts';
+import { runEngine } from './engine.ts';
+import { graphHash } from './engineTransitions.ts';
+import type { McpCapability, McpRuntime, McpCall } from './providerBridge.ts';
+
+export type NativeOperation = McpCapability['operation'] | 'observation' | 'read-pr' | 'process-source'
+  | 'schedule-list' | 'schedule-create' | 'schedule-stop';
+export interface NativeTool extends Omit<McpCapability, 'operation'> {
+  operation: NativeOperation; toolName: string; inputSchema: Record<string, any>;
+  reads?: { toolName: string; inputSchema: Record<string, any>; arguments: Record<string, unknown> }[];
+}
+interface NativeCall {
+  schemaVersion: 2; kind: 'native-tool-call'; callId: string; subject: Subject; sessionId: string;
+  selectionId: string; jobId: string; operation: NativeOperation; toolName: string;
+  arguments: Record<string, unknown>; tool: NativeTool; state: 'prepared' | 'invoked' | 'captured' | 'normalized';
+  effect?: NonNullable<ActionTicket['effect']>;
+  capture?: FileProof; normalized?: FileProof; observedAt?: string; returnedId?: number | null;
+}
+function root(subject: Subject) { return enginePath(chatLocation(subject), 'engine', 'native-tools'); }
+function registry(subject: Subject) { return join(root(subject), 'tools.json'); }
+function callPath(subject: Subject, callId: string) {
+  if (!/^[0-9a-f]{64}$/.test(callId)) fail('ASDF_NATIVE_BINDING', 'use the exact prepared call ID');
+  return join(root(subject), 'calls', `${callId}.json`);
+}
+function activeIndex(sessionId: string) {
+  return join(contextPath(), 'host-captures', 'native-tools', `${hashContent(sessionId)}.json`);
+}
+function selected(subject: Subject) {
+  const l = chatLocation(subject), s = readSnapshot(l), c = s?.nativeConversation;
+  const current = c && selectedConversation(c.sessionId);
+  if (!c || !current || canonical(current.location.subject) !== canonical(subject) || current.selected.selectionId !== c.selectionId) {
+    fail('ASDF_NATIVE_BINDING', 'explicitly select this request/work in its actual native conversation first');
+  }
+  return c;
+}
+function readCall(subject: Subject, id: string): NativeCall {
+  const call = JSON.parse(readFileSync(callPath(subject, id), 'utf8')) as NativeCall;
+  if (call.schemaVersion !== 2 || call.kind !== 'native-tool-call' || call.callId !== id || canonical(call.subject) !== canonical(subject)) {
+    fail('ASDF_NATIVE_BINDING', 'pending call identity differs');
+  }
+  return call;
+}
+function current(call: NativeCall) {
+  const c = selected(call.subject);
+  if (c.sessionId !== call.sessionId || c.selectionId !== call.selectionId) fail('ASDF_NATIVE_BINDING', 'pending call belongs to the earlier selection; reconcile its original result before rebinding');
+}
+// Validate the discovered wire shape, not a guessed signature. Unknown schema
+// assertions are refused rather than silently treated as supported.
+export function validateNativeArguments(schema: Record<string, any>, value: unknown, path = 'arguments'): void {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) fail('ASDF_NATIVE_SCHEMA', 'actual object input schema required');
+  const supported = ['type', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const', 'anyOf', 'oneOf',
+    'minItems', 'maxItems', 'minLength', 'maxLength', 'minimum', 'maximum', 'not', 'description', 'default', 'title', '$schema'];
+  for (const key of Object.keys(schema)) if (!supported.includes(key)) fail('ASDF_NATIVE_SCHEMA', `unsupported discovered schema constraint ${key}`);
+  if (schema.anyOf || schema.oneOf) {
+    const branches = schema.anyOf ?? schema.oneOf;
+    const matches = branches.filter((s: any) => { try { validateNativeArguments(s, value, path); return true; } catch { return false; } });
+    if (!matches.length || schema.oneOf && matches.length !== 1) fail('ASDF_NATIVE_SCHEMA', `${path} does not match the discovered alternatives`);
+  }
+  if (schema.not) {
+    let matches = false;
+    try { validateNativeArguments(schema.not, value, path); matches = true; } catch { /* excluded branch did not match */ }
+    if (matches) fail('ASDF_NATIVE_SCHEMA', `${path} matches an excluded shape`);
+  }
+  const types = schema.type === undefined ? [] : Array.isArray(schema.type) ? schema.type : [schema.type];
+  const type = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+  if (types.length && !types.some((t: string) => t === type || t === 'integer' && Number.isSafeInteger(value))) fail('ASDF_NATIVE_SCHEMA', `${path} has the wrong wire type`);
+  if (schema.enum && !schema.enum.some((v: unknown) => canonical(v) === canonical(value))
+    || Object.hasOwn(schema, 'const') && canonical(schema.const) !== canonical(value)) fail('ASDF_NATIVE_SCHEMA', `${path} is not an advertised value`);
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const v = value as Record<string, unknown>;
+    for (const name of schema.required ?? []) if (!Object.hasOwn(v, name)) fail('ASDF_NATIVE_SCHEMA', `${path}.${name} is required`);
+    for (const [name, item] of Object.entries(v)) {
+      if (schema.properties?.[name]) validateNativeArguments(schema.properties[name], item, `${path}.${name}`);
+      else if (schema.additionalProperties === false) fail('ASDF_NATIVE_SCHEMA', `${path}.${name} is not advertised`);
+      else if (typeof schema.additionalProperties === 'object') validateNativeArguments(schema.additionalProperties, item, `${path}.${name}`);
+    }
+  }
+  if (Array.isArray(value)) {
+    if (value.length < (schema.minItems ?? 0) || value.length > (schema.maxItems ?? Infinity)) fail('ASDF_NATIVE_SCHEMA', `${path} has an unsupported array length`);
+    if (schema.items) value.forEach((v, n) => validateNativeArguments(schema.items, v, `${path}[${n}]`));
+  }
+  if (typeof value === 'string' && (value.length < (schema.minLength ?? 0) || value.length > (schema.maxLength ?? Infinity))
+    || typeof value === 'number' && (value < (schema.minimum ?? -Infinity) || value > (schema.maximum ?? Infinity))) fail('ASDF_NATIVE_SCHEMA', `${path} is outside the advertised bounds`);
+}
+export function registerNativeTools(input: unknown) {
+  const v = record(input, ['subject', 'tools'], 'discovered native tools'), subject = parseSubject(v.subject), c = selected(subject);
+  if (!Array.isArray(v.tools)) fail('ASDF_NATIVE_SCHEMA', 'actual tool definitions must be an array');
+  const ids = new Set<string>();
+  for (const t of v.tools as NativeTool[]) {
+    record(t, ['id', 'connectionId', 'operation', 'parameters', 'fixed', 'fields', 'fieldFormat', 'assignmentFormats',
+      'parent', 'relation', 'toolName', 'inputSchema', 'reads'], 'discovered native binding');
+    string(t.id, 'opaque capability ID'); string(t.connectionId, 'actual transport ID'); string(t.toolName, 'actual tool name');
+    if (ids.has(t.id) || !t.inputSchema || !t.parameters || !t.fixed) fail('ASDF_NATIVE_SCHEMA', 'unique binding and actual wire schema required');
+    ids.add(t.id);
+    for (const name of [...Object.keys(t.fixed), ...Object.values(t.parameters)]) {
+      if (!t.inputSchema.properties?.[name]) fail('ASDF_NATIVE_SCHEMA', `binding argument ${name} is absent from its discovered schema`);
+    }
+    for (const read of t.reads ?? []) validateNativeArguments(read.inputSchema, read.arguments);
+  }
+  const value = { schemaVersion: 2, kind: 'native-tool-registry', subject, sessionId: c.sessionId,
+    selectionId: c.selectionId, tools: v.tools };
+  atomicJson(registry(subject), value);
+  return { registered: v.tools.length, source: fingerprint(registry(subject)), scopeVerified: false, principalVerified: false };
+}
+export function nativeTools(subject: Subject): NativeTool[] {
+  const c = selected(subject);
+  if (!existsSync(registry(subject))) fail('ASDF_PROVIDER_CAPABILITY', 'discover/register the actual native tools; local work remains available');
+  const r = JSON.parse(readFileSync(registry(subject), 'utf8'));
+  if (r.sessionId !== c.sessionId || r.selectionId !== c.selectionId) fail('ASDF_PROVIDER_CAPABILITY', 'rediscover the capabilities of the newly selected native conversation');
+  return r.tools;
+}
+export class NativeToolNeeded extends AsdfError {
+  call: NativeCall;
+  constructor(call: NativeCall) {
+    super('ASDF_NATIVE_TOOL_NEEDED', 'Invoke/capture only the exact prepared host call.');
+    this.call = call;
+  }
+}
+export function nativeNeeded(error: unknown) {
+  return error instanceof NativeToolNeeded ? { status: error.call.state === 'prepared' ? 'tool-needed'
+    : error.call.capture ? 'normalization-needed' : 'awaiting-tool-result', call: error.call,
+    next: error.call.state === 'prepared' ? 'controller tool-start, then invoke these exact native arguments'
+      : error.call.capture ? 'controller tool-submit with the original capture and typed projection' : 'retain/reconcile the original outcome; do not invoke it again' } : null;
+}
+export function nativeJob(subject: Subject, jobId: string) {
+  return join(root(subject), 'jobs', `${hashContent(jobId)}.json`);
+}
+export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNullable<ActionTicket['effect']>): McpRuntime {
+  const tools = nativeTools(subject);
+  async function one(tool: NativeTool, args: Record<string, unknown>, operation = tool.operation, mutation = effect) {
+    validateNativeArguments(tool.inputSchema, args);
+    const c = selected(subject), callId = hashContent(canonical({ subject, selectionId: c.selectionId, jobId, tool, args, operation }));
+    const path = callPath(subject, callId);
+    const call: NativeCall = existsSync(path) ? readCall(subject, callId) : { schemaVersion: 2, kind: 'native-tool-call',
+      callId, subject, sessionId: c.sessionId, selectionId: c.selectionId, jobId, operation,
+      toolName: tool.toolName, arguments: args, tool, state: 'prepared', ...(mutation ? { effect: mutation } : {}) };
+    current(call);
+    if (!existsSync(path)) {
+      const index = activeIndex(c.sessionId);
+      if (existsSync(index)) {
+        const prior = JSON.parse(readFileSync(index, 'utf8'));
+        const pending = readCall(prior.subject, prior.callId);
+        if (pending.state !== 'normalized' && !(pending.effect && mutation?.effectId === pending.effect.effectId
+          && jobId.startsWith('reconcile:'))) fail('ASDF_NATIVE_PENDING', 'one exact host outcome is unresolved; capture/normalize/reconcile it before another call');
+      }
+      atomicJson(path, call);
+      atomicJson(index, { schemaVersion: 2, kind: 'native-pending-index', subject, callId, sessionId: c.sessionId });
+    }
+    if (!call.normalized) throw new NativeToolNeeded(call);
+    const raw = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.capture!), 'utf8'));
+    const normalized = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.normalized), 'utf8'));
+    if (canonical(normalized.capture) !== canonical(call.capture)) fail('ASDF_NATIVE_BINDING', 'normalization lost its original source');
+    const returned: McpCall = { ...normalized.value, observedAt: call.observedAt!,
+      original: { route: 'postToolUse', payload: raw.payload, capture: call.capture } };
+    return returned;
+  }
+  return {
+    discover: async () => tools.filter(t => !t.operation.startsWith('schedule-') && !['observation', 'read-pr', 'process-source'].includes(t.operation)) as McpCapability[],
+    async call(capability, args) {
+      const tool = tools.find(t => t.id === capability.id);
+      if (!tool || canonical(tool) !== canonical(capability)) fail('ASDF_NATIVE_BINDING', 'selected tool binding changed');
+      const auxiliary: FileProof[] = [];
+      for (const read of tool.reads ?? []) {
+        const r = await one({ ...tool, toolName: read.toolName, inputSchema: read.inputSchema }, read.arguments, 'process-source', undefined);
+        auxiliary.push((r.original as any).capture);
+      }
+      const result = await one(tool, args);
+      if (auxiliary.length) (result.original as any).sources = auxiliary;
+      return result;
+    },
+    normalize: (_capability, call) => call.result,
+  };
+}
+export function nativeToolState(input: unknown) {
+  const v = record(input, ['subject', 'callId'], 'native call selection'), subject = parseSubject(v.subject);
+  const call = readCall(subject, v.callId);
+  current(call);
+  return call;
+}
+export function startNativeTool(input: unknown) {
+  const call = nativeToolState(input), path = callPath(call.subject, call.callId);
+  return withDirectoryGuard(`${path}.guard`, () => {
+    const fresh = readCall(call.subject, call.callId);
+    if (fresh.state !== 'prepared') fail('ASDF_NATIVE_INVOCATION_UNCERTAIN', 'this exact host call may have run; retain/reconcile its original outcome, never invoke twice');
+    if (call.effect && ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr'].includes(call.operation)) {
+      const e = readSnapshot(chatLocation(call.subject))?.effects[call.effect.effectId];
+      if (!e || e.actionId !== call.effect.actionId || !['prepared', 'uncertain'].includes(e.status)) fail('ASDF_ENGINE_EFFECT', 'start the exact engine effect before the real mutation');
+    }
+    atomicJson(path, { ...fresh, state: 'invoked' });
+    return { status: 'invoke-once', callId: call.callId, toolName: call.toolName, arguments: call.arguments };
+  });
+}
+export function nativeResultData(payload: any): unknown {
+  const text = payload.toolResult?.textResultForLlm;
+  if (typeof text !== 'string') return text;
+  try { return JSON.parse(text); } catch { return text; }
+}
+function strings(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap(strings);
+  return value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
+}
+function observedOrgs(raw: unknown) {
+  const found = strings(raw).flatMap(text => {
+    try {
+      const u = new URL(text);
+      return u.hostname.toLowerCase() === 'dev.azure.com' ? [decodeURIComponent(u.pathname.split('/')[1])]
+        : u.hostname.toLowerCase().endsWith('.visualstudio.com') ? [u.hostname.split('.')[0]] : [];
+    } catch { return []; }
+  });
+  const org = (raw as any)?.connection?.org ?? (raw as any)?.org;
+  if (typeof org === 'string') found.push(org);
+  return [...new Set(found)];
+}
+export function submitNativeTool(input: unknown) {
+  const v = record(input, ['subject', 'callId', 'capture', 'value'], 'typed native normalization'), subject = parseSubject(v.subject);
+  const call = readCall(subject, v.callId); current(call);
+  const capture = parseProof(v.capture), l = chatLocation(subject);
+  if (!call.capture || canonical(call.capture) !== canonical(capture)) fail('ASDF_NATIVE_BINDING', 'submit the original capture of this exact pending call');
+  const raw = JSON.parse(readFileSync(verifyProof(l, capture), 'utf8'));
+  const value = record(v.value, ['connection', 'scope', 'result'], 'actual scoped native result'), data = nativeResultData(raw.payload);
+  if (call.operation.startsWith('schedule-')) fail('ASDF_NATIVE_BINDING', 'scheduler results use their bounded inventory/ID owner, not provider normalization');
+  if (value.connection?.id !== call.tool.connectionId || !observedOrgs(data).includes(value.connection?.org)
+    || value.scope?.org !== value.connection.org || !strings(data).some(s => s === value.scope?.project
+      || s.includes(`/${encodeURIComponent(value.scope?.project)}/`) || s.includes(`/${value.scope?.project}/`))
+    || value.scope.scope?.kind === 'team' && !strings(data).includes(value.scope.scope.team)) {
+    fail('ASDF_PROVIDER_SCOPE_UNVERIFIED', 'positive organization/project/team evidence must come from the original result, not tool registration or desired arguments');
+  }
+  if (call.operation === 'current-user') {
+    const identity = value.result;
+    if (!strings(data).includes(identity?.id) || !strings(data).includes(identity?.assignment?.value)) {
+      fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'current principal and accepted assignment token must be present in the actual current-principal result');
+    }
+  }
+  const path = callPath(subject, call.callId).replace('.json', '.normalized.json');
+  const body = { schemaVersion: 2, kind: 'native-tool-normalization', subject, callId: call.callId, capture, value };
+  if (existsSync(path) && canonical(JSON.parse(readFileSync(path, 'utf8'))) !== canonical(body)) fail('ASDF_NATIVE_REPLAY', 'original normalization is immutable; reconcile with a new exact read');
+  if (!existsSync(path)) atomicJson(path, body);
+  atomicJson(callPath(subject, call.callId), { ...call, state: 'normalized', normalized: fingerprint(path) });
+  return { status: 'normalized', callId: call.callId, source: fingerprint(path), original: capture };
+}
+export function captureNativeTool(input: unknown): { proof: FileProof } | null {
+  const v = input as any;
+  if (!v || v.agentId || v.parentAgentId || typeof v.sessionId !== 'string') return null;
+  const selected = selectedConversation(v.sessionId), index = selected && activeIndex(v.sessionId);
+  if (!index || !existsSync(index)) return null;
+  const pending = JSON.parse(readFileSync(index, 'utf8'));
+  if (canonical(pending.subject) !== canonical(selected!.location.subject)) return null;
+  const call = readCall(pending.subject, pending.callId);
+  current(call);
+  let args = v.toolArgs;
+  try { if (typeof args === 'string') args = JSON.parse(args); } catch { return null; }
+  if (v.toolName !== call.toolName || canonical(args) !== canonical(call.arguments)) return null;
+  const path = callPath(call.subject, call.callId).replace('.json', '.capture.json');
+  return withDirectoryGuard(`${path}.guard`, () => {
+    const fresh = readCall(call.subject, call.callId);
+    if (fresh.state === 'prepared') fail('ASDF_NATIVE_BINDING', 'register exact invocation with tool-start before using the host tool');
+    const body = { schemaVersion: 2, kind: 'native-tool-capture', observerId: call.callId, subject: call.subject,
+      callId: call.callId, callIdSource: 'observer', payload: input };
+    if (existsSync(path)) {
+      if (canonical(JSON.parse(readFileSync(path, 'utf8'))) !== canonical(body)) fail('ASDF_NATIVE_REPLAY', 'another result cannot replace the original host capture');
+      return { proof: fingerprint(path) };
+    }
+    atomicJson(path, body);
+    const proof = fingerprint(path), data = nativeResultData(v) as any;
+    const returnedId = [data?.id, data?.returnedId, data?.pullRequestId, data?.data?.id, data?.data?.pullRequestId]
+      .find(id => Number.isSafeInteger(id) && id > 0) ?? null;
+    const observedAt = new Date(v.timestamp).toISOString();
+    atomicJson(callPath(call.subject, call.callId), { ...fresh, state: 'captured', capture: proof, observedAt, returnedId });
+    if (call.effect && ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr'].includes(call.operation)) {
+      retainNativeEffectIdentity(call, proof, returnedId, observedAt, observedOrgs(data));
+    }
+    return { proof };
+  });
+}
+function retainNativeEffectIdentity(call: NativeCall, original: FileProof, returnedId: number | null, observedAt: string, orgs: string[]) {
+  const e = call.effect!, l = chatLocation(call.subject), s = readSnapshot(l)!;
+  const wanted = e.target.org ?? (e.target.repository as any)?.org;
+  const source = callPath(call.subject, call.callId).replace('.json', '.uncertain.json');
+  atomicJson(source, { schemaVersion: 2, kind: 'effect-observation', subject: call.subject, effectId: e.effectId,
+    operation: e.operation, outcome: 'uncertain', returnedId,
+    result: { scopeMismatch: orgs.length > 0 && !orgs.includes(wanted as string),
+      failure: { code: 'ASDF_NATIVE_NORMALIZATION_PENDING', message: 'Original result retained; typed normalization or exact reconciliation is pending.', original } },
+    source: { kind: 'provider-result', id: call.callId, observedAt, complete: true } });
+  const event = { schemaVersion: 2, eventId: `native-returned-${call.callId}`, subject: call.subject, expectedRevision: s.revision,
+    graphHash: graphHash(s.plan), stageId: e.stageId, attemptId: e.attemptId, actionId: e.actionId,
+    kind: 'effect-result', effectId: e.effectId, outcome: 'uncertain', returnedId, source: fingerprint(source) };
+  const result = runEngine(['report', '-File', saveNative(l.subject, `${call.callId}.uncertain.event.json`, event).path]);
+  if (result.exitCode) throw Object.assign(new Error(result.output), JSON.parse(result.output));
+}
+export function saveNative(subject: Subject, name: string, body: unknown) {
+  const path = join(root(subject), name);
+  atomicJson(path, body); return fingerprint(path);
+}

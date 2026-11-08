@@ -16,14 +16,15 @@ import type { Invocation } from './controller.ts';
 
 export interface McpCapability {
   id: string; connectionId: string;
-  operation: 'process' | 'page' | 'items' | 'current-user' | 'create-ado-work' | 'link-ado-parent' | 'read-effect' | 'create-pr' | 'merge-pr';
-  parameters: Partial<Record<'org' | 'project' | 'type' | 'fields' | 'id' | 'parentId' | 'relation' | 'level' | 'cursor' | 'breadcrumb', string>>;
+  operation: 'process' | 'page' | 'items' | 'current-user' | 'create-ado-work' | 'link-ado-parent' | 'read-effect' | 'create-pr' | 'merge-pr' | 'pr-target';
+  parameters: Partial<Record<'org' | 'project' | 'type' | 'fields' | 'id' | 'parentId' | 'relation' | 'level' | 'cursor' | 'breadcrumb'
+    | 'repository' | 'sourceRef' | 'targetRef' | 'title' | 'description', string>>;
   fixed: Record<string, unknown>;
   fields?: string[]; fieldFormat?: 'object' | 'name-value-array'; assignmentFormats?: CurrentUser['assignment']['format'][];
   parent?: boolean; relation?: string;
 }
 export interface McpCall {
-  connection: Connection; scope: WatchSource; observedAt: string; nativeCallId?: string; result: unknown;
+  connection: Connection; scope: WatchSource; observedAt: string; nativeCallId?: string; result: unknown; original?: unknown;
 }
 export interface McpRuntime {
   discover(): Promise<McpCapability[]>;
@@ -35,7 +36,7 @@ function select(capabilities: McpCapability[], operation: McpCapability['operati
   if (found.length !== 1) fail('ASDF_PROVIDER_CAPABILITY', `one actual ${operation} binding is required; discovered ${found.length}`);
   return found[0];
 }
-function argumentsFor(c: McpCapability, values: Record<string, unknown>) {
+export function argumentsFor(c: McpCapability, values: Record<string, unknown>) {
   const args = { ...c.fixed };
   for (const [key, value] of Object.entries(values)) {
     if (value === null || value === undefined || Array.isArray(value) && value.length === 0) continue;
@@ -130,7 +131,7 @@ export async function intakeBridge(input: unknown, runtime: McpRuntime): Promise
   if (result.exitCode) throw Object.assign(new Error(result.output), JSON.parse(result.output));
   return { mutation: JSON.parse(result.output), directive: JSON.parse(runEngine(['next', '-Request', v.requestId]).output) };
 }
-export async function preflightProviderEffect(effect: NonNullable<ActionTicket['effect']>, runtime: McpRuntime) {
+export async function preflightProviderEffect(effect: NonNullable<ActionTicket['effect']>, runtime: McpRuntime, refreshIdentity = false) {
   if (effect.subject.kind !== 'request') fail('ASDF_PROVIDER_CAPABILITY', 'this MCP bridge requires an intake request; supply the selected PR host adapter');
   const snapshot = readSnapshot(requestLocation(effect.subject.id));
   if (snapshot?.plan.mode !== 'request' || !snapshot.plan.intake) fail('ASDF_INTAKE_REQUEST', 'exact admitted preview required');
@@ -141,7 +142,16 @@ export async function preflightProviderEffect(effect: NonNullable<ActionTicket['
   argumentsFor(capability, effect.operation === 'create-ado-work'
     ? { org: p.destination.org, project: p.destination.project, type: p.type, fields: effect.inputs.fields, parentId: effect.target.parentId }
     : { org: p.destination.org, project: p.destination.project, id: effect.target.id, parentId: effect.target.parentId, relation: effect.target.relation });
-  if (p.mode === 'create') select(capabilities, 'current-user');
+  if (p.mode === 'create') {
+    const user = select(capabilities, 'current-user');
+    if (refreshIdentity) {
+      const preview = JSON.parse(readFileSync(verifyProof(requestLocation(effect.subject.id), effect.inputs.preview as FileProof), 'utf8'));
+      const identity = JSON.parse(readFileSync(verifyProof(requestLocation(effect.subject.id), preview.identity), 'utf8'));
+      verifyProof(requestLocation(effect.subject.id), identity.source.capture);
+      const refreshed = await call(runtime, requestLocation(effect.subject.id).root, user, { org: p.destination.org }, p.destination);
+      if (canonical(refreshed.value) !== canonical(identity.currentUser)) fail('ASDF_INTAKE_IDENTITY_BINDING', 'actual current principal/assignment changed; no provider mutation was started');
+    }
+  }
 }
 export async function providerEffectBridge(i: Invocation, reconcile: boolean, runtime: McpRuntime): Promise<FileProof> {
   const effect = i.ticket.effect!;
@@ -186,6 +196,7 @@ export async function providerEffectBridge(i: Invocation, reconcile: boolean, ru
   let returned;
   try { returned = await call(runtime, l.root, capability, values, p.destination); }
   catch (error) {
+    if ((error as any).code === 'ASDF_NATIVE_TOOL_NEEDED') throw error;
     const e = error as any, observationId = randomUUID(), observedAt = new Date().toISOString();
     const actualId = e.returnedId ?? id ?? null;
     const original = e.original ?? save(l.root, 'effect-call-error', { schemaVersion: 2, kind: 'mcp-call-failure', capability,

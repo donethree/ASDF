@@ -31,6 +31,8 @@ import { verificationPolicy } from './verification.ts';
 import { selectedConversation, publishConversationIndex, promptPayload, retainPrompt, retainSelectedPrompt, retainSelectionEntry,
   conversationIndexMatches, originalConversationEntry } from './engineNativeChat.ts';
 import { parseHostReturn, nativeTaskReturn, parseTerminalReturn as terminalReturn, nativeStartAcknowledgement } from './controllerReturn.ts';
+import { registerNativeTools, nativeRuntime, nativeTools, nativeJob, nativeNeeded, captureNativeTool,
+  startNativeTool, nativeToolState, submitNativeTool } from './nativeTools.ts';
 
 type RunDirective = Extract<Directive, { kind: 'run-stage' }>;
 export interface Invocation {
@@ -677,7 +679,7 @@ export function bindControllerSession(input: unknown) {
 export function captureToolResult(input: unknown): { proof: FileProof } | null {
   const v = record(input, ['sessionId', 'timestamp', 'cwd', 'toolName', 'toolArgs', 'toolResult',
     'agentId', 'agentType', 'parentAgentId'], 'documented postToolUse payload');
-  if (v.toolName !== 'task') return null;
+  if (v.toolName !== 'task') return captureNativeTool(input);
   let args = v.toolArgs;
   if (typeof args === 'string') {
     try { args = JSON.parse(args); }
@@ -885,6 +887,51 @@ export async function refreshController(subject: Subject, host: ControllerHost) 
     kind: 'observation', source: fingerprint(source) };
   return { mutation: engine('observe', subject, event), directive: engine('next', subject) };
 }
+async function nativeIntake(input: any) {
+  const subject: Subject = { kind: 'request', id: input.requestId };
+  const jobId = `intake:${hashContent(canonical(input))}`, path = nativeJob(subject, jobId);
+  if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8')).result;
+  const result = await intakeBridge(input, nativeRuntime(subject, jobId));
+  atomicJson(path, { schemaVersion: 2, kind: 'native-job-result', subject, jobId, result });
+  return result;
+}
+async function nativeEffect(subject: Subject, reconcile: boolean, base?: string) {
+  const l = location(subject), d: Directive = engine('next', subject), s = readSnapshot(l)!;
+  const effect = d.kind === 'run-stage' ? d.ticket.effect : d.kind === 'reconcile' ? s.effects[d.id] : null;
+  if (!effect || ['create-local-work', 'adopt-ado-work'].includes(effect.operation)) {
+    return reconcile ? reconcileController(subject) : runController(subject, {}, base);
+  }
+  const jobId = `${reconcile ? 'reconcile' : 'effect'}:${effect.effectId}${reconcile ? `:${s.revision}` : ''}`;
+  const runtime = nativeRuntime(subject, jobId, effect), resultPath = nativeJob(subject, jobId);
+  if (existsSync(resultPath)) return JSON.parse(readFileSync(resultPath, 'utf8')).result;
+  let i: Invocation;
+  if (d.kind === 'run-stage') {
+    await preflightProviderEffect(effect, runtime, true);
+    const prepared = prepareController(subject, base, { effect: async () => { throw new Error('native host executes the prepared tool, not this callback'); } });
+    if (prepared.status !== 'prepared') return prepared;
+    i = prepared.invocation;
+    markInvoked(i);
+  } else {
+    i = saved(subject, effect.actionId);
+    const dispatch = JSON.parse(readFileSync(pathFor(subject, effect.actionId, 'dispatch.json'), 'utf8'));
+    if (dispatch.state === 'not-invoked') return { status: 'not-invoked',
+      recovery: { operation: 'controller recover-not-invoked', subject, actionId: effect.actionId } };
+    if (!reconcile && existsSync(pathFor(subject, effect.actionId, 'report.json'))) return { status: 'reconcile', directive: d };
+  }
+  const proof = await providerEffectBridge(i, reconcile, runtime);
+  // This is a fresh observation after original ID retention, never a rewritten
+  // persisted report. The original invocation and exact effect stay unchanged.
+  i = { ...i, ticket: { ...i.ticket, expectedRevision: readSnapshot(l)!.revision } };
+  let result;
+  if (reconcile) {
+    const value = JSON.parse(readFileSync(verifyProof(l, proof), 'utf8'));
+    result = { status: 'reported', mutation: engine('report', subject, bind(i.ticket, 'effect-result',
+      { effectId: effect.effectId, outcome: value.outcome, returnedId: value.returnedId, source: proof }, `reconcile-${proof.sha256}`)),
+      directive: engine('next', subject) };
+  } else result = reportEffect(i, proof);
+  atomicJson(resultPath, { schemaVersion: 2, kind: 'native-job-result', subject, jobId, result });
+  return result;
+}
 export const CONTROLLER_HELP = `ASDF bounded controller
   controller roots -File <{}>
   controller prepare -File <{subject,base?,native?}> [-Adapter <absolute-module>]
@@ -936,14 +983,17 @@ export async function runControllerCli(args: string[]) {
     else if (operation === 'capture-session') value = captureSessionStart(input);
     else if (operation === 'bind-session') value = bindControllerSession(input);
     else if (operation === 'capture-tool') value = captureToolResult(input);
+    else if (operation === 'tools') value = registerNativeTools(input);
+    else if (operation === 'tool-start') value = startNativeTool(input);
+    else if (operation === 'tool-state') value = nativeToolState(input);
+    else if (operation === 'tool-submit') value = submitNativeTool(input);
     else if (operation === 'select-session') value = selectControllerConversation(input);
     else if (operation === 'recover-not-invoked') {
       record(input, ['subject', 'actionId'], 'uninvoked recovery');
       value = recoverNotInvoked(parseSubject(input.subject), string(input.actionId, 'selected action'));
     }
     else if (operation === 'intake') {
-      if (!host.provider) fail('ASDF_PROVIDER_CAPABILITY', 'actual discovered MCP runtime is unavailable; local work remains available');
-      value = await intakeBridge(input, host.provider);
+      value = host.provider ? await intakeBridge(input, host.provider) : await nativeIntake(input);
     }
     else if (operation === 'classify') value = classifyController(input);
     else if (operation === 'enroll') value = enrollController(input);
@@ -961,12 +1011,18 @@ export async function runControllerCli(args: string[]) {
       if (operation === 'prepare') value = prepareController(subject, input.base, host, input.native);
       else if (operation === 'refresh') value = await refreshController(subject, host);
       else if (operation === 'review-prepare') value = prepareControllerReview(subject, input.native);
-      else if (operation === 'run') value = await runController(subject, host, input.base);
-      else if (operation === 'reconcile') value = await reconcileController(subject, host);
+      else if (operation === 'run') value = p['-Adapter'] ? await runController(subject, host, input.base) : await nativeEffect(subject, false, input.base);
+      else if (operation === 'reconcile') {
+        const d = engine('next', subject);
+        value = !p['-Adapter'] && d.kind === 'reconcile' && d.operation !== 'recover'
+          ? await nativeEffect(subject, true) : await reconcileController(subject, host);
+      }
       else fail('ASDF_CONTROLLER_ARGUMENT', 'unknown bounded controller operation');
     }
     return { exitCode: 0, output: JSON.stringify(value) };
   } catch (error) {
+    const pending = nativeNeeded(error);
+    if (pending) return { exitCode: 0, output: JSON.stringify(pending) };
     const e = error as any;
     const applied = e.operationApplied === true;
     // Inspect owner state, never repeat an applied approval/create/dispatch.

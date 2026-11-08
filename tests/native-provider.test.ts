@@ -1,0 +1,176 @@
+// Original controlled postToolUse payloads exercise the public no-Adapter route.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { it } from 'node:test';
+import { newContext, proofFixture, independentNodeTests, REPO } from './helpers.ts';
+import { runEngine } from '../scripts/lib/engine.ts';
+import { requestLocation, readSnapshot } from '../scripts/lib/engineStore.ts';
+import { captureUserPrompt, selectControllerConversation } from '../scripts/lib/controller.ts';
+
+let sequence = 0;
+const scope = { org: 'contoso', project: 'Storage', scope: { kind: 'project', areaPaths: [] } };
+const connection = { id: 'controlled-native-connection', org: 'contoso' };
+const schema = (properties: object, required: string[]) => ({ type: 'object', properties, required, additionalProperties: false });
+const str = { type: 'string' }, int = { type: 'integer' };
+const tools = [
+  { id: 'levels', connectionId: connection.id, operation: 'process', toolName: 'arbitrary-prefix.backlogs',
+    parameters: { project: 'project' }, fixed: { action: 'list', team: 'Storage Team' },
+    inputSchema: schema({ action: str, team: str, project: str }, ['action', 'project', 'team']) },
+  { id: 'page', connectionId: connection.id, operation: 'page', toolName: 'arbitrary-prefix.backlogs',
+    parameters: { project: 'project', level: 'backlogId' }, fixed: { action: 'list_work_items', team: 'Storage Team' },
+    inputSchema: schema({ action: str, team: str, project: str, backlogId: str }, ['action', 'project', 'team', 'backlogId']) },
+  { id: 'item', connectionId: connection.id, operation: 'items', toolName: 'arbitrary-prefix.workitem',
+    parameters: { project: 'project', id: 'id' }, fixed: { action: 'get', expand: 'Relations' },
+    inputSchema: schema({ action: str, project: str, id: int, expand: str }, ['action', 'id']) },
+  // A controlled principal endpoint, not a claim that any inspected ADO server has one.
+  { id: 'principal', connectionId: connection.id, operation: 'current-user', toolName: 'fixture-current-principal',
+    parameters: {}, fixed: { action: 'current' }, inputSchema: schema({ action: str }, ['action']) },
+  { id: 'create', connectionId: connection.id, operation: 'create-ado-work', toolName: 'arbitrary-prefix.write',
+    parameters: { project: 'project', type: 'workItemType', fields: 'fields' }, fixed: { action: 'create' },
+    inputSchema: schema({ action: str, project: str, workItemType: str, fields: { type: 'array',
+      items: schema({ name: str, value: {} }, ['name', 'value']) } }, ['action', 'project', 'workItemType', 'fields']),
+    fields: ['System.Title', 'System.AssignedTo', 'System.AreaPath', 'System.IterationPath', 'Custom.Cost'],
+    fieldFormat: 'name-value-array', assignmentFormats: ['unique-name'], parent: false },
+  { id: 'link', connectionId: connection.id, operation: 'link-ado-parent', toolName: 'arbitrary-prefix.links',
+    parameters: { project: 'project', id: 'id', parentId: 'linkToId', relation: 'linkType' }, fixed: { action: 'link' },
+    inputSchema: schema({ action: str, project: str, id: int, linkToId: int, linkType: str }, ['action', 'id', 'linkToId', 'linkType']),
+    relation: 'System.LinkTypes.Hierarchy-Reverse' },
+  { id: 'read-exact', connectionId: connection.id, operation: 'read-effect', toolName: 'arbitrary-prefix.workitem',
+    parameters: { project: 'project', id: 'id' }, fixed: { action: 'get', expand: 'Relations' },
+    inputSchema: schema({ action: str, project: str, id: int, expand: str }, ['action', 'id']) },
+];
+const processResult = { revision: 12, complete: true,
+  levels: [{ id: 'requirements', types: ['User Story'] }, { id: 'tasks', types: ['Task'] }],
+  types: [{ name: 'User Story', kind: 'parent', parent: { required: false, allowedTypes: [] }, requiredFields: [] },
+    { name: 'Task', kind: 'task', parent: { required: false, allowedTypes: ['User Story'] }, requiredFields: ['Custom.Cost'] }],
+  areas: ['Storage\\Team'], iterations: ['Storage\\Sprint 1'] };
+const parent = { org: 'contoso', project: 'Storage', id: 81, revision: 4, type: 'User Story', title: 'Unowned parent',
+  parentId: null, assignee: 'other@example.test', assignedToMe: false, areaPath: 'Storage\\Team',
+  iterationPath: 'Storage\\Sprint 1', fields: {} };
+const principal = { scheme: 'ado-subject-descriptor', id: 'actual-immutable-owner',
+  assignment: { format: 'unique-name', value: 'owner@example.test' } };
+function command(root: string, operation: string, input: unknown) {
+  const file = proofFixture(root, `input-${++sequence}.json`, input);
+  const r = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'asdf.js'), 'controller', operation, '-File', file.path],
+    { cwd: REPO, env: process.env, encoding: 'utf8' }));
+  return { code: r.status, value: JSON.parse(r.stdout || '{}'), stderr: r.stderr };
+}
+function fixture(bindings = tools) {
+  const ctx = newContext();
+  const open = runEngine(['open', '-File', proofFixture(ctx.context, 'open-native.json', { eventId: `native-open-${++sequence}`,
+    request: { title: 'Owned repair', tracking: 'ado', selection: { profile: 'bugfix', options: { delivery: 'pr' } } } }).path]);
+  assert.equal(open.exitCode, 0, open.output);
+  const subject = JSON.parse(open.output).directive.subject, root = requestLocation(subject.id).root;
+  selectControllerConversation({ subject, observation: { sessionId: 'native-provider-session', timestamp: Date.now(),
+    cwd: ctx.src, prompt: 'Continue this exact ASDF request.' } });
+  const registered = command(root, 'tools', { subject, tools: bindings });
+  assert.equal(registered.code, 0, JSON.stringify(registered));
+  return { ctx, subject, root };
+}
+function captured(f: ReturnType<typeof fixture>, plan: any, result: unknown, normalized: unknown,
+  actualScope = scope, actualConnection = connection) {
+  const start = command(f.root, 'tool-start', { subject: f.subject, callId: plan.callId });
+  assert.equal(start.code, 0, JSON.stringify(start));
+  const payload = { sessionId: 'native-provider-session', timestamp: Date.now(), cwd: f.ctx.src,
+    toolName: plan.toolName, toolArgs: JSON.stringify(plan.arguments),
+    toolResult: { resultType: 'success', textResultForLlm: JSON.stringify(result) } };
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
+    { input: JSON.stringify(payload), cwd: REPO, env: process.env, encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+  const capture = command(f.root, 'tool-state', { subject: f.subject, callId: plan.callId });
+  assert.equal(capture.code, 0, JSON.stringify(capture));
+  assert.deepEqual(JSON.parse(readFileSync(capture.value.capture.path, 'utf8')).payload, payload);
+  const submitted = command(f.root, 'tool-submit', { subject: f.subject, callId: plan.callId, capture: capture.value.capture,
+    value: { connection: actualConnection, scope: actualScope, result: normalized } });
+  assert.equal(submitted.code, 0, JSON.stringify(submitted));
+  return capture.value.capture;
+}
+const actualRaw = (value: unknown, org = 'contoso') => ({ url: `https://dev.azure.com/${org}/Storage/_apis/wit/workItems`,
+  project: 'Storage', data: value });
+function completeIntake(f: ReturnType<typeof fixture>, input: object) {
+  for (let n = 0; n < 6; n++) {
+    const r = command(f.root, 'intake', { requestId: f.subject.id, ...input });
+    assert.equal(r.code, 0, JSON.stringify(r));
+    if (r.value.status !== 'tool-needed') return r.value;
+    const p = r.value.call;
+    const value = p.operation === 'process' ? processResult : p.operation === 'current-user' ? principal
+      : { complete: true, items: [parent] };
+    captured(f, p, actualRaw(value), value);
+  }
+  assert.fail('bounded native intake did not complete');
+}
+const draft = { levelId: 'tasks', type: 'Task', title: 'Owned repair', parent: { id: 81 },
+  assignee: 'owner@example.test', areaPath: 'Storage\\Team', iterationPath: 'Storage\\Sprint 1', fields: { 'Custom.Cost': 3 } };
+function authorize(f: ReturnType<typeof fixture>, d: any) {
+  assert.equal(command(f.root, 'prepare', { subject: f.subject }).code, 0);
+  const capture = captureUserPrompt({ sessionId: 'native-provider-session', timestamp: Date.now(), cwd: f.ctx.src,
+    prompt: 'Create exactly the previewed repair.' })!.proof;
+  const r = command(f.root, 'respond', { subject: f.subject, questionId: d.questionId,
+    targetHash: d.target.hash, decision: 'create', answer: 'create', capture });
+  assert.equal(r.code, 0, JSON.stringify(r));
+}
+it('repair B public native browse captures exact discovered arguments without an Adapter or current principal', () => {
+  const f = fixture(tools.filter(t => t.operation !== 'current-user'));
+  const input = { requestId: f.subject.id, operation: 'browse', scope, levelId: 'requirements' };
+  const first = command(f.root, 'intake', input);
+  assert.equal(first.code, 0, JSON.stringify(first));
+  assert.equal(first.value.status, 'tool-needed');
+  assert.deepEqual(first.value.call.arguments, { action: 'list', team: 'Storage Team', project: 'Storage' });
+  captured(f, first.value.call, actualRaw(processResult), processResult);
+  const page = command(f.root, 'intake', input);
+  assert.equal(page.code, 0, JSON.stringify(page));
+  assert.deepEqual(page.value.call.arguments, { action: 'list_work_items', team: 'Storage Team', project: 'Storage', backlogId: 'requirements' });
+  captured(f, page.value.call, actualRaw({ items: [parent] }), { items: [parent], end: 'complete', nextCursor: null });
+  const done = command(f.root, 'intake', input);
+  assert.equal(done.code, 0, JSON.stringify(done));
+  assert.equal(done.value.creation.available, false);
+  assert.equal(done.value.items[0].assignedToMe, false);
+  assert.ok(done.value.actions.some((a: any) => a.kind === 'browse'));
+});
+it('repair B native create starts exact effect, retains ID immediately and completes supported create/link/adopt', () => {
+  const f = fixture(), preview = completeIntake(f, { operation: 'preview', scope, levelId: 'tasks', draft });
+  authorize(f, preview.directive);
+  let p = command(f.root, 'run', { subject: f.subject });
+  assert.equal(p.code, 0, JSON.stringify(p));
+  assert.equal(p.value.call.operation, 'current-user');
+  assert.equal(Object.keys(readSnapshot(requestLocation(f.subject.id))!.effects).length, 0, 'identity preflight before effect start');
+  captured(f, p.value.call, actualRaw(principal), principal);
+  p = command(f.root, 'run', { subject: f.subject });
+  assert.equal(p.code, 0, JSON.stringify(p));
+  assert.equal(p.value.call.operation, 'create-ado-work');
+  assert.deepEqual(p.value.call.arguments.fields.find((x: any) => x.name === 'System.AssignedTo'), { name: 'System.AssignedTo', value: 'owner@example.test' });
+  assert.equal(p.value.call.arguments.fields.find((x: any) => x.name === 'Custom.Cost').value, 3);
+  const item = { ...parent, id: 96, type: 'Task', title: 'Owned repair', assignee: principal.assignment.value,
+    assignedToMe: true, fields: { 'Custom.Cost': 3 } };
+  captured(f, p.value.call, { ...actualRaw(item), id: 96 }, { item, assignedIdentity: { scheme: principal.scheme, id: principal.id } });
+  assert.equal(Object.values(readSnapshot(requestLocation(f.subject.id))!.effects)[0].returnedId, 96);
+  const created = command(f.root, 'run', { subject: f.subject });
+  assert.equal(created.code, 0, JSON.stringify(created));
+  assert.equal(created.value.directive.operation, 'link-ado-parent');
+  p = command(f.root, 'run', { subject: f.subject });
+  assert.equal(p.code, 0, JSON.stringify(p));
+  if (p.value.call.operation === 'current-user') {
+    captured(f, p.value.call, actualRaw(principal), principal);
+    p = command(f.root, 'run', { subject: f.subject });
+  }
+  assert.deepEqual(p.value.call.arguments, { action: 'link', project: 'Storage', id: 96, linkToId: 81, linkType: 'System.LinkTypes.Hierarchy-Reverse' });
+  captured(f, p.value.call, { ...actualRaw({ ...item, parentId: 81 }), id: 96 },
+    { item: { ...item, parentId: 81 }, assignedIdentity: { scheme: principal.scheme, id: principal.id } });
+  assert.equal(command(f.root, 'run', { subject: f.subject }).code, 0);
+  const adopted = command(f.root, 'run', { subject: f.subject });
+  assert.equal(adopted.code, 0, JSON.stringify(adopted));
+  assert.equal(adopted.value.workKey, 'ado:contoso:96');
+});
+it('repair B unavailable native recipes reject before effect start rather than drop fields or guess identity', () => {
+  const f = fixture(tools.filter(t => t.operation !== 'current-user'));
+  const input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
+  const p = command(f.root, 'intake', input);
+  assert.equal(p.code, 0, JSON.stringify(p));
+  captured(f, p.value.call, actualRaw(processResult), processResult);
+  const r = command(f.root, 'intake', input);
+  assert.equal(r.code, 1, JSON.stringify(r));
+  assert.equal(r.value.error, 'ASDF_PROVIDER_CAPABILITY');
+  assert.equal(Object.keys(readSnapshot(requestLocation(f.subject.id))!.effects).length, 0);
+});
