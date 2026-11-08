@@ -392,14 +392,23 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
         fail('ASDF_ENGINE_EVIDENCE', 'a native start acknowledgement or rewritten reply cannot authorize terminal failure');
       }
     } else if (original.terminal?.mode === 'adapter-return' || !original.terminal && !original.original) {
-      const dispatch = proofValue(location, fingerprint(path(event.lane === 'worker' ? 'dispatch.json' : `${event.lane}.dispatch.json`))) as any;
-      if (original.original || dispatch.state !== 'invoked' || dispatch.schemaVersion !== 2
-        || dispatch.kind !== (event.lane === 'worker' ? 'controller-dispatch' : 'controller-review-dispatch')
-        || !sameValue(dispatch.subject, snapshot.subject) || dispatch.actionId !== t.actionId
-        || dispatch.attemptId !== t.attemptId || dispatch.stageId !== t.stageId
-        || event.lane !== 'worker' && dispatch.lane !== event.lane) {
+      const dispatchPath = path(event.lane === 'worker' ? 'dispatch.json' : `${event.lane}.dispatch.json`);
+      if (stat(dispatchPath)) {
+        const dispatch = proofValue(location, fingerprint(dispatchPath)) as any;
+        if (original.original || dispatch.state !== 'invoked' || dispatch.schemaVersion !== 2
+          || dispatch.kind !== (event.lane === 'worker' ? 'controller-dispatch' : 'controller-review-dispatch')
+          || !sameValue(dispatch.subject, snapshot.subject) || dispatch.actionId !== t.actionId
+          || dispatch.attemptId !== t.attemptId || dispatch.stageId !== t.stageId
+          || event.lane !== 'worker' && dispatch.lane !== event.lane) {
+          fail('ASDF_ENGINE_EVIDENCE', 'a final adapter return must come from its original invoked lane, not an uncertain callback');
+        }
+      } else if (original.terminal || original.original || i.native || i.responseContract) {
         fail('ASDF_ENGINE_EVIDENCE', 'a final adapter return must come from its original invoked lane, not an uncertain callback');
+      } else {
+        location.absentPaths?.add(dispatchPath);
       }
+      // Retained v2 adapter captures were written only after the awaited return.
+      // Their native-hook counterparts carry original.route, never this fallback.
     } else fail('ASDF_ENGINE_EVIDENCE', 'the original capture has no established terminal delivery mode');
     let reason: string | undefined;
     try { parseHostReturn(i, original.result, event.lane); }

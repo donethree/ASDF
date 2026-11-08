@@ -553,6 +553,9 @@ prose, fenced JSON or missing fields remain unchanged in their capture.
 passing stage/review/check or a false not-applied effect. Partial files,
 existing artifacts and actual check runs remain intact. Native task start
 envelopes are retained separately, never as final results.
+Retained v2 awaited adapter captures remain usable without the new optional
+metadata/sidecars; old native captures with unestablished final mode stay
+unresolved rather than being guessed terminal.
 
 Use `controller select-session` to associate the explicitly selected subject
 with an actual user-prompt observation, or with the original

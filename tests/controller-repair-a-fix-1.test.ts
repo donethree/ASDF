@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { it } from 'node:test';
 import * as controller from '../scripts/lib/controller.ts';
 import { runEngine, loadWorkflow } from '../scripts/lib/engine.ts';
 import { graphHash } from '../scripts/lib/engineTransitions.ts';
+import { hashContent } from '../scripts/lib/harness.ts';
 import { requestLocation, readSnapshot } from '../scripts/lib/engineStore.ts';
 import { createLocalWork, resolveWork } from '../scripts/lib/work.ts';
 import { setSettings } from '../scripts/lib/settings.ts';
@@ -378,4 +380,30 @@ it('repair A fix 1 a malformed final cannot silently resume an explicitly paused
   assert.equal(runEngine(['resume', '-Work', f.work!.key]).exitCode, 0);
   const result = await controller.reconcileController(f.subject);
   assertMalformed(f, result, text, 'intake');
+});
+
+it('repair A fix 1 a genuine retained v2 adapter final recovers without new optional dispatch metadata', async () => {
+  const f = fixture();
+  const recovered = git('-C', REPO, 'show', 'fceba0d79349ef1c57afa21aeb656ef58c480845:scripts/lib/controller.ts');
+  const script = recovered.replace(/from '(\.\/[^']+)'/g,
+    (_match, relative: string) => `from '${pathToFileURL(join(REPO, 'scripts', 'lib', relative)).href}'`)
+    .replace("new URL('../../asdf.js', import.meta.url)", `new URL('${pathToFileURL(join(REPO, 'asdf.js')).href}')`);
+  const module = proofFixture(f.root, 'recovered-v2-controller.ts', script);
+  const legacy = await import(pathToFileURL(module.path).href);
+  const text = 'The actual awaited pre-A adapter final reply is retained, but malformed.';
+  let calls = 0;
+  await assert.rejects(legacy.runController(f.subject, { executeInstructions: async () => { calls++; return { text }; } }));
+  const running = loadWorkflow(resolveWork(f.work!.key)).snapshot.stages.intake;
+  const directory = join(f.work!.artifactRoot, 'engine', 'controller', hashContent(running.actionId!));
+  const capture = fingerprint(join(directory, 'worker.return.json'));
+  const original = JSON.parse(readFileSync(capture.path, 'utf8'));
+  assert.equal(original.result.text, text);
+  assert.equal(original.terminal, undefined);
+  assert.equal(original.original, undefined);
+  assert.equal(existsSync(join(directory, 'dispatch.json')), false);
+  const result = await controller.reconcileController(f.subject);
+  const state = assertMalformed(f, result, text, 'intake');
+  assert.equal(calls, 1);
+  const response = observed(f.root, 'Retry the exact retained v2 final failure.');
+  assert.equal(ok(cli(f.root, 'controller', 'respond', responseInput(f, state, 'intake', capture, response))).directive.kind, 'run-stage');
 });
