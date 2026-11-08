@@ -4,7 +4,7 @@ import { fail } from './util.ts';
 import type { WorkContext } from './work.ts';
 import { rulesForStage } from './rules.ts';
 import type { CompiledPlan, CompiledStage } from './workflowTypes.ts';
-import type { ActionTicket, ArtifactProof, Directive, EngineEvent, EnginePlan, FileProof, StageAttempt, Subject, WorkflowSnapshot } from './engineTypes.ts';
+import type { ActionTicket, ArtifactProof, Directive, EngineEvent, EnginePlan, FileProof, StageAttempt, Subject, WorkflowSnapshot, Question, RetryResponse } from './engineTypes.ts';
 
 export const graphHash = (plan: EnginePlan): string => plan.mode === 'profile'
   ? plan.executionMode === 'container' ? hashContent(canonical({ graph: plan.compiled.graphHash, executionMode: 'container' })) : plan.compiled.graphHash : plan.graphHash;
@@ -23,6 +23,30 @@ export function stagesOf(plan: EnginePlan): CompiledStage[] {
 export const sameValue = (a: unknown, b: unknown) => canonical(a) === canonical(b);
 export function emptyAttempt(): StageAttempt {
   return { state: 'pending', number: 0, attemptId: null, actionId: null, inputs: [], outputs: [], evidence: [], question: null, history: [], answers: [] };
+}
+export function failedAttemptQuestion(snapshot: WorkflowSnapshot, stageId: string): Question {
+  const a = snapshot.stages[stageId];
+  if (a?.state !== 'failed' || !a.actionId || !a.attemptId) fail('ASDF_ENGINE_TRANSITION', 'retry requires this exact failed attempt');
+  const effects = Object.values(snapshot.effects).filter(e => e.actionId === a.actionId && e.attemptId === a.attemptId && e.status === 'not-applied');
+  const artifacts = [...a.evidence, ...effects.flatMap(e => e.source ? [e.source] : [])]
+    .filter((p, index, all) => all.findIndex(other => sameValue(p, other)) === index);
+  const hash = hashContent(canonical({ subject: snapshot.subject, stageId, attemptId: a.attemptId, actionId: a.actionId,
+    inputs: a.inputs, outputs: a.outputs, evidence: artifacts, effects }));
+  const q: Question = { id: `retry-${hash}`, prompt: `Retry the exact failed ${stageId} attempt after addressing its failure.`,
+    choices: ['retry'], target: { hash, artifacts } };
+  if (a.retryQuestion?.id === q.id) q.nativeBoundary = a.retryQuestion.nativeBoundary;
+  return q;
+}
+function recordFailedReply(snapshot: WorkflowSnapshot, stageId: string, boundaryId: string) {
+  const q = failedAttemptQuestion(snapshot, stageId), selected = snapshot.nativeConversation;
+  if (selected) q.nativeBoundary = { sessionId: selected.sessionId, selectionId: selected.selectionId, boundaryId };
+  snapshot.stages[stageId].retryQuestion = q;
+}
+function retryResponse(snapshot: WorkflowSnapshot): RetryResponse | undefined {
+  const failed = Object.entries(snapshot.stages).find(([, a]) => a.state === 'failed');
+  if (!failed) return;
+  const [stageId, a] = failed, q = failedAttemptQuestion(snapshot, stageId);
+  return { stageId, attemptId: a.attemptId!, actionId: a.actionId!, questionId: q.id, target: q.target };
 }
 export function initialSnapshot(subject: Subject, plan: EnginePlan): WorkflowSnapshot {
   return { schemaVersion: 2, runtimeCapability: 'asdf-engine-v2', subject, revision: 0, state: 'active', resumeState: null, plan,
@@ -120,11 +144,12 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
     operation: 'recover', id: snapshot.pendingRecovery, arguments: subject.kind === 'work' ? ['-Work', subject.key] : ['-Request', subject.id] };
   if (snapshot.pendingFeedback) return { kind: 'reconcile', subject, revision, reason: 'Recorded feedback has no corresponding state marker.',
     operation: 'recover', id: snapshot.pendingFeedback.feedbackId, arguments: subject.kind === 'work' ? ['-Work', subject.key] : ['-Request', subject.id] };
-  if (snapshot.error) return { kind: 'error', subject, revision, ...snapshot.error };
+  const retry = retryResponse(snapshot);
+  if (snapshot.error) return { kind: 'error', subject, revision, ...snapshot.error, ...(retry ? { retry } : {}) };
   if (snapshot.observedChanges.length) return { kind: 'blocked', subject, revision, reason: 'Recorded inputs changed; adopt the exact content revision.',
     next: 'engine compile -File <explicit-plan-revision.json>' };
   if (snapshot.state === 'paused') return { kind: 'paused', subject, revision, reason: snapshot.pauseReason ?? 'Work is paused.' };
-  if (snapshot.state === 'blocked') return { kind: 'blocked', subject, revision, reason: snapshot.blocker ?? 'A required remedy is unresolved.', next: 'Report the verified remedy or decide retry for the current failed attempt.' };
+  if (snapshot.state === 'blocked') return { kind: 'blocked', subject, revision, reason: snapshot.blocker ?? 'A required remedy is unresolved.', next: 'Report the verified remedy or decide retry for the current failed attempt.', ...(retry ? { retry } : {}) };
   const uncertain = Object.values(snapshot.effects).find(e => e.status === 'prepared' || e.status === 'uncertain');
   if (uncertain) return { kind: 'reconcile', subject, revision, reason: 'The external effect may have happened; read its exact target before retrying.',
     operation: 'observe-effect', id: uncertain.effectId, arguments: ['-File', '<source-bound-effect-result.json>'] };
@@ -153,7 +178,7 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
     if (stage.dependsOn.some(id => !['completed', 'skipped'].includes(snapshot.stages[id]?.state))) {
       return { kind: 'blocked', subject, revision, reason: `Dependencies for ${stage.id} are unsettled.`, next: 'Resolve the named upstream stage.' };
     }
-    if (a.state === 'failed') return { kind: 'blocked', subject, revision, reason: `The current ${stage.id} attempt failed.`, next: 'decide retry with a source-bound remedy.' };
+    if (a.state === 'failed') return { kind: 'blocked', subject, revision, reason: `The current ${stage.id} attempt failed.`, next: 'decide retry with a source-bound remedy.', ...(retry ? { retry } : {}) };
     if (a.state === 'running') return { kind: 'wait', subject, revision, stageId: stage.id, reason: 'The exact started stage is still running.', question: null };
     if (['awaiting-input', 'awaiting-approval'].includes(a.state) && a.question) {
       return { kind: 'wait', subject, revision, stageId: stage.id, reason: 'A genuine answer to the recorded question is pending.', question: a.question };
@@ -428,6 +453,7 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     if (!admitted.nativeConversation) fail('ASDF_ENGINE_ADMISSION', 'selected conversation needs its actual observation');
     snapshot.nativeConversation = admitted.nativeConversation;
     for (const a of Object.values(snapshot.stages)) if (a.question) delete a.question.nativeBoundary;
+    for (const [stageId, a] of Object.entries(snapshot.stages)) if (a.state === 'failed') recordFailedReply(snapshot, stageId, event.eventId);
   } else if (event.kind === 'native-question') {
     const a = admittedBinding(snapshot, event);
     if (!a.question || !admitted.nativeBoundary) fail('ASDF_ENGINE_ADMISSION', 'question presentation needs an admitted boundary');
@@ -449,6 +475,7 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     if (!['pending', 'revising', 'failed'].includes(a.state)) fail('ASDF_ENGINE_TRANSITION', 'the stage is already started');
     if (a.attemptId) a.history.push({ attemptId: a.attemptId, state: a.state, evidence: a.evidence });
     a.number++; a.attemptId = event.attemptId; a.actionId = event.actionId; a.inputs = event.ticket.inputs;
+    delete a.retryQuestion;
     a.state = event.ticket.kind === 'ask' ? 'awaiting-approval' : 'running'; a.question = null;
     if (directive.kind === 'ask') {
       a.question = { id: directive.questionId, target: directive.target, prompt: directive.prompt, choices: directive.choices };
@@ -477,7 +504,10 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         }
       } else if (event.outcome === 'uncertain' && snapshot.plan.mode === 'request' && snapshot.plan.intake && event.returnedId !== null) {
         snapshot.plan.intake.returnedId = Number(event.returnedId);
-      } else if (event.outcome === 'not-applied') { a.state = 'failed'; snapshot.state = 'blocked'; snapshot.blocker = 'External operation was confirmed not applied; an explicit retry is required.'; }
+      } else if (event.outcome === 'not-applied') {
+        a.state = 'failed'; snapshot.state = 'blocked'; snapshot.blocker = 'External operation was confirmed not applied; an explicit retry is required.';
+        recordFailedReply(snapshot, event.stageId, event.eventId);
+      }
     } else if (event.kind === 'decision') {
       if (event.decision === 'retry') {
         if (a.state !== 'failed') fail('ASDF_ENGINE_TRANSITION', 'retry is only for an explicitly failed attempt');
@@ -555,6 +585,7 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         a.evidence = [...a.evidence, event.failure!.source];
         if (event.failure!.kind === 'infrastructure') { snapshot.error = { code: 'ASDF_ENGINE_EXECUTION_FAILED', message: event.failure!.reason }; snapshot.state = 'active'; }
         else { snapshot.state = 'blocked'; snapshot.blocker = event.failure!.reason; }
+        recordFailedReply(snapshot, event.stageId, event.eventId);
       }
     }
   }

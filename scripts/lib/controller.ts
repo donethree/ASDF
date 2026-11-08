@@ -756,8 +756,9 @@ export function respondController(input: unknown): any {
     }
     return { mutation: engine('decide', subject, event), directive: engine('next', subject) };
   }
-  const attempt = Object.entries(snapshot.stages).find(([, a]) => a.question?.id === v.questionId);
-  if (!attempt || attempt[1].question!.target.hash !== v.targetHash) fail('ASDF_ENGINE_DECISION_STALE', 'answer the exact recorded current target');
+  const attempt = Object.entries(snapshot.stages).find(([, a]) => (v.decision === 'retry' ? a.retryQuestion : a.question)?.id === v.questionId);
+  const question = attempt && (v.decision === 'retry' ? attempt[1].retryQuestion : attempt[1].question);
+  if (!question || question.target.hash !== v.targetHash) fail('ASDF_ENGINE_DECISION_STALE', 'answer the exact recorded current target');
   const original = enginePath(l, 'evidence', 'decisions', `${raw.observerId}.capture.json`);
   immutableJson(original, raw);
   const decision = enginePath(l, 'evidence', 'decisions', `${raw.observerId}.json`);
@@ -765,7 +766,7 @@ export function respondController(input: unknown): any {
     decision: v.decision, answer: v.answer, source: { kind: 'host-message', role: 'user', sessionId: raw.sessionId,
       messageId: raw.observerId, messageIdSource: 'observer', text: raw.payload.prompt, observedAt: raw.observedAt,
       capture: fingerprint(original) } });
-  const [stageId, a] = attempt;
+  const [stageId, a] = attempt!;
   const event = { schemaVersion: 2, eventId: `decision-${raw.observerId}`, subject, expectedRevision: snapshot.revision,
     graphHash: graphHash(snapshot.plan),
     stageId, attemptId: a.attemptId, actionId: a.actionId, kind: 'decision', decision: v.decision, source: fingerprint(decision) };

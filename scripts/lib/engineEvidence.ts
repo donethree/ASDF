@@ -676,10 +676,12 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     if (v.schemaVersion !== 2 || v.kind !== 'human-decision' || !sameValue(v.subject, snapshot.subject) || v.decision !== event.decision) fail('ASDF_ENGINE_HUMAN_SOURCE', 'decision needs an actual matching human source observation');
     const s = source(v.source, 'user');
     const a = snapshot.stages[event.stageId];
-    admitNativeResponse(location, snapshot, event.stageId, s, p => proofValue(location, p));
-    if (event.decision !== 'retry' && (!a?.question || v.questionId !== a.question.id || v.targetHash !== a.question.target.hash)) fail('ASDF_ENGINE_TARGET_CHANGED', 'the answer is not for the current recorded question/content');
+    const nativeResponse = admitNativeResponse(location, snapshot, event.stageId, event.decision, s, p => proofValue(location, p));
+    const question = event.decision === 'retry' ? nativeResponse : a?.question;
+    if ((event.decision !== 'retry' || nativeResponse) && (!question || v.questionId !== question.id || v.targetHash !== question.target.hash)) fail('ASDF_ENGINE_TARGET_CHANGED', 'the answer is not for the current recorded question/content');
     if (a?.state === 'awaiting-input' && event.decision === 'approve') fail('ASDF_ENGINE_APPROVAL_REQUIRED', 'use an information answer, not a nonexistent technical-stage approval');
-    if (a?.question) for (const p of a.question.target.artifacts) verifyArtifact(location, snapshot, p);
+    if (event.decision === 'retry' && nativeResponse) for (const p of nativeResponse.target.artifacts) verifyProof(location, p);
+    else if (event.decision !== 'retry' && a?.question) for (const p of a.question.target.artifacts) verifyArtifact(location, snapshot, p);
     if (work?.ref.kind === 'ado' && ['approve', 'change'].includes(event.decision)) {
       const state = getItem(work.legacyId!);
       if (state.hld?.designDriver === 'shared' || !state.ado?.hldOwned && !(state.kind === 'feature' && state.ado?.hldId === state.id)) fail('ASDF_DESIGN_NOT_OWNED', 'shared designs need the owning provider decision');

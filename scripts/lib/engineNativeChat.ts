@@ -9,6 +9,7 @@ import { resolveWork } from './work.ts';
 import { requestLocation, workLocation, readSnapshot, readTransition, snapshotPath, enginePath, type EngineLocation } from './engineStore.ts';
 import { bodyText, record, string, parseSubject, parseEvent, type Subject, type FileProof, type WorkflowSnapshot, type EngineEvent } from './engineTypes.ts';
 import type { AdmittedEvent } from './engineTransitions.ts';
+import { failedAttemptQuestion } from './engineTransitions.ts';
 import { fail } from './util.ts';
 import { createHash } from 'node:crypto';
 
@@ -87,7 +88,9 @@ export function retainSelectedPrompt(input: unknown): { proof: FileProof } | nul
 }
 export function retainPrompt(location: EngineLocation, observed: ReturnType<typeof promptPayload>, snapshot?: WorkflowSnapshot) {
   const observerId = randomUUID(), selected = snapshot?.nativeConversation;
-  const question = Object.values(snapshot?.stages ?? {}).find(a => ['awaiting-input', 'awaiting-approval'].includes(a.state) && a.question)?.question;
+  const failed = Object.values(snapshot?.stages ?? {}).find(a => a.state === 'failed');
+  const question = failed?.retryQuestion
+    ?? Object.values(snapshot?.stages ?? {}).find(a => ['awaiting-input', 'awaiting-approval'].includes(a.state) && a.question)?.question;
   const correlation = selected ? { selectionId: selected.selectionId,
     ...(question?.nativeBoundary?.selectionId === selected.selectionId && question.nativeBoundary.sessionId === selected.sessionId
       ? { boundaryId: question.nativeBoundary.boundaryId, questionId: question.id, targetHash: question.target.hash } : {}) } : null;
@@ -175,7 +178,7 @@ function verifyObservedPrompt(location: EngineLocation, raw: any, read: (proof: 
   if (registry.kind !== 'native-prompt-observation' || registry.observerId !== raw.observerId
     || canonical(original) !== canonical(raw)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'prompt differs from its original observation');
 }
-export function admitNativeResponse(location: EngineLocation, snapshot: WorkflowSnapshot, stageId: string, source: any,
+export function admitNativeResponse(location: EngineLocation, snapshot: WorkflowSnapshot, stageId: string, decision: string, source: any,
   read: (proof: FileProof) => any) {
   // A genuine legacy source without a new native capture keeps its old rules.
   // A provenance label cannot hide a capture produced by this native path.
@@ -186,7 +189,9 @@ export function admitNativeResponse(location: EngineLocation, snapshot: Workflow
   const raw = captured;
   verifyObservedPrompt(location, raw, read);
   if (raw.kind !== 'host-user-prompt') fail('ASDF_ENGINE_HUMAN_SOURCE', 'an initial work-selection entry is not a response to a later question');
-  const selected = snapshot.nativeConversation, q = snapshot.stages[stageId]?.question;
+  const a = snapshot.stages[stageId];
+  const selected = snapshot.nativeConversation, q = decision === 'retry'
+    ? a?.state === 'failed' ? failedAttemptQuestion(snapshot, stageId) : null : a?.question;
   const boundary = q?.nativeBoundary, c = raw.correlation;
   if (!selected || !boundary || !c || raw.sessionId !== selected.sessionId
     || raw.sessionId !== source.sessionId || raw.observerId !== source.messageId || raw.payload.prompt !== source.text
@@ -195,4 +200,5 @@ export function admitNativeResponse(location: EngineLocation, snapshot: Workflow
     || c.boundaryId !== boundary.boundaryId || c.questionId !== q!.id || c.targetHash !== q!.target.hash) {
     fail('ASDF_ENGINE_HUMAN_SOURCE', 'this native prompt was not observed after the exact question in the selected conversation');
   }
+  return q!;
 }

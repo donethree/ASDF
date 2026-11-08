@@ -30,6 +30,7 @@ export interface StageAttempt {
   state: AttemptState; number: number; attemptId: string | null; actionId: string | null;
   inputs: ArtifactProof[]; outputs: ArtifactProof[]; evidence: FileProof[];
   question: Question | null; history: { attemptId: string; state: AttemptState; evidence: FileProof[] }[];
+  retryQuestion?: Question;
   answers: { questionId: string; answer: string; source: FileProof; at: string }[];
   checks?: FileProof[];
   checkResults?: import('./sensors.ts').SensorResult[];
@@ -82,6 +83,9 @@ interface Actionable {
   subject: Subject; revision: number; directiveId: string; stageId: string; ticket: ActionTicket;
   response: { operation: 'report' | 'decide' | 'observe'; arguments: string[]; kinds: string[] };
 }
+export interface RetryResponse {
+  stageId: string; attemptId: string; actionId: string; questionId: string; target: DecisionTarget;
+}
 export type Directive =
   | (Actionable & { kind: 'run-stage'; worker: CompiledStage['worker'] | null; bindings: CompiledStage['bindings'] | null;
       inputs: ArtifactProof[]; outputs: { id: string; type: string; path: string; relativePath: string }[];
@@ -93,10 +97,10 @@ export type Directive =
   | { kind: 'wait'; subject: Subject; revision: number; stageId: string; reason: string; question: Question | null }
   | { kind: 'reconcile'; subject: Subject; revision: number; reason: string; operation: string; id: string; arguments: string[] }
   | { kind: 'paused'; subject: Subject; revision: number; reason: string }
-  | { kind: 'blocked'; subject: Subject; revision: number; reason: string; next: string }
+  | { kind: 'blocked'; subject: Subject; revision: number; reason: string; next: string; retry?: RetryResponse }
   | { kind: 'done'; subject: Subject; revision: number; outcome: 'reviewed-local-branch' | 'merged' | 'children-completed' | 'request-resolved' | 'canceled';
       workKey?: string }
-  | { kind: 'error'; subject: Subject; revision: number; code: string; message: string };
+  | { kind: 'error'; subject: Subject; revision: number; code: string; message: string; retry?: RetryResponse };
 export interface EventBinding {
   schemaVersion: 2; eventId: string; subject: Subject; expectedRevision: number; graphHash: string;
   stageId: string; attemptId: string; actionId: string;
