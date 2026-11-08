@@ -103,3 +103,20 @@ it('offline save rollback retains the previous context pointer after a partial w
   assert.equal(existsSync(join(f.context, 'local.config.json')), false);
   assert.equal(existsSync(f.paths.settingsFile), false);
 });
+
+it('refuses worker setup before consuming terminal input or loading any configuration', async () => {
+  const f = fixture(), previous = process.env.ASDF_WORKER_REQUEST;
+  process.env.ASDF_WORKER_REQUEST = 'controlled-worker-request';
+  let consumed = false, closed = false;
+  try {
+    await assert.rejects(() => runSetup({ write: () => {},
+      readLine: async () => { consumed = true; throw new Error('noninteractive input must not be consumed'); },
+      close: () => { closed = true; } }, f.paths), { code: 'ASDF_SETUP_MANUAL_ONLY' });
+  } finally {
+    if (previous === undefined) delete process.env.ASDF_WORKER_REQUEST;
+    else process.env.ASDF_WORKER_REQUEST = previous;
+  }
+  assert.equal(consumed, false);
+  assert.equal(closed, true);
+  assert.equal(existsSync(f.paths.settingsFile), false);
+});

@@ -12,6 +12,10 @@ import { prepareLocalConfig } from './localConfig.ts';
 export type SetupResult = { status: 'saved' | 'cancelled'; paths: string[] };
 
 export async function runSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupResult> {
+  if (process.env.ASDF_WORKER_REQUEST) {
+    io.close?.();
+    fail('ASDF_SETUP_MANUAL_ONLY', 'run node asdf.js --init manually in a separate terminal');
+  }
   io.write('Choose offline setup with :local (no ADO or MCP settings), or enter the context folder to configure ADO.\n> ');
   const first = await io.readLine();
   if (first?.trim() === ':local') return runLocalSetup(io, paths);
@@ -24,7 +28,6 @@ export async function runSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupRe
 
 async function runLocalSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupResult> {
   try {
-    if (process.env.ASDF_WORKER_REQUEST) fail('ASDF_SETUP_MANUAL_ONLY', 'run node asdf.js --init manually in a separate terminal');
     let loaded = loadSetup(paths, 'local');
     const line = async (prompt: string, fallback = '') => {
       io.write(`${prompt}${fallback ? ` [${fallback}]` : ''}\n> `);
@@ -75,7 +78,6 @@ async function runLocalSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupResu
 async function runAdoSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupResult> {
   let loaded: LoadedSetup;
   try {
-    if (process.env.ASDF_WORKER_REQUEST) fail('ASDF_SETUP_MANUAL_ONLY', 'run node asdf.js --init manually in a separate terminal');
     loaded = loadSetup(paths);
   } catch (error) { io.close?.(); throw error; }
   const config = () => loaded.draft.config;
