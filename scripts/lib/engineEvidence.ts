@@ -819,7 +819,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
 }
 
 function admitIntakePreview(location: EngineLocation, snapshot: WorkflowSnapshot, proof: FileProof, requireRoot: boolean) {
-  const value = record(proofValue(location, proof), ['schemaVersion', 'kind', 'subject', 'process', 'items', 'draft'], 'intake preview source');
+  const value = record(proofValue(location, proof), ['schemaVersion', 'kind', 'subject', 'process', 'items', 'identity', 'draft'], 'intake preview source');
   if (value.schemaVersion !== 2 || value.kind !== 'intake-preview' || !sameValue(value.subject, snapshot.subject)) {
     fail('ASDF_INTAKE_REQUEST', 'preview must be bound to this exact request');
   }
@@ -829,9 +829,17 @@ function admitIntakePreview(location: EngineLocation, snapshot: WorkflowSnapshot
     const items = validateItemObservation(proofValue(location, parseProof(value.items)), process);
     if (!items.some(i => sameValue(i, selected))) fail('ASDF_INTAKE_SCOPE', 'parent/selection differs from the actual source-bound item read');
   } else if (value.items !== undefined) fail('ASDF_INTAKE_INVALID', 'unexpected item read for a parentless creation');
+  // Identity is creation-only. Ordinary selection/history must not acquire a
+  // global current-user lookup or an eager unrelated provider prerequisite.
+  let identity: unknown;
+  if (!value.draft?.existing && value.identity !== undefined) {
+    const observation = proofValue(location, parseProof(value.identity)) as import('./backlogIntake.ts').CurrentUserObservation;
+    const capture = observation?.source?.capture;
+    identity = { observation, capture: capture === undefined ? undefined : proofValue(location, parseProof(capture)) };
+  }
   const preview = value.draft?.existing
     ? (record(value.draft, ['existing'], 'existing selection'), existingPreview(process, value.draft.existing))
-    : creationPreview(process, value.draft);
+    : creationPreview(process, value.draft, identity);
   if (requireRoot && !intakeRoots().destinations.some(d => d.id === preview.destination.id)) {
     fail('ASDF_INTAKE_STALE', 'configured destination changed; choose a current root before mutation');
   }

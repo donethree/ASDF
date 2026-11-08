@@ -6,8 +6,8 @@ import { contextPath } from './settings.ts';
 import { scopeKey, normalizeConfig, type WatchSource } from './watchScopes.ts';
 import { canonical, hashContent } from './harness.ts';
 import { compilePlan } from './profiles.ts';
-import { record, string, parseSelection, type Selection, type FileProof } from './engineTypes.ts';
-import { fail, isObject } from './util.ts';
+import { record, string, parseSelection, parseProof, type Selection, type FileProof } from './engineTypes.ts';
+import { AsdfError, fail, isObject } from './util.ts';
 import { runEngine } from './engine.ts';
 import { enginePath, requestLocation, readSnapshot } from './engineStore.ts';
 import { atomicJson } from './localState.ts';
@@ -17,6 +17,22 @@ import { resolveWork, createIntakeLocalWork } from './work.ts';
 
 export interface Destination extends WatchSource { id: string; label: string }
 export interface Connection { id: string; org: string }
+export interface CurrentUser {
+  scheme: 'ado-identity-id' | 'ado-subject-descriptor';
+  id: string;
+  assignment: { format: 'unique-name' | 'identity-id' | 'subject-descriptor'; value: string };
+}
+export interface CurrentUserCapture {
+  schemaVersion: 2; kind: 'mcp-current-user-result'; operation: 'current-user';
+  connection: Connection; callId: string; observedAt: string; complete: true; currentUser: CurrentUser;
+}
+export interface CurrentUserObservation {
+  schemaVersion: 2; runtimeCapability: 'asdf-backlog-v2'; kind: 'backlog-current-user';
+  observationId: string; connection: Connection; scope: WatchSource; processId: string; processRevision: string | number;
+  observedAt: string; complete: true; currentUser: CurrentUser;
+  source: { kind: 'mcp-result'; operation: 'current-user'; callId: string; capture: FileProof };
+}
+export interface CurrentUserEvidence { observation: CurrentUserObservation; capture: CurrentUserCapture }
 export interface BacklogItem {
   org: string; project: string; id: number; revision: number; type: string; title: string; parentId: number | null;
   assignee: string; assignedToMe: boolean; areaPath: string; iterationPath: string; fields: Record<string, unknown>;
@@ -177,7 +193,7 @@ export function browseRequest(input: unknown, levelId: string, breadcrumb: Brows
   if (cursor !== null) string(cursor, 'opaque page cursor');
   return { scopeId: destination(p.scope).id, processId: p.observationId, levelId, breadcrumb, cursor };
 }
-export function browsePage(input: unknown, request: BrowseRequest, pageInput: unknown) {
+export function browsePage(input: unknown, request: BrowseRequest, pageInput: unknown, identity?: unknown) {
   const p = parseProcess(input), page = record(pageInput, ['schemaVersion', 'runtimeCapability', 'kind', 'observationId', 'request',
     'connection', 'observedAt', 'source', 'items', 'end', 'nextCursor'], 'hierarchy page');
   observed(page);
@@ -193,17 +209,78 @@ export function browsePage(input: unknown, request: BrowseRequest, pageInput: un
   const items = page.items.map((raw: unknown) => parseItem(raw, p.scope));
   if (new Set(items.map(i => i.id)).size !== items.length || items.some(i => !allowed.includes(i.type)
     || parentId !== undefined && i.parentId !== parentId)) fail('ASDF_INTAKE_SCOPE', 'page items differ from the explicit hierarchy request');
-  return { request, items, end: page.end as HierarchyPage['end'],
+  const creation = creationAvailability(p, identity);
+  return { request, items, end: page.end as HierarchyPage['end'], creation,
     next: page.end === 'more' ? { ...request, cursor: page.nextCursor as string } : null,
     actions: [...items.map(i => ({ kind: 'select' as const, item: i })),
       ...items.flatMap(i => p.levels.filter(l => l.types.some(type => p.types.find(t => t.name === type)!.parent.allowedTypes.includes(i.type)))
         .map(l => ({ kind: 'browse' as const, request: browseRequest(p, l.id,
           [...request.breadcrumb, { id: i.id, type: i.type, title: i.title }]) }))),
-      ...allowed.map(type => ({ kind: 'create' as const, type, levelId: request.levelId }))] };
+      ...(creation.available ? allowed.map(type => ({ kind: 'create' as const, type, levelId: request.levelId })) : [])] };
 }
-export function creationPreview(input: unknown, draftInput: unknown): IntakePreview {
+function currentUserForCreation(process: ProcessObservation, input?: unknown): CurrentUser {
+  if (input === undefined) fail('ASDF_INTAKE_IDENTITY_REQUIRED', 'Current user was not observed for this connection/process; owned creation is unavailable.');
+  try {
+    const evidence = record(input, ['observation', 'capture'], 'current-user evidence');
+    const v = record(evidence.observation, ['schemaVersion', 'runtimeCapability', 'kind', 'observationId', 'connection', 'scope',
+      'processId', 'processRevision', 'observedAt', 'complete', 'currentUser', 'source'], 'current-user observation');
+    if (v.schemaVersion !== 2 || v.runtimeCapability !== 'asdf-backlog-v2' || v.kind !== 'backlog-current-user'
+      || v.complete !== true || !Number.isFinite(Date.parse(v.observedAt))) {
+      fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'Owned creation requires a complete actual current-user observation.');
+    }
+    string(v.observationId, 'identity observation ID');
+    if (!equal(v.connection, process.connection) || !equal(v.scope, process.scope)
+      || v.processId !== process.observationId || v.processRevision !== process.revision
+      || Date.parse(v.observedAt) < Date.parse(process.observedAt)) {
+      fail('ASDF_INTAKE_IDENTITY_BINDING', 'Current-user identity belongs to another connection, scope or process observation; refresh it before creation.');
+    }
+    const source = record(v.source, ['kind', 'operation', 'callId', 'capture'], 'current-user source');
+    if (source.kind !== 'mcp-result' || source.operation !== 'current-user') {
+      fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'Current-user identity must come from the actual provider connection, not a worker or directory-user guess.');
+    }
+    string(source.callId, 'current-user call ID');
+    parseProof(source.capture);
+    const captured = record(evidence.capture, ['schemaVersion', 'kind', 'operation', 'connection', 'callId', 'observedAt',
+      'complete', 'currentUser'], 'captured current-user result');
+    if (captured.schemaVersion !== 2 || captured.kind !== 'mcp-current-user-result' || captured.operation !== 'current-user'
+      || captured.complete !== true || !equal(captured.connection, v.connection) || captured.callId !== source.callId
+      || captured.observedAt !== v.observedAt || !equal(captured.currentUser, v.currentUser)) {
+      fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'Current-user identity or assignment token differs from its actual captured provider result.');
+    }
+    const current = record(v.currentUser, ['scheme', 'id', 'assignment'], 'provider current-user identity');
+    if (!['ado-identity-id', 'ado-subject-descriptor'].includes(current.scheme)) {
+      fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'An actual immutable provider identity is required; display names are not identity keys.');
+    }
+    string(current.id, 'immutable provider current-user ID');
+    const assignment = record(current.assignment, ['format', 'value'], 'observed wire assignment');
+    if (!['unique-name', 'identity-id', 'subject-descriptor'].includes(assignment.format)
+      || assignment.format === 'identity-id' && (current.scheme !== 'ado-identity-id' || assignment.value !== current.id)
+      || assignment.format === 'subject-descriptor' && (current.scheme !== 'ado-subject-descriptor' || assignment.value !== current.id)) {
+      fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'Creation needs an observed provider-supported assignment token, not display text or an inferred alias.');
+    }
+    string(assignment.value, 'observed assignment token');
+    return current as CurrentUser;
+  } catch (error) {
+    if (error instanceof AsdfError && error.code.startsWith('ASDF_INTAKE_IDENTITY_')) throw error;
+    fail('ASDF_INTAKE_IDENTITY_UNVERIFIED', 'Current-user evidence is invalid; owned creation is unavailable.');
+  }
+}
+function creationAvailability(process: ProcessObservation, identity?: unknown):
+  { available: true } | { available: false; code: string; message: string } {
+  try { currentUserForCreation(process, identity); return { available: true }; }
+  catch (error) {
+    if (!(error instanceof AsdfError)) throw error;
+    return { available: false, code: error.code, message: error.message };
+  }
+}
+export function creationPreview(input: unknown, draftInput: unknown, identity?: unknown): IntakePreview {
   const p = parseProcess(input), d = record(draftInput, ['levelId', 'type', 'title', 'parent', 'assignee', 'areaPath', 'iterationPath', 'fields'], 'creation preview');
   for (const k of ['levelId', 'type', 'title', 'assignee', 'areaPath', 'iterationPath']) string(d[k], k);
+  // Keep the provider-observed wire value verbatim. Display text, case folding
+  // and branch/OS usernames cannot establish provider assignment identity.
+  if (d.assignee !== currentUserForCreation(p, identity).assignment.value) {
+    fail('ASDF_INTAKE_OWNERSHIP', 'Creation must assign the exact observed current-user identity; another assignee is not authorized.');
+  }
   const t = p.types.find(t => t.name === d.type);
   if (!t || !p.levels.some(l => l.id === d.levelId && l.types.includes(t.name))) fail('ASDF_INTAKE_SCOPE', 'type is not supported at this process level');
   const parent = d.parent === null ? null : parseItem(d.parent, p.scope);

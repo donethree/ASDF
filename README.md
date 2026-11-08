@@ -218,6 +218,11 @@ remove other destinations or local work. Creation previews show destination,
 type, title, parent, assignee, area, iteration and required/custom fields
 together. Confirmation prepares an engine effect before any provider mutation;
 partial creation retains the actual ID and reconciles before further steps.
+Owned creation additionally requires a genuine, separately captured current-user
+observation bound to the actual connection and process. The chosen assignment
+must be its exact observed wire token, not a branch username or display label.
+Without that observation creation is unavailable; browsing, owned existing
+selection and local work do not gain an identity-lookup requirement.
 New classification selects a profile/eligible variant through engine open or
 explicit plan revision, never writes `route`/`size` patches, and preserves legacy
 resume. Bugfix/Refactor small and Express remain distinct.

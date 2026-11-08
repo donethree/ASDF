@@ -327,6 +327,20 @@ The recipe validates every preview field before its first mutation and separates
 prepared effect identity; intermediate actual IDs survive uncertainty. No title
 matching or sibling enrollment is allowed.
 
+Owned creation also requires an `identity` proof in its intake-preview source.
+This separate version-2 `backlog-current-user` observation binds the actual
+connection, scope, process observation/revision and original captured
+`mcp-current-user-result`. Immutable provider ID/descriptor and supported wire
+assignment token must match that capture; another assignee, display text,
+unsupported worker assertion or stale connection/process cannot authorize an
+effect. Canonical identity is connection + scheme + opaque provider ID; the
+wire token is preserved exactly, without case folding or alias inference.
+Missing/unverifiable identity makes create actions unavailable, not reads:
+ordinary browsing/navigation, owned existing selection/history and local work
+do not require this extra observation. Task 9 must genuinely observe the
+authenticated current user and accepted assignment mapping through discovered
+capabilities; these record-kind names do not invent a live identity API.
+
 `adoptIntake` performs only local enrollment after confirmed provider results.
 `executeLocalIntake` fulfills an explicitly started local request with the
 request's durable UUID, without ADO or a synthetic parent. New enrollment carries

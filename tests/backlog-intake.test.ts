@@ -68,7 +68,17 @@ async function fixture() {
     title: 'Intake from an idea', tracking: 'ado', selection: { profile: 'bugfix', options: { delivery: 'pr', variant: 'full' } } } });
   const id = opened.directive.subject.id, root = requestLocation(id).root;
   const process = processFixture(scope), proof = proofFixture(root, 'process.json', process);
-  return { a, ctx, scope, id, root, process, proof };
+  const currentUser = { scheme: 'ado-subject-descriptor', id: 'observed-owner-descriptor',
+    assignment: { format: 'unique-name', value: 'jdoe@example.test' } };
+  const capture = { schemaVersion: 2, kind: 'mcp-current-user-result', operation: 'current-user',
+    connection: process.connection, callId: `current-user-${++seq}`, observedAt: '2026-11-08T07:00:00Z', complete: true, currentUser };
+  const captureProof = proofFixture(root, 'current-user.capture.json', capture);
+  const identity = { schemaVersion: 2, runtimeCapability: 'asdf-backlog-v2', kind: 'backlog-current-user',
+    observationId: `identity-${seq}`, connection: process.connection, scope, processId: process.observationId,
+    processRevision: process.revision, observedAt: capture.observedAt, complete: true, currentUser,
+    source: { kind: 'mcp-result', operation: 'current-user', callId: capture.callId, capture: captureProof } };
+  const identityProof = proofFixture(root, 'current-user.json', identity);
+  return { a, ctx, scope, id, root, process, proof, identity, identityProof, identityEvidence: { observation: identity, capture } };
 }
 function preview(f: any, input = draft(), existing?: any) {
   const selected = existing ?? input.parent;
@@ -76,7 +86,8 @@ function preview(f: any, input = draft(), existing?: any) {
     kind: 'backlog-items', connection: f.process.connection, scope: f.scope, observationId: `get-${seq}`,
     observedAt: '2026-11-08T07:00:00Z', complete: true, source: { kind: 'mcp-result', callId: `get-call-${seq}` }, items: [selected] }) : undefined;
   const source = proofFixture(f.root, `preview-${++seq}.json`, { schemaVersion: 2, kind: 'intake-preview',
-    subject: { kind: 'request', id: f.id }, process: f.proof, ...(items ? { items } : {}), draft: existing ? { existing } : input });
+    subject: { kind: 'request', id: f.id }, process: f.proof, ...(items ? { items } : {}),
+    ...(!existing && f.identityProof ? { identity: f.identityProof } : {}), draft: existing ? { existing } : input });
   engine(f.root, 'observe', event(f.root, f.id, 'intake-preview', { source }));
   return engine(f.root, 'next', undefined, f.id);
 }
@@ -156,11 +167,11 @@ it('previews every creation field before a genuine selection and cancels without
 
 it('rejects incomplete capabilities, missing process fields and stale configured roots before mutation', async () => {
   const f = await fixture();
-  assert.throws(() => f.a.creationPreview(f.process, { ...draft(), fields: {} }), { code: 'ASDF_INTAKE_FIELDS' });
+  assert.throws(() => f.a.creationPreview(f.process, { ...draft(), fields: {} }, f.identityEvidence), { code: 'ASDF_INTAKE_FIELDS' });
   assert.throws(() => f.a.creationPreview({ ...f.process, capabilities: { create: { ...f.process.capabilities.create,
-    fields: ['System.Title'] } } }, draft()), { code: 'ASDF_INTAKE_CAPABILITY' });
-  assert.throws(() => f.a.creationPreview(f.process, draft('Task', { ...item(), type: 'Feature' })), { code: 'ASDF_INTAKE_PARENT' });
-  assert.throws(() => f.a.creationPreview(f.process, draft('Task', null)), { code: 'ASDF_INTAKE_PARENT' });
+    fields: ['System.Title'] } } }, draft(), f.identityEvidence), { code: 'ASDF_INTAKE_CAPABILITY' });
+  assert.throws(() => f.a.creationPreview(f.process, draft('Task', { ...item(), type: 'Feature' }), f.identityEvidence), { code: 'ASDF_INTAKE_PARENT' });
+  assert.throws(() => f.a.creationPreview(f.process, draft('Task', null), f.identityEvidence), { code: 'ASDF_INTAKE_PARENT' });
   const config: any = sampleConfig([f.ctx.workspace]);
   config.orgs[0].projects[0].watchScopes = [{ kind: 'team', team: 'Changed' }];
   setConfig(config);
@@ -347,4 +358,99 @@ it('offers child navigation only where observed parent rules permit it, includin
   assert.equal(navigation.request.levelId, 'tasks');
   assert.deepEqual(navigation.request.breadcrumb, [{ id: 81, title: 'Observed parent', type: 'User Story' }]);
   assert.equal(navigation.request.cursor, null);
+});
+
+it('refuses another assignee before creation can register a question or prepare an effect', async () => {
+  const f = await fixture(), another = { ...draft(), assignee: 'another@example.test' };
+  assert.throws(() => f.a.creationPreview(f.process, another, f.identityEvidence), { code: 'ASDF_INTAKE_OWNERSHIP' });
+  assert.throws(() => preview(f, another), { error: 'ASDF_INTAKE_OWNERSHIP' });
+  const s = readSnapshot(requestLocation(f.id))!;
+  assert.deepEqual(s.effects, {});
+  assert.equal(Object.keys(s.stages).length, 0);
+  assert.equal(s.plan.mode === 'request' && s.plan.intake !== undefined, false);
+  assert.equal(getItems().length, 0);
+});
+
+it('missing current-user observation makes creation unavailable without blocking browsing or owned selection', async () => {
+  const f = await fixture();
+  f.identityProof = undefined as any;
+  assert.throws(() => preview(f), { error: 'ASDF_INTAKE_IDENTITY_REQUIRED' });
+  assert.deepEqual(readSnapshot(requestLocation(f.id))!.effects, {});
+  const request = f.a.browseRequest(f.process, 'requirements');
+  const page = { schemaVersion: 2, runtimeCapability: 'asdf-backlog-v2', kind: 'backlog-page', observationId: 'no-identity-page',
+    request, connection: f.process.connection, observedAt: '2026-11-08T07:01:00Z', source: { kind: 'mcp-result', callId: 'ordinary-read' },
+    items: [item(81, 'User Story', false)], end: 'complete', nextCursor: null };
+  const browser = f.a.browsePage(f.process, request, page);
+  assert.equal(browser.items[0]!.assignedToMe, false);
+  assert.ok(browser.actions.some(a => a.kind === 'browse'));
+  assert.equal(browser.actions.some(a => a.kind === 'create'), false);
+  assert.equal(browser.creation.available, false);
+  const unverifiable = f.a.browsePage(f.process, request, page, { observation: f.identity,
+    capture: { ...f.identityEvidence.capture, operation: 'directory-user-search' } });
+  assert.equal(unverifiable.creation.available, false);
+  assert.equal(unverifiable.items[0]!.id, 81);
+  preview(f, undefined, item(82));
+  confirm(f, 'select'); startEffect(f);
+  assert.equal(f.a.adoptIntake(f.id).workKey, 'ado:contoso:82');
+});
+
+it('unverifiable or stale current-user provenance cannot authorize creation', async () => {
+  const f = await fixture();
+  const cases: { observation: any; capture?: any; error: string }[] = [
+    { observation: { ...f.identity, complete: false }, error: 'ASDF_INTAKE_IDENTITY_UNVERIFIED' },
+    { observation: { ...f.identity, source: { kind: 'worker', assignedToMe: true } }, error: 'ASDF_INTAKE_IDENTITY_UNVERIFIED' },
+    { observation: { ...f.identity, connection: { ...f.identity.connection, id: 'different-connection' } }, error: 'ASDF_INTAKE_IDENTITY_BINDING' },
+    { observation: { ...f.identity, processId: 'superseded-process' }, error: 'ASDF_INTAKE_IDENTITY_BINDING' },
+    { observation: { ...f.identity, processRevision: 11 }, error: 'ASDF_INTAKE_IDENTITY_BINDING' },
+    { observation: { ...f.identity, observedAt: '2026-11-08T06:59:59Z' }, error: 'ASDF_INTAKE_IDENTITY_BINDING' },
+    { observation: { ...f.identity, currentUser: { ...f.identity.currentUser, assignment: { format: 'unique-name', value: 'another@example.test' } } },
+      error: 'ASDF_INTAKE_IDENTITY_UNVERIFIED' },
+    { observation: f.identity, capture: { ...f.identityEvidence.capture, operation: 'directory-user-search' }, error: 'ASDF_INTAKE_IDENTITY_UNVERIFIED' },
+    { observation: { ...f.identity, currentUser: { ...f.identity.currentUser, assignment: { format: 'display-name', value: 'Jane Doe' } } },
+      capture: { ...f.identityEvidence.capture, currentUser: { ...f.identity.currentUser, assignment: { format: 'display-name', value: 'Jane Doe' } } },
+      error: 'ASDF_INTAKE_IDENTITY_UNVERIFIED' },
+    { observation: { ...f.identity, currentUser: { ...f.identity.currentUser, assignment: { format: 'identity-id', value: 'observed-owner-descriptor' } } },
+      capture: { ...f.identityEvidence.capture, currentUser: { ...f.identity.currentUser, assignment: { format: 'identity-id', value: 'observed-owner-descriptor' } } },
+      error: 'ASDF_INTAKE_IDENTITY_UNVERIFIED' },
+  ];
+  for (const c of cases) {
+    const capture = proofFixture(f.root, `capture-case-${++seq}.json`, c.capture ?? f.identityEvidence.capture);
+    f.identityProof = proofFixture(f.root, `identity-case-${seq}.json`, { ...c.observation, source: {
+      ...c.observation.source, ...(c.observation.source?.kind === 'mcp-result' ? { capture } : {}),
+    } });
+    assert.throws(() => preview(f), { error: c.error });
+    assert.deepEqual(readSnapshot(requestLocation(f.id))!.effects, {});
+  }
+  assert.equal(getItems().length, 0);
+});
+
+it('owned wire identity passes preflight while display labels are not assignment identities', async () => {
+  const f = await fixture();
+  assert.throws(() => preview(f, { ...draft(), assignee: 'Jane Doe <jdoe@example.test>' }), { error: 'ASDF_INTAKE_OWNERSHIP' });
+  assert.throws(() => preview(f, { ...draft(), assignee: 'JDOE@EXAMPLE.TEST' }), { error: 'ASDF_INTAKE_OWNERSHIP' });
+  const d = preview(f, draft('User Story', null));
+  assert.equal(d.kind, 'ask');
+  confirm(f);
+  const e = startEffect(f);
+  assert.equal(e.inputs.fields['System.AssignedTo'], 'jdoe@example.test');
+  result(f, e, 'confirmed', 99, { ...item(99), title: 'Intake from an idea' });
+  startEffect(f);
+  assert.equal(f.a.adoptIntake(f.id).workKey, 'ado:contoso:99');
+});
+
+it('changed identity capture is rechecked before the recorded create decision or effect', async () => {
+  for (const boundary of ['decision', 'effect']) {
+    const f = await fixture(), d = preview(f);
+    if (boundary === 'effect') confirm(f);
+    else engine(f.root, 'start', d.ticket);
+    writeFileSync(f.identity.source.capture.path, '{}');
+    if (boundary === 'effect') assert.throws(() => startEffect(f), { error: 'ASDF_ENGINE_EVIDENCE_STALE' });
+    else {
+      const source = proofFixture(f.root, 'stale-identity-decision.json', { schemaVersion: 2, kind: 'human-decision',
+        subject: d.subject, questionId: d.questionId, targetHash: d.target.hash, decision: 'create', answer: 'create', source: user('create') });
+      assert.throws(() => engine(f.root, 'decide', event(f.root, f.id, 'decision', { decision: 'create', source })),
+        { error: 'ASDF_ENGINE_EVIDENCE_STALE' });
+    }
+    assert.deepEqual(readSnapshot(requestLocation(f.id))!.effects, {});
+  }
 });
