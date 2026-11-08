@@ -14,6 +14,7 @@ import { fail, AsdfError } from './util.ts';
 import { runEngine } from './engine.ts';
 import { graphHash } from './engineTransitions.ts';
 import type { McpCapability, McpRuntime, McpCall } from './providerBridge.ts';
+import { validateNativeScheduleCall } from './nativeScheduler.ts';
 
 export type NativeOperation = McpCapability['operation'] | 'observation' | 'read-pr' | 'process-source'
   | 'schedule-list' | 'schedule-create' | 'schedule-stop';
@@ -153,7 +154,9 @@ export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNulla
         const prior = JSON.parse(readFileSync(index, 'utf8'));
         const pending = readCall(prior.subject, prior.callId);
         if (pending.state !== 'normalized' && !(pending.effect && mutation?.effectId === pending.effect.effectId
-          && jobId.startsWith('reconcile:'))) fail('ASDF_NATIVE_PENDING', 'one exact host outcome is unresolved; capture/normalize/reconcile it before another call');
+          && jobId.startsWith('reconcile:')) && !(operation === 'schedule-list'
+          && ['schedule-create', 'schedule-stop'].includes(pending.operation)
+          && canonical(pending.subject) === canonical(subject))) fail('ASDF_NATIVE_PENDING', 'one exact host outcome is unresolved; capture/normalize/reconcile it before another call');
       }
       atomicJson(path, call);
       atomicJson(index, { schemaVersion: 2, kind: 'native-pending-index', subject, callId, sessionId: c.sessionId });
@@ -168,6 +171,11 @@ export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNulla
   }
   return {
     discover: async () => tools.filter(t => !t.operation.startsWith('schedule-') && !['observation', 'read-pr', 'process-source'].includes(t.operation)) as McpCapability[],
+    validate(capability, args) {
+      const tool = tools.find(t => t.id === capability.id);
+      if (!tool || canonical(tool) !== canonical(capability)) fail('ASDF_NATIVE_BINDING', 'selected tool binding changed');
+      validateNativeArguments(tool.inputSchema, args);
+    },
     async call(capability, args) {
       const tool = tools.find(t => t.id === capability.id);
       if (!tool || canonical(tool) !== canonical(capability)) fail('ASDF_NATIVE_BINDING', 'selected tool binding changed');
@@ -198,6 +206,7 @@ export function startNativeTool(input: unknown) {
       const e = readSnapshot(chatLocation(call.subject))?.effects[call.effect.effectId];
       if (!e || e.actionId !== call.effect.actionId || !['prepared', 'uncertain'].includes(e.status)) fail('ASDF_ENGINE_EFFECT', 'start the exact engine effect before the real mutation');
     }
+    if (call.operation === 'schedule-create' || call.operation === 'schedule-stop') validateNativeScheduleCall(call);
     atomicJson(path, { ...fresh, state: 'invoked' });
     return { status: 'invoke-once', callId: call.callId, toolName: call.toolName, arguments: call.arguments };
   });
@@ -206,6 +215,16 @@ export function nativeResultData(payload: any): unknown {
   const text = payload.toolResult?.textResultForLlm;
   if (typeof text !== 'string') return text;
   try { return JSON.parse(text); } catch { return text; }
+}
+export function consumeNativeHostCall(subject: Subject, id: string) {
+  const call = readCall(subject, id); current(call);
+  if (!call.capture || !call.operation.startsWith('schedule-')) fail('ASDF_NATIVE_BINDING', 'use the actual original scheduler call capture');
+  const raw = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.capture), 'utf8'));
+  const result = nativeResultData(raw.payload);
+  const proof = saveNative(subject, `calls/${id}.normalized.json`, { schemaVersion: 2, kind: 'native-tool-normalization',
+    subject, callId: id, capture: call.capture, value: { result } });
+  atomicJson(callPath(subject, id), { ...call, state: 'normalized', normalized: proof });
+  return { result, capture: call.capture };
 }
 function strings(value: unknown): string[] {
   if (typeof value === 'string') return [value];

@@ -33,6 +33,7 @@ import { selectedConversation, publishConversationIndex, promptPayload, retainPr
 import { parseHostReturn, nativeTaskReturn, parseTerminalReturn as terminalReturn, nativeStartAcknowledgement } from './controllerReturn.ts';
 import { registerNativeTools, nativeRuntime, nativeTools, nativeJob, nativeNeeded, captureNativeTool,
   startNativeTool, nativeToolState, submitNativeTool } from './nativeTools.ts';
+import { nativeSchedule, nativeRefresh } from './nativeScheduler.ts';
 
 type RunDirective = Extract<Directive, { kind: 'run-stage' }>;
 export interface Invocation {
@@ -987,6 +988,7 @@ export async function runControllerCli(args: string[]) {
     else if (operation === 'tool-start') value = startNativeTool(input);
     else if (operation === 'tool-state') value = nativeToolState(input);
     else if (operation === 'tool-submit') value = submitNativeTool(input);
+    else if (operation === 'schedule') value = await nativeSchedule(input);
     else if (operation === 'select-session') value = selectControllerConversation(input);
     else if (operation === 'recover-not-invoked') {
       record(input, ['subject', 'actionId'], 'uninvoked recovery');
@@ -1009,7 +1011,16 @@ export async function runControllerCli(args: string[]) {
       record(input, ['subject', 'base', ...(['prepare', 'review-prepare'].includes(operation) ? ['native'] : [])], 'controller request');
       const subject = parseSubject(input.subject);
       if (operation === 'prepare') value = prepareController(subject, input.base, host, input.native);
-      else if (operation === 'refresh') value = await refreshController(subject, host);
+      else if (operation === 'refresh') {
+        if (p['-Adapter']) value = await refreshController(subject, host);
+        else {
+          if (subject.kind !== 'work') fail('ASDF_WORK_REFERENCE', 'refresh only the selected actual work');
+          const bindings = nativeTools(subject).filter(t => ['observation', 'read-pr'].includes(t.operation));
+          if (bindings.length !== 1) fail('ASDF_CONTROLLER_CAPABILITY', 'actual selected-work provider observation capability is unavailable');
+          const work = resolveWork(subject.key), revision = loadWorkflow(work).snapshot.revision;
+          value = await nativeRefresh(work, bindings[0], `refresh:${revision}`);
+        }
+      }
       else if (operation === 'review-prepare') value = prepareControllerReview(subject, input.native);
       else if (operation === 'run') value = p['-Adapter'] ? await runController(subject, host, input.base) : await nativeEffect(subject, false, input.base);
       else if (operation === 'reconcile') {

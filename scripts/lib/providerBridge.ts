@@ -28,6 +28,7 @@ export interface McpCall {
 }
 export interface McpRuntime {
   discover(): Promise<McpCapability[]>;
+  validate?(capability: McpCapability, arguments_: Record<string, unknown>): void;
   call(capability: McpCapability, arguments_: Record<string, unknown>, artifactRoot: string): Promise<McpCall>;
   normalize(capability: McpCapability, call: McpCall): unknown;
 }
@@ -139,9 +140,10 @@ export async function preflightProviderEffect(effect: NonNullable<ActionTicket['
   if (!['create-ado-work', 'link-ado-parent'].includes(effect.operation)) fail('ASDF_PROVIDER_CAPABILITY', `unsupported actual operation ${effect.operation}`);
   const capabilities = (await runtime.discover()).filter(c => c.connectionId === p.connection.id);
   const capability = select(capabilities, effect.operation as McpCapability['operation'], effect.target.capabilityId);
-  argumentsFor(capability, effect.operation === 'create-ado-work'
+  const args = argumentsFor(capability, effect.operation === 'create-ado-work'
     ? { org: p.destination.org, project: p.destination.project, type: p.type, fields: effect.inputs.fields, parentId: effect.target.parentId }
     : { org: p.destination.org, project: p.destination.project, id: effect.target.id, parentId: effect.target.parentId, relation: effect.target.relation });
+  runtime.validate?.(capability, args);
   if (p.mode === 'create') {
     const user = select(capabilities, 'current-user');
     if (refreshIdentity) {

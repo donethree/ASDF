@@ -87,6 +87,29 @@ function captured(f: ReturnType<typeof fixture>, plan: any, result: unknown, nor
   assert.equal(submitted.code, 0, JSON.stringify(submitted));
   return capture.value.capture;
 }
+function captureOnly(f: ReturnType<typeof fixture>, plan: any, result: unknown) {
+  const start = command(f.root, 'tool-start', { subject: f.subject, callId: plan.callId });
+  assert.equal(start.code, 0, JSON.stringify(start));
+  const payload = { sessionId: 'native-provider-session', timestamp: Date.now(), cwd: f.ctx.src, toolName: plan.toolName,
+    toolArgs: plan.arguments, toolResult: { resultType: 'success', textResultForLlm: JSON.stringify(result) } };
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
+    { input: JSON.stringify(payload), cwd: REPO, env: process.env, encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+  const state = command(f.root, 'tool-state', { subject: f.subject, callId: plan.callId });
+  assert.equal(state.code, 0, JSON.stringify(state));
+  assert.deepEqual(JSON.parse(readFileSync(state.value.capture.path, 'utf8')).payload, payload);
+  return state.value;
+}
+function createPlan(f: ReturnType<typeof fixture>) {
+  const preview = completeIntake(f, { operation: 'preview', scope, levelId: 'tasks', draft });
+  authorize(f, preview.directive);
+  const identity = command(f.root, 'run', { subject: f.subject });
+  assert.equal(identity.code, 0, JSON.stringify(identity));
+  captured(f, identity.value.call, actualRaw(principal), principal);
+  const create = command(f.root, 'run', { subject: f.subject });
+  assert.equal(create.code, 0, JSON.stringify(create));
+  return create.value.call;
+}
 const actualRaw = (value: unknown, org = 'contoso') => ({ url: `https://dev.azure.com/${org}/Storage/_apis/wit/workItems`,
   project: 'Storage', data: value });
 function completeIntake(f: ReturnType<typeof fixture>, input: object) {
@@ -173,4 +196,54 @@ it('repair B unavailable native recipes reject before effect start rather than d
   assert.equal(r.code, 1, JSON.stringify(r));
   assert.equal(r.value.error, 'ASDF_PROVIDER_CAPABILITY');
   assert.equal(Object.keys(readSnapshot(requestLocation(f.subject.id))!.effects).length, 0);
+});
+it('repair B discovered schema mismatch is rejected before any native create start', () => {
+  const f = fixture(tools.map(t => t.id === 'create' ? { ...t, inputSchema: schema({
+    action: str, project: str, workItemType: str, fields: str }, ['action', 'project', 'workItemType', 'fields']) } : t));
+  const preview = completeIntake(f, { operation: 'preview', scope, levelId: 'tasks', draft });
+  authorize(f, preview.directive);
+  const r = command(f.root, 'run', { subject: f.subject });
+  assert.equal(r.code, 1, JSON.stringify(r));
+  assert.equal(r.value.error, 'ASDF_NATIVE_SCHEMA');
+  assert.deepEqual(readSnapshot(requestLocation(f.subject.id))!.effects, {});
+});
+it('repair B original native normalization failure preserves ID and exact uncertainty before another call', () => {
+  const f = fixture(), p = createPlan(f);
+  const raw = { ...actualRaw({ malformedFields: 'actual original unexpected response' }), id: 96 };
+  const capture = captureOnly(f, p, raw);
+  const e = Object.values(readSnapshot(requestLocation(f.subject.id))!.effects)[0];
+  assert.equal(e.returnedId, 96);
+  assert.equal(e.status, 'uncertain');
+  const again = command(f.root, 'run', { subject: f.subject });
+  assert.equal(again.code, 0, JSON.stringify(again));
+  assert.equal(again.value.status, 'normalization-needed');
+  assert.equal(again.value.call.callId, p.callId);
+  assert.equal(command(f.root, 'tool-start', { subject: f.subject, callId: p.callId }).code, 1);
+  assert.equal(capture.capture.path, again.value.call.capture.path);
+  const reconcile = command(f.root, 'reconcile', { subject: f.subject });
+  assert.equal(reconcile.code, 0, JSON.stringify(reconcile));
+  assert.equal(reconcile.value.call.operation, 'current-user');
+  captured(f, reconcile.value.call, actualRaw(principal), principal);
+  const read = command(f.root, 'reconcile', { subject: f.subject });
+  assert.equal(read.code, 0, JSON.stringify(read));
+  assert.deepEqual(read.value.call.arguments, { action: 'get', expand: 'Relations', project: 'Storage', id: 96 });
+});
+it('repair B returned foreign scope stays foreign despite equal numeric IDs', () => {
+  const f = fixture(), p = createPlan(f);
+  captureOnly(f, p, { ...actualRaw({ id: 96 }, 'other-org'), id: 96 });
+  const e = Object.values(readSnapshot(requestLocation(f.subject.id))!.effects)[0];
+  assert.equal(e.returnedId, 96);
+  assert.equal(e.status, 'uncertain');
+  const r = command(f.root, 'reconcile', { subject: f.subject });
+  assert.equal(r.code, 1, JSON.stringify(r));
+  assert.equal(r.value.error, 'ASDF_PROVIDER_SCOPE');
+});
+it('repair B registration metadata cannot supply organization or a changed principal', () => {
+  const f = fixture(), input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
+  const plan = command(f.root, 'intake', input).value.call;
+  const raw = captureOnly(f, plan, { project: 'Storage', data: processResult });
+  const unverified = command(f.root, 'tool-submit', { subject: f.subject, callId: plan.callId, capture: raw.capture,
+    value: { connection, scope, result: processResult } });
+  assert.equal(unverified.code, 1);
+  assert.equal(unverified.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
 });

@@ -12,6 +12,7 @@ import type { AdmittedEvent } from './engineTransitions.ts';
 import { failedAttemptQuestion } from './engineTransitions.ts';
 import { fail } from './util.ts';
 import { createHash } from 'node:crypto';
+import { watchTimer } from './watchTimer.ts';
 
 export function chatLocation(subject: Subject): EngineLocation {
   return subject.kind === 'work' ? workLocation(resolveWork(subject.key)) : requestLocation(subject.id);
@@ -80,6 +81,7 @@ export function promptPayload(input: unknown) {
 }
 export function retainSelectedPrompt(input: unknown): { proof: FileProof } | null {
   if (!getSettings()) return null;
+  if (watchTimer((input as any)?.prompt)) return null;
   const payload = promptPayload(input);
   if ((input as any).agentId || (input as any).parentAgentId) return null;
   const selected = selectedConversation(payload.sessionId);
@@ -87,6 +89,7 @@ export function retainSelectedPrompt(input: unknown): { proof: FileProof } | nul
   return retainPrompt(selected.location, payload, selected.snapshot);
 }
 export function retainPrompt(location: EngineLocation, observed: ReturnType<typeof promptPayload>, snapshot?: WorkflowSnapshot) {
+  if (watchTimer((observed.payload as any)?.prompt)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'a timer protocol observation is not a human selection or answer');
   const observerId = randomUUID(), selected = snapshot?.nativeConversation;
   const failed = Object.values(snapshot?.stages ?? {}).find(a => a.state === 'failed');
   const question = failed?.retryQuestion
@@ -168,6 +171,7 @@ export function admitNativeConversation(location: EngineLocation, snapshot: Work
   return {};
 }
 function verifyObservedPrompt(location: EngineLocation, raw: any, read: (proof: FileProof) => any) {
+  if (watchTimer(raw.payload?.prompt ?? raw.entry)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'timer protocol cannot supply human judgement');
   if (raw.schemaVersion !== 2 || !['host-user-prompt', 'native-selection-entry'].includes(raw.kind) || raw.messageIdSource !== 'observer'
     || !raw.observerId || canonical(raw.subject) !== canonical(location.subject)) {
     fail('ASDF_ENGINE_HUMAN_SOURCE', 'use the original selected host prompt observation');
