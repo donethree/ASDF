@@ -19,6 +19,10 @@ export interface ConfiguredCheck {
 export interface VerificationPolicy { source: FileProof; commands: string[]; checks?: ConfiguredCheck[] }
 export const proofOf = (path: string): FileProof => ({ path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') });
 const RUNNER = join(dirname(fileURLToPath(import.meta.url)), 'verificationProcess.ts');
+// Node's supervisor timer clamps larger delays to 1 ms. The synchronous outer
+// timeout supports the additional cleanup grace without that timer limit.
+const MAX_TIMER_TIMEOUT_MS = 2 ** 31 - 1;
+const SUPERVISOR_CLEANUP_GRACE_MS = 15000;
 export function commandText(command: CheckCommand): string {
   return 'shell' in command ? command.shell : [command.executable, ...command.args].map(x => JSON.stringify(x)).join(' ');
 }
@@ -47,7 +51,8 @@ export function verificationPolicy(context: WorkExecutionContext, absent?: Set<s
         string(command.executable, 'executable');
         if (!Array.isArray(command.args) || command.args.some((x: unknown) => typeof x !== 'string' || /[\0\r\n]/.test(x))) fail('ASDF_ENGINE_CHECK_POLICY', 'command args must be literal strings');
       }
-      if (!Number.isSafeInteger(c.timeoutMs) || c.timeoutMs < 1 || c.timeoutMs > 600000 || !['exit-code', 'json'].includes(c.result)) fail('ASDF_ENGINE_CHECK_POLICY', 'configure result and timeoutMs (1..600000)');
+      if (!Number.isSafeInteger(c.timeoutMs) || c.timeoutMs < 1 || c.timeoutMs > MAX_TIMER_TIMEOUT_MS
+        || !Number.isSafeInteger(c.timeoutMs + SUPERVISOR_CLEANUP_GRACE_MS) || !['exit-code', 'json'].includes(c.result)) fail('ASDF_ENGINE_CHECK_POLICY', `configure result and timeoutMs (1..${MAX_TIMER_TIMEOUT_MS})`);
       if (c.knownFailure !== undefined) bodyText(c.knownFailure, 'exact known baseline failure');
       if (c.inputs !== undefined) {
         if (!Array.isArray(c.inputs)) fail('ASDF_ENGINE_CHECK_POLICY', 'inputs must be repository-relative paths');
@@ -133,7 +138,7 @@ export function executeVerification(work: WorkContext, ticket: ActionTicket, sco
     }
     const command = commandText(check.command!);
     const r = spawnSync(process.execPath, [RUNNER, JSON.stringify({ command: check.command, cwd: shellWorkingDirectory(context.codeRoot), timeoutMs: check.timeoutMs })],
-      { encoding: 'utf8', windowsHide: true, timeout: check.timeoutMs! + 15000, maxBuffer: 3 * 1024 * 1024 });
+      { encoding: 'utf8', windowsHide: true, timeout: check.timeoutMs! + SUPERVISOR_CLEANUP_GRACE_MS, maxBuffer: 3 * 1024 * 1024 });
     let captured: any;
     try {
       captured = record(JSON.parse(r.stdout), ['exitCode', 'signal', 'output', 'error', 'timedOut', 'overflow', 'launchError'], 'process result');

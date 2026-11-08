@@ -985,7 +985,13 @@ does not use npm, or when its verification policy differs from package scripts:
 This is configuration for tools already supplied by the repository/user,
 not an installation request. IDs are distinct `test`, `build`, `lint`,
 `typecheck`; `test` cannot be not-applicable. A command chooses literal
-`executable`/`args` or a `shell` string, never both. `timeoutMs` is 1–600000.
+`executable`/`args` or a `shell` string, never both. Explicit `timeoutMs` must
+be an integer from 1 to 2147483647 ms, the supervisor's actual Node timer range.
+The outer synchronous deadline is that exact budget plus 15000 ms of cleanup
+grace (at most 2147498647 ms); it does not use the same JavaScript timer.
+Invalid, nonfinite, fractional or unrepresentable budgets fail rather than
+being clamped. Package-script fallback retains a 600000 ms default per check;
+that default is not an explicit-policy maximum.
 `inputs` may declare additional repository-relative input files. Optional
 `knownFailure` names the exact recorded baseline failure: its nonzero exit
 and matching baseline/current logs remain failures, never relabeled passes.

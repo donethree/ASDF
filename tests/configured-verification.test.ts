@@ -38,6 +38,44 @@ it('configured non-Node policy actually executes all applicable checks and pins 
   const optional = JSON.parse(readFileSync(independentNodeTests(() => executeTestEvidence(f.work, f.ticket, 'final', 1, f.base)).path, 'utf8'));
   assert.deepEqual(optional.runs.map((r: any) => r.outcome), ['pass', 'not-applicable', 'not-applicable']);
 });
+it('honors explicit budgets above ten minutes and the real timer boundary with a short native command', async () => {
+  const f = await fixture();
+  const command = process.platform === 'win32'
+    ? { executable: join(process.env.SystemRoot ?? 'C:\\Windows', 'system32', 'findstr.exe'), args: ['/L', '/C:answer = 42', 'app.js'] }
+    : { executable: '/bin/sh', args: ['-c', 'grep -q "answer = 42" app.js'] };
+  for (const timeoutMs of [900000, 2147483647]) {
+    file(f.repo, '.asdf-verification.json', { schemaVersion: 2, kind: 'verification-policy', checks: [
+      { id: 'test', command, timeoutMs, result: 'exit-code' },
+    ] });
+    const proof = executeTestEvidence(f.work, f.ticket, 'final', 1, f.base);
+    const receipt = JSON.parse(readFileSync(proof.path, 'utf8'));
+    assert.equal(receipt.outcome, 'pass', JSON.stringify(receipt));
+    assert.equal(receipt.policy.checks[0].timeoutMs, timeoutMs, 'the explicit budget must not be clamped or replaced by the fallback default');
+    assert.equal(receipt.runs[0].exitCode, 0);
+    assert.equal(receipt.runs[0].process.timedOut, false);
+    assert.match(readFileSync(receipt.runs[0].log.path, 'utf8'), /EXIT=0/);
+    admitTestReceipt(workLocation(f.work), proof, f.ticket, 'final');
+  }
+});
+it('rejects invalid and unrepresentable explicit budgets without starting the configured command', async () => {
+  const f = await fixture(), context = workExecutionContext(f.work);
+  file(f.repo, '.asdf-verification.json', { schemaVersion: 2, kind: 'verification-policy', checks: [
+    { id: 'test', command: { executable: 'owned-asdf-never-run', args: [] }, timeoutMs: 1, result: 'exit-code' },
+  ] });
+  assert.equal(checkPolicy(context).checks![0].timeoutMs, 1, 'the positive timer lower boundary remains valid');
+  for (const budget of ['null', '0', '-1', '0.5', '1e309', '-1e309', '2147483648', '9007199254740991', '9007199254740992', '"900000"']) {
+    file(f.repo, '.asdf-verification.json', `{"schemaVersion":2,"kind":"verification-policy","checks":[{"id":"test",
+      "command":{"executable":"owned-asdf-never-run","args":[]},"timeoutMs":${budget},"result":"exit-code"}]}`);
+    assert.throws(() => checkPolicy(context), { code: 'ASDF_ENGINE_CHECK_POLICY' }, `invalid timeoutMs ${budget}`);
+  }
+  file(f.repo, '.asdf-verification.json', { schemaVersion: 2, kind: 'verification-policy', checks: [
+    { id: 'test', command: { executable: 'owned-asdf-never-run', args: [] }, timeoutMs: 2147483648, result: 'exit-code' },
+  ] });
+  const proof = executeTestEvidence(f.work, f.ticket, 'final', 1, f.base);
+  const unavailable = JSON.parse(readFileSync(proof.path, 'utf8'));
+  assert.equal(unavailable.kind, 'verification-unavailable');
+  assert.match(readFileSync(unavailable.log.path, 'utf8'), /COMMAND=NOT_RUN/);
+});
 it('real nonzero, timeout, unavailable executable and malformed structured output persist distinct failures, never verified success', async () => {
   const f = await fixture();
   for (const [command, result, timeoutMs, expected, reason] of [

@@ -958,6 +958,10 @@ Package-script fallback captures absence of an explicit policy so introducing
 one during commit cannot silently replace the admitted configuration.
 Failed/malformed/unavailable checks retain real logs and outcomes; known failures
 use the existing actual baseline/current-log owner, never a fabricated pass.
+Explicit budgets are positive integer milliseconds through Node's supervisor
+timer limit (2147483647), with a separately representable 15000 ms outer cleanup
+grace. Package-script fallback retains its 600000 ms default, not a policy ceiling;
+invalid budgets are rejected without clamping or disabling timeout enforcement.
 Later actual runs supersede older receipts in the same attempt/task/scope.
 Explicit tool paths are canonical hashes plus configured-to-physical bindings;
 PATH/environment/transitive dependency state is not a comprehensive fingerprint.
