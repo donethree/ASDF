@@ -1,5 +1,7 @@
 // Verified item-local execution roots. These checks do not grant host permissions or sandbox commands.
 import { lstatSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getItem } from './itemStore.ts';
@@ -271,7 +273,39 @@ export function workCodePath(work: WorkContext, path: string): { path: string; i
   return checkedCodePath(context, path);
 }
 
-function checkedCodePath(context: ExecutionContext | WorkExecutionContext, path: string): { path: string; instructions: InstructionFiles } {
+export function workCodePaths(work: WorkContext, paths: string[]): {
+  paths: { path: string; requestedPath: string; instructions: InstructionFiles }[]; absentGitMetadata: string[];
+} {
+  const current = refreshWork(work), context = workExecutionContext(current), roots = new Map<string, string>(), absent = new Set<string>();
+  if (current.ref.kind === 'local' || current.lifecycle.stage === 'implementing') requireBaseline(context);
+  const checked = paths.map(path => {
+    const value = checkedCodePath(context, path, roots);
+    for (let folder = dirname(value.path); inside(context.codeRoot, folder) && !samePath(folder, context.codeRoot); folder = dirname(folder)) {
+      const marker = join(folder, '.git');
+      if (!stat(marker)) absent.add(marker);
+    }
+    return { ...value, requestedPath: resolve(context.codeRoot, path) };
+  });
+  return { paths: checked, absentGitMetadata: [...absent].sort() };
+}
+
+// Source grounding can precede checkout/baseline. This reads an explicitly
+// named immutable Git object; it never authorizes edits on the source branch.
+export function workGitSource(work: WorkContext, path: string, head: string): { path: string; sha256: string; head: string } {
+  const current = refreshWork(work), repository = current.repository;
+  if (!repository || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) fail('ASDF_ENGINE_SOURCE', 'use the genuine registered repository and exact source commit');
+  const workspace = resolveGitWorkspace(repository.workspacePath);
+  if (workspace.physicalPath !== repository.workspacePhysicalPath || !sameGitIdentity(repository.identity, workspace)) fail('ASDF_ENGINE_SOURCE', 'source repository identity changed');
+  const requested = resolve(workspace.physicalPath, path);
+  if (!inside(workspace.physicalPath, requested) || relative(workspace.physicalPath, requested).split(sep).some(p => p.toLowerCase() === '.git')) fail('ASDF_ENGINE_SOURCE', 'source path must belong to the registered repository tree');
+  const object = `${head}:${relative(workspace.physicalPath, requested).split(sep).join('/')}`;
+  if (git(workspace.path, ['cat-file', '-e', `${head}^{commit}`]).code !== 0 || git(workspace.path, ['cat-file', '-t', object]).out.trim() !== 'blob') fail('ASDF_ENGINE_SOURCE', 'source must name an actual commit and file blob');
+  const result = spawnSync('git', ['-C', workspace.path, 'show', object], { maxBuffer: 16 * 1024 * 1024 });
+  if (result.error || result.status !== 0) fail('ASDF_ENGINE_SOURCE', 'source object is unavailable or exceeds the bounded source size');
+  return { path: requested, head, sha256: createHash('sha256').update(result.stdout).digest('hex') };
+}
+
+function checkedCodePath(context: ExecutionContext | WorkExecutionContext, path: string, roots?: Map<string, string>): { path: string; instructions: InstructionFiles } {
   const label = 'workKey' in context ? context.workKey : String(context.itemId);
   const codeRoot = physical(context.codeRoot, 'ASDF_EXECUTION_CONTEXT');
   const absolute = resolve(codeRoot, path);
@@ -285,8 +319,14 @@ function checkedCodePath(context: ExecutionContext | WorkExecutionContext, path:
   let existing = actual;
   while (!stat(existing)) existing = dirname(existing);
   if (!lstatSync(existing).isDirectory()) existing = dirname(existing);
-  const gitRoot = git(existing, ['rev-parse', '--show-toplevel']);
-  if (gitRoot.code !== 0 || !samePath(physical(gitRoot.out.trim(), 'ASDF_CODE_PATH'), codeRoot)) {
+  let repositoryRoot = roots?.get(existing);
+  if (repositoryRoot === undefined) {
+    const gitRoot = git(existing, ['rev-parse', '--show-toplevel']);
+    if (gitRoot.code !== 0) fail('ASDF_CODE_PATH', `${path} belongs to a nested or different repository`);
+    repositoryRoot = physical(gitRoot.out.trim(), 'ASDF_CODE_PATH');
+    roots?.set(existing, repositoryRoot);
+  }
+  if (!samePath(repositoryRoot, codeRoot)) {
     fail('ASDF_CODE_PATH', `${path} belongs to a nested or different repository`);
   }
   const directory = new Set(context.instructions.directory.filter((file) => inside(dirname(file), actual)));

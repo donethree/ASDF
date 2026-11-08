@@ -2,9 +2,11 @@
 // event retries cannot dispatch twice, and interrupted commits need exact proof.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { it } from 'node:test';
+import { it, mock } from 'node:test';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { setSettings } from '../scripts/lib/settings.ts';
@@ -149,31 +151,80 @@ async function complete(f: any) {
   }
   if (d.stageId === 'verification') evidence.push(f.a.executeTestEvidence(f.work, s.ticket, 'final', 2, f.base));
   if (d.stageId === 'self-review') evidence.push(review(f, d, s, 'self', out));
-  for (const check of d.checks.filter((c: any) => c.mode === 'blocking' && c.id === 'acceptance')) {
-    const tests = f.a.executeTestEvidence(f.work, s.ticket, 'final', 3, f.base);
-    const id = ++sequence, coverage = [{ criterion: 'Return the bounded result 42', evidence: [tests] }];
-    const captured = file(f.work.artifactRoot, `evidence/captured-acceptance-${id}.json`, {
-      schemaVersion: 2, kind: 'host-observation', subject: d.ticket.subject, stageId: d.stageId,
-      attemptId: d.ticket.attemptId, actionId: d.ticket.actionId, runId: `acceptance-review-${id}`, role: 'reviewer',
-      status: 'completed', observedAt: '2026-11-07T08:02:00Z', scope: 'check:acceptance', inputs: d.inputs, outputs: out,
-      head: git('-C', f.repo, 'rev-parse', 'HEAD'), base: f.base,
-      finalMessage: { id: `native-acceptance-message-${id}`, text: JSON.stringify({ outcome: 'pass', findings: [], coverage }) },
+  const indexProofs = out.map((proof: any) => {
+    const output = d.outputs.find((o: any) => o.path === proof.path)!;
+    const artifact = { ...proof, id: output.id, type: output.type };
+    const entities: any[] = output.id === 'scope' || output.id === 'request' ? [{ id: 'R-bounded-result', kind: 'requirement' }]
+      : output.id === 'hld' ? [{ id: 'design:bounded-result', kind: 'design', target: { kind: 'artifact', artifactId: output.id, ...proof } }]
+      : output.id === 'plan' ? [{ id: 'task:1', kind: 'task', target: { kind: 'artifact', artifactId: output.id, ...proof } }]
+      : output.id === 'implementation' ? [
+        { id: 'code:bounded-result', kind: 'code', target: { kind: 'code', ...f.a.fingerprint(join(f.repo, 'app.js')) } },
+        { id: 'test:bounded-result', kind: 'test', target: { kind: 'code', ...f.a.fingerprint(join(f.repo, 'acceptance.test.js')) } },
+      ] : [];
+    const targets = output.id === 'verification' ? [
+      ...(d.policy?.eligibility.route === 'full' ? ['design:bounded-result', 'task:1'] : []), 'code:bounded-result', 'test:bounded-result',
+    ] : entities.filter(e => e.kind !== 'requirement').map(e => e.id);
+    return file(f.work.artifactRoot, `evidence/index-${output.id}-${++sequence}.json`, {
+      schemaVersion: 2, kind: 'evidence-index', subject: d.ticket.subject, stageId: d.stageId, artifact, entities, claims: [],
+      coverage: targets.length ? [{ requirementId: 'R-bounded-result', status: 'covered', targets, sources: [] }] : [],
     });
-    const receipt = file(f.work.artifactRoot, `evidence/acceptance-${id}.json`, {
-      schemaVersion: 2, kind: 'check', subject: d.ticket.subject, stageId: d.stageId, attemptId: d.ticket.attemptId,
-      actionId: d.ticket.actionId, checkId: check.id,
-      definitionHash: d.bindings.sensors.find((b: any) => b.name === check.id).provenance.hash,
-      inputs: d.inputs, outputs: out, head: git('-C', f.repo, 'rev-parse', 'HEAD'), base: f.base,
-      outcome: 'pass', findings: [], coverage,
-      source: { kind: 'host-run', runId: `acceptance-review-${id}`, role: 'reviewer', status: 'completed',
-        observedAt: '2026-11-07T08:02:00Z', capture: captured },
-    });
-    evidence.push(receipt);
-  }
-  const r = cli(f.root, 'report', event(s, 'stage-result', { outcome: 'complete', outputs: out, evidence }));
+  });
+  const r = cli(f.root, 'report', event(s, 'stage-result', { outcome: 'complete', outputs: out, evidence, sensorInputs: { indexes: indexProofs } }));
   assert.equal(r.code, 0, JSON.stringify(r));
   return { d, s, out, r };
 }
+
+it('sensor and real command admission rechecks exact policy and HEAD inside the commit guard', async () => {
+  const f = await fixture();
+  const sourceDirectory = join(f.repo, 'src'), movedSource = join(f.root, 'moved-src');
+  file(f.repo, 'src/data.js', 'export const sourceValue = 42;\n');
+  git('-C', f.repo, 'add', '.'); git('-C', f.repo, 'commit', '-qm', 'Owned source-boundary fixture');
+  while (next(f).stageId !== 'verification') await complete(f);
+  const d = next(f), s = start(f, d), out = outputs(f, d);
+  const tests = f.a.executeTestEvidence(f.work, s.ticket, 'final', 1, f.base);
+  const proof = out[0], index = file(f.work.artifactRoot, 'evidence/current-verification-index.json', {
+    schemaVersion: 2, kind: 'evidence-index', subject: d.ticket.subject, stageId: d.stageId,
+    artifact: { ...proof, id: 'verification', type: 'verification' }, entities: [], claims: [],
+    coverage: [{ requirementId: 'R-bounded-result', status: 'covered', targets: ['code:bounded-result', 'test:bounded-result'], sources: [] }],
+  });
+  const originalPolicy = readFileSync(join(f.repo, 'package.json'), 'utf8'), originalRename = fs.renameSync;
+  for (const [kind, expected] of [['policy', 'ASDF_ENGINE_EVIDENCE_STALE'], ['policy-presence', 'ASDF_ENGINE_EVIDENCE_STALE'],
+    ['path', 'ASDF_ENGINE_EVIDENCE_STALE'], ['head', 'ASDF_ENGINE_EXECUTION_CHANGED']]) {
+    let changed = false;
+    const patched = mock.method(fs, 'renameSync', (...args: Parameters<typeof fs.renameSync>) => {
+      const result = Reflect.apply(originalRename, fs, args);
+      if (!changed && String(args[1]).endsWith('.setup-guard')) {
+        changed = true;
+        if (kind === 'policy') writeFileSync(join(f.repo, 'package.json'), '{"scripts":{"test":"node --test other.test.js"}}\n');
+        else if (kind === 'policy-presence') file(f.repo, '.asdf-verification.json', { schemaVersion: 2, kind: 'verification-policy', checks: [
+          { id: 'test', command: { executable: process.execPath, args: ['--test', 'acceptance.test.js'] }, timeoutMs: 10000, result: 'exit-code' },
+        ] });
+        else if (kind === 'path') {
+          Reflect.apply(originalRename, fs, [sourceDirectory, movedSource]);
+          fs.symlinkSync(movedSource, sourceDirectory, process.platform === 'win32' ? 'junction' : 'dir');
+        }
+        else git('-C', f.repo, 'commit', '--allow-empty', '-qm', 'Actual concurrent HEAD change');
+      }
+      return result;
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => f.a.applyEngineEvent(f.work, event(s, 'stage-result', {
+        outcome: 'complete', outputs: out, evidence: [tests], sensorInputs: { indexes: [index] },
+      }) as import('../scripts/lib/engineTypes.ts').EngineEvent), { code: expected });
+    } finally {
+      patched.mock.restore(); syncBuiltinESMExports();
+      writeFileSync(join(f.repo, 'package.json'), originalPolicy);
+      if (kind === 'policy-presence') fs.rmSync(join(f.repo, '.asdf-verification.json'));
+      if (fs.existsSync(movedSource)) {
+        fs.rmSync(sourceDirectory, { recursive: true, force: true });
+        Reflect.apply(originalRename, fs, [movedSource, sourceDirectory]);
+      }
+      assert.equal(changed, true, 'the race must actually occur inside guard acquisition');
+    }
+  }
+  assert.equal(f.a.loadWorkflow(f.work).snapshot.stages.verification.state, 'running');
+});
 
 it('public root help and scripts entry expose strict engine operations', async () => {
   await api();
@@ -181,6 +232,14 @@ it('public root help and scripts entry expose strict engine operations', async (
   assert.equal(r.status, 0); assert.match(r.stdout, /observe/); assert.match(r.stdout, /expectedRevision/);
   const bad = cli(newFolder(), 'next', undefined, ['-Work', 'local:missing', '-Anything', 'yes']);
   assert.equal(bad.code, 1);
+});
+it('advisory sensor failures reach the next worker and review context without an extra approval gate', async () => {
+  const f = await fixture();
+  await complete(f); await complete(f);
+  const d = next(f);
+  assert.equal(d.kind, 'run-stage');
+  assert.ok(d.advisories?.some((r: any) => r.checkId === 'claim-sources' && r.outcome === 'could-not-run' && r.proof.sha256),
+    'the controller and reviewer must receive the actual recorded advisory, not infer that an unavailable check passed');
 });
 it('repeated CLI and reducer next/status are byte-identical and never write', async () => {
   const f = await fixture(), before = tree(f.work.artifactRoot);

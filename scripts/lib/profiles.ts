@@ -3,10 +3,11 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BUILTIN_STAGES, FACT_NAMES, PROFILE_IDS, canonical, hashContent, keys, object, parseInputs, parseStageDefinition, physicalRoot, readDefinition, resolveFile, resolveHarness, text, texts, version2 } from './harness.ts';
 import { fail } from './util.ts';
+import { DOCUMENT_SENSORS, TOOL_SENSORS, sensorDefinitionHash } from './sensors.ts';
 import type { ApplicabilityDecision, ApprovalPolicy, ArtifactInput, ArtifactType, Capability, CapabilityRegistry, CompileOptions, CompiledExternalInput, CompiledPlan, CompiledStage, DefinitionProvenance, EligibilityCheck, FactEvidence, FactName, HarnessResolution, Predicate, PredicateFact, ProfileId, ResolvedBinding, ResolvedStageOverride, RuntimeCheckId, StageDefinition } from './workflowTypes.ts';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const CHECKS = ['identity', 'artifact-shape', 'claim-sources', 'upstream-coverage', 'traceability', 'approval-boundary', 'independent-design-review', 'checkout-baseline', 'task-review', 'verification-floor', 'whole-change-review', 'pr-policy', 'regression', 'behavior-preservation', 'acceptance'];
+const CHECKS = ['identity', 'artifact-shape', 'claim-sources', 'upstream-coverage', 'traceability', 'approval-boundary', 'independent-design-review', 'checkout-baseline', 'task-review', 'verification-floor', 'whole-change-review', 'pr-policy', 'regression', 'behavior-preservation', 'acceptance', ...TOOL_SENSORS];
 const PROTECTED_ARTIFACTS = ['request', 'scope', 'breakdown-approval', 'hld', 'design-review', 'design-approval', 'plan', 'checkout', 'implementation', 'verification', 'self-review', 'delivery', 'pr-review', 'merge'];
 const MANDATORY_CHECKS: Partial<Record<typeof BUILTIN_STAGES[number], string[]>> = {
   intake: ['identity'], breakdown: ['approval-boundary'], 'design-review': ['independent-design-review'],
@@ -162,7 +163,7 @@ function binding(name: string, kind: ResolvedBinding['kind'], root: string, regi
     return { name, kind, resolution: 'host-capability', execution: 'not-executed', provenance: { kind: 'capability', source: `${kind}:${name}`, hash: hashContent(canonical(capability)) } };
   }
   if (kind === 'sensor' && CHECKS.includes(name)) {
-    return { name, kind, resolution: 'declared-check', execution: 'not-executed', provenance: { kind: 'builtin', source: `check:${name}`, hash: hashContent(name) } };
+    return { name, kind, resolution: 'declared-check', execution: 'not-executed', provenance: { kind: 'builtin', source: `check:${name}`, hash: [...DOCUMENT_SENSORS, ...TOOL_SENSORS].includes(name) ? sensorDefinitionHash(name) : hashContent(name) } };
   }
   if ((kind === 'agent' || kind === 'skill') && /^asdf:[a-z][a-z0-9-]*$/.test(name)) {
     const path = resolveFile(join('skills', name.slice(5), 'SKILL.md'), shippedRoot);

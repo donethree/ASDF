@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { canonical, hashContent } from './harness.ts';
 import { fail } from './util.ts';
 import type { WorkContext } from './work.ts';
+import { rulesForStage } from './rules.ts';
 import type { CompiledPlan, CompiledStage } from './workflowTypes.ts';
 import type { ActionTicket, ArtifactProof, Directive, EngineEvent, EnginePlan, FileProof, StageAttempt, Subject, WorkflowSnapshot } from './engineTypes.ts';
 
@@ -36,7 +37,7 @@ export function targetFor(stage: CompiledStage, snapshot: WorkflowSnapshot, cont
     .filter(x => activeIds.has(x.id) && ['scope', 'requirements', 'design'].includes(x.type))
     : stage.consumes.filter(x => x.type !== 'approval').map(x => snapshot.artifacts[x.id]).filter(Boolean);
   const target = selected
-    .map(({ path, sha256 }) => ({ path, sha256 }));
+    .flatMap(({ id, path, sha256 }) => [{ path, sha256 }, ...(snapshot.indexes?.[id] ? [snapshot.indexes[id]] : [])]);
   return { hash: hashContent(canonical({ subject: snapshot.subject, gate: stage.approval, artifacts: target,
     ...(stage.approval === 'pr' ? { delivery: context?.delivery, head: snapshot.execution?.head } : {}) })), artifacts: target };
 }
@@ -44,11 +45,13 @@ function ticketFor(snapshot: WorkflowSnapshot, stageId: string, kind: 'run-stage
   target: ActionTicket['target'], effect: ActionTicket['effect'] = null): ActionTicket {
   const attempt = snapshot.stages[stageId] ?? emptyAttempt();
   const attemptId = attempt.state === 'awaiting-input' || attempt.state === 'awaiting-approval' ? attempt.attemptId!
-    : hashContent(canonical({ subject: snapshot.subject, stageId, number: attempt.number + 1, graph: graphHash(snapshot.plan), inputs }));
+    : hashContent(canonical({ subject: snapshot.subject, stageId, number: attempt.number + 1, graph: graphHash(snapshot.plan), inputs,
+      ...(snapshot.rules ? { rulesHash: snapshot.rules.hash } : {}) }));
   const actionId = hashContent(canonical({ subject: snapshot.subject, stageId, attemptId, kind, target }));
   const directiveId = hashContent(canonical({ actionId, revision: snapshot.revision, graph: graphHash(snapshot.plan) }));
   return { schemaVersion: 2, eventId: `start-${directiveId}`, subject: snapshot.subject, expectedRevision: snapshot.revision,
-    graphHash: graphHash(snapshot.plan), directiveId, actionId, stageId, attemptId, kind, inputs, target, effect };
+    graphHash: graphHash(snapshot.plan), directiveId, actionId, stageId, attemptId, kind, inputs, target, effect,
+    ...(snapshot.rules ? { rulesHash: snapshot.rules.hash } : {}) };
 }
 function requestNext(snapshot: WorkflowSnapshot): Directive {
   if (snapshot.plan.mode !== 'request') throw new Error('request route required');
@@ -151,6 +154,10 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
     return { kind, subject, revision, directiveId: ticket.directiveId, stageId: stage.id, ticket, inputs,
       worker: stage.worker, bindings: stage.bindings, checks: stage.sensors,
       context, answers: a.answers, completedTasks: snapshot.plan.mode === 'legacy' ? snapshot.plan.completedTasks : [],
+      ...(snapshot.rules ? { rules: rulesForStage(snapshot.rules, stage.id) } : {}),
+      advisories: Object.entries(snapshot.stages).flatMap(([stageId, attempt]) => (attempt.checkResults ?? []).flatMap((r, index) =>
+        ['fail', 'could-not-run'].includes(r.outcome) && stagesOf(snapshot.plan).find(s => s.id === stageId)?.sensors.some(s => s.id === r.checkId && s.mode === 'advisory')
+          ? [{ stageId, checkId: r.checkId, outcome: r.outcome, reason: r.reason, findings: r.findings, proof: attempt.checks![index] }] : [])),
       policy: snapshot.plan.mode === 'profile' ? snapshot.plan.compiled.policy : null,
       outputs: stage.produces.map(o => ({ ...o, relativePath: o.path, path: join(context!.artifactRoot, o.path) })),
       operation: ticket.effect?.operation ?? 'execute-stage', response: { operation: 'report', arguments: ['-File', '<outcome.json>'], kinds: ticket.effect ? ['effect-result'] : ['stage-result'] } };
@@ -176,6 +183,7 @@ export interface AdmittedEvent {
   event: EngineEvent; at: string; outputs?: ArtifactProof[]; sourceIdentity?: string; sourceHash?: string;
   answer?: string; approvalAt?: string; plan?: EnginePlan; resolvedWork?: string;
   revisedArtifacts?: Record<string, ArtifactProof>;
+  revisedIndexes?: Record<string, FileProof>;
   authority?: WorkflowSnapshot['authority'];
   execution?: WorkflowSnapshot['execution'];
   pr?: WorkflowSnapshot['pr'];
@@ -194,6 +202,13 @@ export interface AdmittedEvent {
   legacySignals?: import('./engineTypes.ts').MutationResult['legacySignals'];
   designPublication?: { stageId: string; target: import('./engineTypes.ts').DecisionTarget };
   designRevising?: boolean;
+  sharedRecords?: { target: import('./rules.ts').RuleTarget; path: string; value: Record<string, unknown> }[];
+  indexes?: Record<string, FileProof>;
+  checks?: FileProof[];
+  checkResults?: import('./sensors.ts').SensorResult[];
+  rules?: import('./rules.ts').RuleResolution;
+  checkRun?: { runId: string; proof: FileProof };
+  sensorDecision?: { id: string; proof: FileProof };
 }
 function reviseDesign(snapshot: WorkflowSnapshot): void {
   const design = stagesOf(snapshot.plan).find(s => s.id === 'hld-synthesis') ?? stagesOf(snapshot.plan).find(s => s.id === 'breakdown');
@@ -211,11 +226,25 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
   const { event, at } = admitted;
   const snapshot: WorkflowSnapshot = structuredClone(before);
   if (admitted.observationTime) (snapshot.observationTimes ??= {})[admitted.observationTime.scope] = admitted.observationTime.value;
-  if (snapshot.state === 'completed' && !['display-update', 'watch-update'].includes(event.kind)) fail('ASDF_ENGINE_TERMINAL', 'completed work requires a separate explicit revision/request');
+  if (snapshot.state === 'completed' && !['display-update', 'watch-update', 'rule-operation', 'check-execution'].includes(event.kind)) fail('ASDF_ENGINE_TERMINAL', 'completed work requires a separate explicit revision/request');
   if (!sameValue(event.subject, snapshot.subject)) fail('ASDF_ENGINE_BINDING', 'event subject differs');
   if (event.expectedRevision !== snapshot.revision || event.graphHash !== graphHash(snapshot.plan)) fail('ASDF_ENGINE_STALE', 'refresh the current subject revision/graph');
   if (admitted.execution) snapshot.execution = admitted.execution;
-  if (event.kind === 'display-update') {
+  if (admitted.rules) snapshot.rules = admitted.rules;
+  if (event.kind === 'input-index') {
+    if (!admitted.indexes || !Object.keys(admitted.indexes).length) fail('ASDF_ENGINE_ADMISSION', 'a validated accepted-input register is required');
+    snapshot.indexes = { ...snapshot.indexes, ...admitted.indexes };
+  } else if (event.kind === 'sensor-decision') {
+    if (!admitted.sensorDecision) fail('ASDF_ENGINE_ADMISSION', 'the actual scoped human decision is required');
+    (snapshot.sensorDecisions ??= {})[admitted.sensorDecision.id] = admitted.sensorDecision.proof;
+  } else if (event.kind === 'check-execution') {
+    if (!admitted.checkRun) fail('ASDF_ENGINE_ADMISSION', 'only the actual verification executor can admit a command run');
+    (snapshot.checkRuns ??= {})[admitted.checkRun.runId] = admitted.checkRun.proof;
+  } else if (event.kind === 'rules-refresh') {
+    if (!admitted.rules) fail('ASDF_ENGINE_ADMISSION', 'an explicitly scoped guidance refresh is required');
+  } else if (event.kind === 'rule-operation') {
+    if (!admitted.records?.length && !admitted.sharedRecords?.length) fail('ASDF_ENGINE_ADMISSION', 'a source-bound scoped rule operation is required');
+  } else if (event.kind === 'display-update') {
     if (!admitted.legacyProjection?.display) fail('ASDF_ENGINE_ADMISSION', 'validated registered display fields are required');
   } else if (event.kind === 'watch-update') {
     if (!admitted.records?.length) fail('ASDF_ENGINE_ADMISSION', 'a validated watch update is required');
@@ -262,7 +291,8 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     const invalidated = new Set<string>();
     for (const s of newStages) {
       const a = snapshot.stages[s.id], old = oldStages.find(x => x.id === s.id);
-      if (a && (a.inputs.some(x => before.observedChanges.includes(x.path))
+      if (a && (a.inputs.some(x => before.observedChanges.includes(x.path)
+        || before.indexes?.[x.id] && before.observedChanges.includes(before.indexes[x.id].path))
         || old && !sameValue({ consumes: old.consumes, produces: old.produces, worker: old.worker, sensors: old.sensors, bindings: old.bindings },
           { consumes: s.consumes, produces: s.produces, worker: s.worker, sensors: s.sensors, bindings: s.bindings })
         || s.dependsOn.some(id => invalidated.has(id)))) invalidated.add(s.id);
@@ -275,6 +305,9 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
       } else snapshot.stages[s.id] ??= emptyAttempt();
     }
     snapshot.plan = admitted.plan; snapshot.observedChanges = [];
+    const activeArtifactIds = new Set(newStages.flatMap(s => s.produces.map(o => o.id)));
+    if (admitted.plan.mode === 'profile') admitted.plan.compiled.externalInputs.forEach(i => activeArtifactIds.add(i.id));
+    snapshot.indexes = Object.fromEntries(Object.entries({ ...snapshot.indexes, ...admitted.revisedIndexes }).filter(([id]) => activeArtifactIds.has(id)));
     if (snapshot.plan.mode === 'request' && snapshot.plan.selection) {
       for (const id of ['profile-choice', ...(snapshot.plan.selection.options.delivery === 'local' ? ['repository-choice'] : [])]) {
         const choosing = snapshot.stages[id];
@@ -422,6 +455,9 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
       if (a.state === 'revising' && !['failed', 'skip'].includes(event.outcome)) fail('ASDF_ENGINE_TRANSITION', 'start the revised attempt before reporting its completion');
       const stage = stagesOf(snapshot.plan).find(s => s.id === event.stageId)!;
       a.outputs = admitted.outputs ?? []; a.evidence = event.evidence;
+      a.checks = admitted.checks ?? [];
+      a.checkResults = admitted.checkResults ?? [];
+      if (admitted.indexes) snapshot.indexes = { ...snapshot.indexes, ...admitted.indexes };
       for (const output of a.outputs) snapshot.artifacts[output.id] = output;
       if (['complete', 'ready-for-approval'].includes(event.outcome)) {
         for (const downstream of stagesOf(snapshot.plan)) {

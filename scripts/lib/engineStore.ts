@@ -9,9 +9,13 @@ import { withItemGuard } from './workerLease.ts';
 import { readRecordVersion } from './recordVersion.ts';
 import { AsdfError, fail, parseJson } from './util.ts';
 import { digest, integer, parseSubject, record, string, type EnginePlan, type MutationResult, type Subject, type WorkflowSnapshot } from './engineTypes.ts';
+import { parseRuleTarget, rulePackPath, type RuleTarget } from './rules.ts';
 
-export interface EngineLocation { subject: Subject; root: string; work: WorkContext | null; readSet?: Map<string, string> }
-export interface FileImage { path: string; before: string | null; after: string; beforeHash: string | null; afterHash: string; version: 1 | 2 | null; format?: 'text' | 'unversioned-json' }
+export interface EngineLocation {
+  subject: Subject; root: string; work: WorkContext | null; readSet?: Map<string, string>;
+  absentPaths?: Set<string>; pathBindings?: Map<string, string>; sharedTargets?: RuleTarget[];
+}
+export interface FileImage { path: string; before: string | null; after: string; beforeHash: string | null; afterHash: string; version: 1 | 2 | null; format?: 'text' | 'unversioned-json'; sharedTarget?: RuleTarget }
 export interface TransitionRecord {
   schemaVersion: 2; transitionId: string; subject: Subject; eventId: string; payloadHash: string; event: unknown; capturedAt: string;
   status: 'prepared' | 'committed'; beforeRevision: number; afterRevision: number;
@@ -52,7 +56,7 @@ export function readSnapshot(location: EngineLocation): WorkflowSnapshot | null 
   let v: unknown;
   try { v = parseJson(bytes); } catch (error) { fail('ASDF_ENGINE_STATE', `cannot parse workflow: ${(error as Error).message}`); }
   const s = record(v, ['schemaVersion', 'runtimeCapability', 'subject', 'revision', 'state', 'resumeState', 'plan', 'stages', 'artifacts',
-    'approvals', 'effects', 'observationIds', 'observationEvents', 'observationTimes', 'authority', 'execution', 'feedbackMarkers', 'pr', 'children', 'localRelations', 'taskEffects', 'localDesignDriver', 'repositoryBinding', 'hostCaptures', 'pauseReason', 'blocker', 'error', 'pendingRecovery', 'pendingFeedback', 'observedChanges', 'updatedAt'], 'workflow');
+    'approvals', 'effects', 'observationIds', 'observationEvents', 'observationTimes', 'authority', 'execution', 'feedbackMarkers', 'pr', 'children', 'localRelations', 'taskEffects', 'localDesignDriver', 'repositoryBinding', 'hostCaptures', 'pauseReason', 'blocker', 'error', 'pendingRecovery', 'pendingFeedback', 'observedChanges', 'updatedAt', 'indexes', 'rules', 'checkRuns', 'sensorDecisions'], 'workflow');
   if (readRecordVersion(s, 'ASDF_ENGINE_STATE', 'workflow') !== 2 || s.runtimeCapability !== 'asdf-engine-v2') fail('ASDF_ENGINE_STATE', 'workflow needs the engine-v2 runtime');
   if (canonical(parseSubject(s.subject)) !== canonical(location.subject)) fail('ASDF_ENGINE_BINDING', 'workflow subject does not match its location');
   integer(s.revision, 'snapshot revision');
@@ -70,9 +74,12 @@ export function projectionPath(location: EngineLocation): string | null {
   return location.work ? enginePath(location, location.work.ref.kind === 'local' ? 'work.json' : 'state.json') : null;
 }
 export function guarded<T>(location: EngineLocation, action: () => T): T {
-  return withSettingsGuard(() => location.work
+  const targets = location.sharedTargets ?? preparedTransitions(location).flatMap(t => t.images.flatMap(i => i.sharedTarget ? [i.sharedTarget] : []));
+  const workGuard = () => location.work
     ? location.work.ref.kind === 'local' ? withLocalWorkGuard(location.work, action) : withItemGuard(location.work.legacyId!, action)
-    : withDirectoryGuard(enginePath(location, '.engine-guard'), action));
+    : withDirectoryGuard(enginePath(location, '.engine-guard'), action);
+  return withSettingsGuard(() => targets.length
+    ? withDirectoryGuard(join(dirname(rulePackPath(targets[0])), '.promotion-guard'), workGuard) : workGuard());
 }
 function transitionFile(location: EngineLocation, eventId: string): string {
   return enginePath(location, 'engine', 'transitions', `${hashContent(eventId)}.json`);
@@ -86,6 +93,7 @@ function ownedImage(location: EngineLocation, path: string): boolean {
     || derivedPlanImage(location, path)
     || inside(enginePath(location, 'engine', 'effects'), path)
     || inside(enginePath(location, 'live-interactions'), path)
+    || /^[0-9a-f]{64}\.json$/.test(basename(path)) && dirname(path) === enginePath(location, 'engine', 'rules')
     || path === enginePath(location, 'live-watch.json')
     || path === enginePath(location, 'baseline.json')
     || path === enginePath(location, 'sdd', 'ledger.md')
@@ -112,11 +120,19 @@ export function parseTransition(location: EngineLocation, value: unknown): Trans
   if (v.result?.revision !== v.afterRevision || v.result?.transitionId !== v.transitionId || v.result?.operationApplied !== true) fail('ASDF_ENGINE_JOURNAL', 'invalid recorded transition result');
   const paths = new Set<string>();
   for (const raw of v.images) {
-    const i = record(raw, ['path', 'before', 'after', 'beforeHash', 'afterHash', 'version', 'format'], 'transition image');
-    if (!ownedImage(location, i.path) || paths.has(i.path) || !(i.before === null || typeof i.before === 'string') || typeof i.after !== 'string'
+    const i = record(raw, ['path', 'before', 'after', 'beforeHash', 'afterHash', 'version', 'format', 'sharedTarget'], 'transition image');
+    let shared = false;
+    if (i.sharedTarget !== undefined) {
+      const target = parseRuleTarget(i.sharedTarget);
+      shared = v.event?.kind === 'rule-operation' && ['promote', 'revoke'].includes(v.event.operation)
+        && canonical(v.event.target) === canonical(target) && i.path === rulePackPath(target)
+        && JSON.parse(i.after).kind === 'rule-pack' && canonical(JSON.parse(i.after).target) === canonical(target);
+      if (!shared || i.format !== undefined) fail('ASDF_ENGINE_JOURNAL', 'shared images require the exact typed authorized rule-pack target/event');
+    }
+    if ((!shared && !ownedImage(location, i.path)) || paths.has(i.path) || !(i.before === null || typeof i.before === 'string') || typeof i.after !== 'string'
       || ![null, 1, 2].includes(i.version) || (i.before === null ? i.beforeHash !== null : hashContent(i.before) !== i.beforeHash)
       || hashContent(i.after) !== i.afterHash) fail('ASDF_ENGINE_JOURNAL', 'invalid or unowned before/after image');
-    if (!derivedPlanImage(location, i.path) && i.path !== snapshotPath(location) && enginePath(location, i.path) !== i.path) {
+    if (!shared && !derivedPlanImage(location, i.path) && i.path !== snapshotPath(location) && enginePath(location, i.path) !== i.path) {
       fail('ASDF_ENGINE_JOURNAL', 'authoritative images must retain their exact contained physical path');
     }
     paths.add(i.path);

@@ -27,6 +27,8 @@ export interface StageAttempt {
   inputs: ArtifactProof[]; outputs: ArtifactProof[]; evidence: FileProof[];
   question: Question | null; history: { attemptId: string; state: AttemptState; evidence: FileProof[] }[];
   answers: { questionId: string; answer: string; source: FileProof; at: string }[];
+  checks?: FileProof[];
+  checkResults?: import('./sensors.ts').SensorResult[];
 }
 export interface EffectRecord {
   schemaVersion: 2; effectId: string; subject: Subject; actionId: string; stageId: string; attemptId: string;
@@ -60,11 +62,16 @@ export interface WorkflowSnapshot {
   pauseReason: string | null; blocker: string | null; error: { code: string; message: string } | null;
   pendingRecovery: string | null; pendingFeedback: { receipt: FileProof; feedbackId: string; targetHash: string } | null;
   observedChanges: string[]; updatedAt: string | null;
+  indexes?: Record<string, FileProof>;
+  rules?: import('./rules.ts').RuleResolution;
+  checkRuns?: Record<string, FileProof>;
+  sensorDecisions?: Record<string, FileProof>;
 }
 export interface ActionTicket {
   schemaVersion: 2; eventId: string; subject: Subject; expectedRevision: number; graphHash: string;
   directiveId: string; actionId: string; stageId: string; attemptId: string; kind: 'run-stage' | 'ask';
   inputs: ArtifactProof[]; target: DecisionTarget | null; effect: Omit<EffectRecord, 'status' | 'returnedId' | 'source'> | null;
+  rulesHash?: string;
 }
 interface Actionable {
   subject: Subject; revision: number; directiveId: string; stageId: string; ticket: ActionTicket;
@@ -74,7 +81,9 @@ export type Directive =
   | (Actionable & { kind: 'run-stage'; worker: CompiledStage['worker'] | null; bindings: CompiledStage['bindings'] | null;
       inputs: ArtifactProof[]; outputs: { id: string; type: string; path: string; relativePath: string }[];
       checks: CompiledStage['sensors']; policy: CompiledPlan['policy'] | null; operation: string;
-      context: WorkContext | null; answers: StageAttempt['answers']; completedTasks: number[] })
+      context: WorkContext | null; answers: StageAttempt['answers']; completedTasks: number[];
+      rules?: import('./rules.ts').RuleResolution;
+      advisories?: { stageId: string; checkId: string; outcome: string; reason: string; findings: import('./sensors.ts').Finding[]; proof: FileProof }[] })
   | (Actionable & { kind: 'ask'; questionId: string; prompt: string; choices: string[]; target: DecisionTarget })
   | { kind: 'wait'; subject: Subject; revision: number; stageId: string; reason: string; question: Question | null }
   | { kind: 'reconcile'; subject: Subject; revision: number; reason: string; operation: string; id: string; arguments: string[] }
@@ -88,11 +97,17 @@ export interface EventBinding {
   stageId: string; attemptId: string; actionId: string;
 }
 export type EngineEvent =
+  | (EventBinding & { kind: 'input-index'; source: FileProof })
+  | (EventBinding & { kind: 'sensor-decision'; source: FileProof })
+  | (EventBinding & { kind: 'check-execution'; source: FileProof })
+  | (EventBinding & { kind: 'rules-refresh'; source: FileProof })
+  | (EventBinding & { kind: 'rule-operation'; operation: 'candidate' | 'approve' | 'promote' | 'revoke';
+      candidateHash?: string; target: import('./rules.ts').RuleTarget; ruleIds?: string[]; source: FileProof })
   | (EventBinding & { kind: 'display-update'; display: unknown })
   | (EventBinding & { kind: 'design-operation'; operation: 'receive' | 'record' | 'consume' | 'driver' | 'publish' | 'question' | 'close' | 'adopt'; source: FileProof })
   | (EventBinding & { kind: 'start'; ticket: ActionTicket })
   | (EventBinding & { kind: 'stage-result'; outcome: 'complete' | 'ready-for-approval' | 'input-required' | 'failed' | 'skip';
-      outputs: FileProof[]; evidence: FileProof[]; question?: Question; failure?: { kind: 'infrastructure' | 'check' | 'business'; reason: string; source: FileProof }; reason?: string })
+      outputs: FileProof[]; evidence: FileProof[]; sensorInputs?: { indexes: FileProof[] }; question?: Question; failure?: { kind: 'infrastructure' | 'check' | 'business'; reason: string; source: FileProof }; reason?: string })
   | (EventBinding & { kind: 'decision'; decision: 'approve' | 'change' | 'answer' | 'retry' | 'cancel' | 'local' | 'ado'; source: FileProof })
   | (EventBinding & { kind: 'effect-result'; effectId: string; outcome: 'confirmed' | 'uncertain' | 'not-applied'; returnedId: string | number | null; source: FileProof })
   | (EventBinding & { kind: 'observation'; source: FileProof })
@@ -113,6 +128,7 @@ export interface MutationResult {
   operationApplied: true; revision: number; transitionId: string;
   ticket?: ActionTicket; directive?: Directive;
   legacySignals?: { reason: string | null; ready?: number[] };
+  checks?: { proof: FileProof; result: import('./sensors.ts').SensorResult; mode: 'advisory' | 'blocking' }[];
 }
 export function invalid(message: string): never { return fail('ASDF_ENGINE_INVALID', message); }
 export function record(value: unknown, allowed: readonly string[], label: string): Record<string, any> {
@@ -191,6 +207,11 @@ const BINDING = ['schemaVersion', 'eventId', 'subject', 'expectedRevision', 'gra
 export function parseEvent(value: unknown): EngineEvent {
   if (!isObject(value)) invalid('event must be an object');
   const extra: Record<string, string[]> = {
+    'input-index': ['source'],
+    'sensor-decision': ['source'],
+    'check-execution': ['source'],
+    'rules-refresh': ['source'],
+    'rule-operation': ['operation', 'candidateHash', 'target', 'ruleIds', 'source'],
     'display-update': ['display'],
     'design-operation': ['operation', 'source'],
     'checkout-binding': ['path', 'reason', 'source'],
@@ -200,7 +221,7 @@ export function parseEvent(value: unknown): EngineEvent {
     'execution-record': ['operation', 'source'],
     'blocker-result': ['source'],
     'task-effect': ['source'],
-    start: ['ticket'], 'stage-result': ['outcome', 'outputs', 'evidence', 'question', 'failure', 'reason'],
+    start: ['ticket'], 'stage-result': ['outcome', 'outputs', 'evidence', 'sensorInputs', 'question', 'failure', 'reason'],
     decision: ['decision', 'source'], 'effect-result': ['effectId', 'outcome', 'returnedId', 'source'],
     observation: ['source'], 'repository-bind': ['workspacePath', 'source'], 'workspace-binding': ['workspacePath', 'source'], 'plan-revision': ['selection'], pause: ['reason', 'source'], resume: [],
     'feedback-reconcile': ['receipt'],
@@ -213,6 +234,10 @@ export function parseEvent(value: unknown): EngineEvent {
   if (v.kind === 'stage-result') {
     if (!['complete', 'ready-for-approval', 'input-required', 'failed', 'skip'].includes(v.outcome)) invalid('unknown stage outcome');
     proofs(v.outputs); proofs(v.evidence);
+    if (v.sensorInputs !== undefined) {
+      const input = record(v.sensorInputs, ['indexes'], 'sensor inputs');
+      proofs(input.indexes);
+    }
     if (v.question !== undefined) parseQuestion(v.question);
     if (v.failure !== undefined) {
       const f = record(v.failure, ['kind', 'reason', 'source'], 'failure');
@@ -221,6 +246,17 @@ export function parseEvent(value: unknown): EngineEvent {
     }
     if (v.reason !== undefined) string(v.reason, 'reason');
     if ((v.outcome === 'failed') !== (v.failure !== undefined) || (v.outcome === 'input-required') !== (v.question !== undefined)) invalid('incompatible result fields');
+  } else if (v.kind === 'rules-refresh' || v.kind === 'check-execution' || v.kind === 'sensor-decision' || v.kind === 'input-index') parseProof(v.source);
+  else if (v.kind === 'rule-operation') {
+    if (!['candidate', 'approve', 'promote', 'revoke'].includes(v.operation)) invalid('unknown rule operation');
+    parseProof(v.source);
+    if (v.operation === 'revoke') {
+      if (v.candidateHash !== undefined || !Array.isArray(v.ruleIds) || !v.ruleIds.length || new Set(v.ruleIds).size !== v.ruleIds.length) invalid('revoke requires exact distinct rule IDs only');
+      v.ruleIds.forEach(digest);
+    } else {
+      digest(v.candidateHash);
+      if (v.ruleIds !== undefined) invalid('candidate operations cannot carry rule IDs');
+    }
   } else if (v.kind === 'decision') {
     if (!['approve', 'change', 'answer', 'retry', 'cancel', 'local', 'ado'].includes(v.decision)) invalid('unknown decision');
     parseProof(v.source);

@@ -856,14 +856,26 @@ The implementation is split into:
   Historical cache images remain readable metadata, not recovery participants.
 - [`engineEvidence.ts`](scripts/lib/engineEvidence.ts): physical fingerprints,
   actual execution/baseline checks, source-bound decisions/reviews/provider
-  results, real SDD tests and the strict future sensor/transport seams.
+  results, actual configured-test execution admission and deterministic check
+  capture. Only the real executor can register a new command run; historical
+  admitted receipts retain their journal-bound compatibility.
+- [`verification.ts`](scripts/lib/verification.ts) and
+  [`verificationProcess.ts`](scripts/lib/verificationProcess.ts): explicit
+  repository policies, real bounded command supervision, source/path/log
+  fingerprints and truthful pass/fail/could-not-run/not-applicable results.
+- [`sensors.ts`](scripts/lib/sensors.ts): the bounded section interpreter,
+  structured sources, authoritative upstream ID coverage and active-route
+  design/plan/code/test traces. No Markdown dependency or semantic-review parity.
+- [`rules.ts`](scripts/lib/rules.ts): explicit genuine repository/org/team
+  membership, inactive candidates, exact human adoption and shared-journal
+  promotion/supersession/revocation. Historical memory is not rewritten.
 - [`engine.ts`](scripts/lib/engine.ts): operation admission/dispatch, bounded
   request and legacy adapters, lifecycle projections and public `runEngine`.
 
 `nextAction(WorkContext, CompiledPlan, WorkflowSnapshot)` is pure.
 `applyEngineEvent` captures time/checks outside the reducer and owns commit.
 No reducer calls ADO/Git, schedules, dispatches workers or holds a session lock.
-The public operations are open/next/start/report/decide/observe/pause/resume/
+The public operations are open/next/start/report/decide/observe/verify/pause/resume/
 recover/compile/status; exact schemas and receipts are documented in
 [Deterministic engine protocol](README.md#deterministic-engine-protocol).
 Legacy lifecycle/design/live/execution commands now enter this same owner.
@@ -889,7 +901,8 @@ The store never calls an item/stage setter, so journal persistence cannot recurs
 
 Typed `display-update`, `design-operation`, `work-relation`, `task-effect`,
 `blocker-result`, `workspace-binding`, `checkout-binding`, `worktree-reservation`,
-`watch-update` and `execution-record` events share existing event admission,
+`watch-update`, `execution-record`, `check-execution`, `input-index`,
+`sensor-decision`, `rule-operation` and `rules-refresh` events share admission,
 reduction, source deduplication and audit-before-commit. Exact source/artifact
 hashes and checkout HEAD/branch/physical identity are rechecked before commit.
 Slow Git/provider/command work is outside short guards. Original numeric record
@@ -931,6 +944,54 @@ A valid unapplied original receipt is effective even without a pending marker:
 `next` yields reconcile byte-purely, approval blocks immediately, and observe/
 recover repairs through the same journal. Different/newer receipts are retained.
 Derived compiled-plan cache remains outside authority and recovery participants.
+
+### Evidence and standing-guidance boundaries
+
+`engine verify -File` invokes actual configured tools; it does not accept a
+worker result as proof of invocation. The internal executor capability admits
+its original `test-execution` capture through `check-execution`; the snapshot
+and committed journal bind the exact reusable proof. Commands are outside
+guards. Admission/commit recheck source hashes, logical-to-physical bindings,
+absence facts, policy and actual HEAD/branch. Source verification batches the
+existing code-path owner instead of rebuilding execution context per file.
+Package-script fallback captures absence of an explicit policy so introducing
+one during commit cannot silently replace the admitted configuration.
+Failed/malformed/unavailable checks retain real logs and outcomes; known failures
+use the existing actual baseline/current-log owner, never a fabricated pass.
+Later actual runs supersede older receipts in the same attempt/task/scope.
+Explicit tool paths are canonical hashes plus configured-to-physical bindings;
+PATH/environment/transitive dependency state is not a comprehensive fingerprint.
+
+Stage reports may supply `sensorInputs.indexes`. The engine performs actual
+document/tool checks, records captures and exposes check results/advisories to
+workers and review/delivery context without another approval node. Current
+code/test targets use the existing execution path owner; immutable Git source
+attribution uses the registered repository's actual file blob before checkout.
+External registers require explicit compiler-authorized artifact identity and
+the `input-index` adapter. Unsupported/ambiguous markup and missing/stale
+indexes are could-not-run, not guessed success.
+Conflicting current coverage rows have no last-writer precedence. Explicit
+source/plan revisions adopt changed external registers through that same
+index validator and dependency invalidation owner.
+Explicit scope exclusions use `sensor-decision` and exact register/requirement/
+source hashes; deferral binds the current approved design when it applies.
+That is the same decision/journal owner, not a sensor's private approval writer.
+
+Scoped rule resolution returns content/source hashes and visible same-key
+conflicts. A candidate's complete content/scope/source hash must match its
+recorded explicit adoption. Shared images are permitted only at the exact typed
+rule-pack target and share the context's promotion guard, including recovery.
+Source-absence facts prevent a pack created during admission from erasing another
+promotion. Immutable adopted-source records remain readable after later pack
+changes. The first real worker pins guidance; ordinary metadata cannot pin
+an empty set prematurely. Later adoption does not change the active worker,
+profile, route or approved scope. Optional explicit boundary refresh retains
+the existing scope; a material change uses the existing design owner.
+All new versioned evidence/rule records are 2; old memory and supported
+historical context versions retain their original meaning/version.
+Originless repository rule scope uses its physical common Git directory rather
+than its changing HEAD/anchor snapshot, so future work retains the same explicitly
+selected local guidance without conflating same-name repositories.
 
 [`engine.test.ts`](tests/engine.test.ts) exercises public CLI, real Git/commands,
 Feature/Express/PR receipts, pure repeated reads and filesystem/process recovery;

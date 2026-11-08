@@ -779,6 +779,7 @@ No engine command calls ADO or dispatches a host worker.
 | `start`, `report`, `decide`, `observe` | `-File <payload.json>` |
 | `pause` | `-Work <key> -File <pause.json>` |
 | `compile` | `-File <selection.json>` |
+| `verify` | `-File <verification.json>`; actually runs configured repository checks |
 
 Open existing work with `{eventId,work,selection?}`. A selection is
 `{profile,options}`, using exactly `feature`, `bugfix`, `refactor` or `express`
@@ -874,12 +875,12 @@ Task reviews also name their taskNumber.
 Implementation needs distinct task numbers and a test/review receipt for every
 task; full routes additionally match the actual plan's Task N sections.
 Verification uses actual repository commands, not a worker `testsPassed` flag.
-The library's `executeTestEvidence(work,ticket,scope,taskNumber,base)` runs the
-existing SDD task helper for task scope and `runVerificationCommand` for final
-scope. Final checks do not create fictitious completed implementation tasks.
-It pins package.json and runs all applicable build/test/lint/typecheck scripts
-for final scope. Non-Node policies require an explicit adapter; missing policy
-or proof fails, rather than silently reducing the verification floor.
+The library's `executeTestEvidence(work,ticket,scope,taskNumber,base)` runs
+bounded real commands, without fictitious completed implementation tasks.
+An explicit `.asdf-verification.json` takes precedence over package.json and
+supports non-Node repositories. Otherwise every applicable
+build/test/lint/typecheck package script runs for final scope. No tools are
+installed and no user environment or tool configuration is rewritten.
 
 `test-execution` records include the actual runId, bindings, scope, current
 head/base/root/branch, taskNumber, source-bound policy and individual command/
@@ -887,9 +888,8 @@ exit/log proofs. A baseline, diff package, structural delivery JSON or ledger
 summary is not a review receipt. `check` records are the strict sensor seam:
 exact definition hash, bindings, inputs/outputs, head/base, pass outcome,
 findings, covered criteria/evidence and the actual captured executor.
-Acceptance uses a captured original `{outcome,findings,coverage}` return;
-other blocking deterministic document sensors fail explicitly until Task 6
-provides their actual executor/receipt adapter, never a reviewer assertion.
+Actual deterministic evaluators produce the check capture, including structured
+acceptance traceability. A reviewer assertion is not sensor execution.
 Missing blocking-check proof fails explicitly; advisory sensors are not passes.
 
 Provider observations use
@@ -951,6 +951,210 @@ durability or filesystem-based exactly-once external delivery. Missing result
 identity means reconcile the exact provider target before retrying. Existing
 legacy public setters are not yet adapted; a protected projection change outside
 the journal is an explicit authority conflict, not another engine state owner.
+
+## Deterministic sensors and scoped rules
+
+### Actual configured verification
+
+Put the repository's existing commands in `.asdf-verification.json` when it
+does not use npm, or when its verification policy differs from package scripts:
+
+```json
+{
+  "schemaVersion": 2,
+  "kind": "verification-policy",
+  "checks": [
+    {
+      "id": "test",
+      "command": {"executable": "dotnet", "args": ["test", "--no-restore"]},
+      "timeoutMs": 120000,
+      "result": "exit-code"
+    },
+    {
+      "id": "build",
+      "command": {"shell": "dotnet build --no-restore"},
+      "timeoutMs": 120000,
+      "result": "exit-code"
+    },
+    {"id": "lint", "notApplicable": "This repository has no separate linter."},
+    {"id": "typecheck", "notApplicable": "The configured build supplies this check."}
+  ]
+}
+```
+
+This is configuration for tools already supplied by the repository/user,
+not an installation request. IDs are distinct `test`, `build`, `lint`,
+`typecheck`; `test` cannot be not-applicable. A command chooses literal
+`executable`/`args` or a `shell` string, never both. `timeoutMs` is 1–600000.
+`inputs` may declare additional repository-relative input files. Optional
+`knownFailure` names the exact recorded baseline failure: its nonzero exit
+and matching baseline/current logs remain failures, never relabeled passes.
+`result:"json"` requires the command's sole structured return to be
+`{outcome:"pass"|"fail",reason:string,findings:string[]}`; a pass has no findings.
+Malformed output, missing executable, timeout and bounded-output overflow are
+`could-not-run`. The supervisor terminates only its own command tree.
+
+Run the actual command boundary after obtaining the stage ticket:
+
+```text
+node "<plugin root>\asdf.js" engine verify -File "<verification.json>"
+```
+
+The file is `{schemaVersion:2,work:"local:<uuid>",ticket:<complete ticket>,
+scope:"task"|"final",taskNumber:1,base:"<ancestor commit>"}`.
+The response contains `proof`, `outcome`, and current `revision`. Exit zero
+means the result was delivered, **not** that checks passed. Task scope runs
+the configured test; final scope accounts for every configured check.
+Every attempted command has a real command/exit/outcome log. Invalid policy
+has a `verification-unavailable` diagnostic with `COMMAND=NOT_RUN`.
+
+`check-execution` is an internal event available only to the real executor's
+in-process admission capability. Its exact proof is journaled in `checkRuns`.
+A worker cannot manufacture a run by copying log fields or writing a plausible
+capture. Later admission checks the original capture, commands, policy,
+source hashes/path bindings, actual HEAD and checkout. Slow commands run
+outside guards; exact sources/HEAD are checked again inside commit.
+Fallback to package scripts records that the explicit policy file is absent,
+so a newly introduced policy cannot bypass the commit-time recheck.
+A newer actual run supersedes an older result for the same attempt/task/scope,
+even when the repository files and HEAD are unchanged. Absolute tool paths
+are fingerprinted canonically while preserving their configured path binding.
+Bare PATH tools, transitive dependencies and external environment state are not
+comprehensively fingerprinted; use explicit tools/inputs when that matters.
+An unchanged action report may rebind a revision advanced only by that action's
+own check recordings; other intervening authority still requires refresh.
+Previously admitted historical version-2 command receipts remain historical
+evidence under their existing committed journal, never a way to submit a new
+source-free pass.
+
+### Artifact and source indexes
+
+`scripts/lib/sensors.ts` exports
+`evaluateSensors(context,stage,inputs): SensorResult[]`. The context contains
+the real `WorkContext`, snapshot, ticket, base and owning evidence callbacks;
+inputs contain output/index proofs and actual test proofs.
+The engine invokes these evaluators at stage handoff, saves actual `check`
+captures, and exposes normalized results in the report response and the next
+worker's `advisories`. Review/delivery consumers receive the same evidence.
+Document checks remain advisory unless an explicit binding makes them blocking;
+warnings add no routine human approval gate. Required nonempty outputs and
+existing test/review/approval floors remain mandatory.
+
+Supply owned output indexes in `stage-result.sensorInputs:{indexes:[proof]}`:
+
+```json
+{
+  "schemaVersion": 2,
+  "kind": "evidence-index",
+  "subject": {"kind": "work", "key": "local:<uuid>"},
+  "stageId": "requirements",
+  "artifact": {"id":"scope","type":"scope","path":"<canonical item.md>","sha256":"<sha256>"},
+  "entities": [{"id":"R-001","kind":"requirement"}],
+  "claims": [],
+  "coverage": []
+}
+```
+
+Entity kinds are requirement/design/task/code/test/decision/source.
+Other than requirement IDs, entities need exact targets:
+`{kind:"artifact",artifactId,path,sha256}` for registered artifacts,
+`{kind:"code",path,sha256}` for current checked-out files/tests, or
+`{kind:"git-source",path,head,sha256}` for an explicit immutable source blob.
+The latter is source attribution only, not current implementation/test proof;
+it permits code grounding before checkout without claiming historical code is
+unchanged today. All targets are canonical, source-bound and hash checked.
+Claims use `{id,sources:[registered source/decision IDs]}`. Structural source
+attribution does not establish semantic support; specification/code review
+remains necessary.
+
+Coverage rows are `{requirementId,status,targets:[entity IDs],sources:[IDs],
+reason?,decision?}`. Status is covered/gap/not-applicable/deferred. Missing
+upstream IDs become gaps from the authoritative registers; producer-covered
+lists are not the universe. Contradictory current rows are ambiguous, never
+resolved by file order. Targets must exist at the recorded hashes.
+Full verification traces design/plan/code/tests; Express/small routes trace
+acceptance directly to code and actual checks, without synthetic HLD/plan.
+Indexes for explicitly accepted external artifacts use stage `external-input`
+and `registerInputIndex(work,proof)` / `engine report` kind `input-index`.
+They retain the current work subject and exact compiler-authorized artifact;
+foreign/unregistered sources cannot silently become current authority.
+Already consumed/approved inputs use explicit source/plan revision, not a
+metadata patch. That revision revalidates changed external as well as owned
+output indexes and invalidates the affected downstream content target.
+
+Sections use a deliberately bounded template subset: top-level unformatted
+ATX H2 headings, excluding backtick/tilde fences and HTML comments.
+Setext/container/indented headings, raw HTML, ambiguous/duplicate headings and
+unclosed delimiters are `could-not-run`. No Markdown dependency or arbitrary
+CommonMark/prose-completeness claim is made. Scope requires `Scope` and
+`Acceptance criteria`; HLD requires `Intent`, `Requirements`, `Design`,
+`Compatibility`, `Verification`. Contract/NFR templates use their declared
+requirements/design/verification sections.
+
+Exclusions use an actual `sensor-exclusion` record binding subject, stage,
+requirement ID, status, reason, source artifact hash, register proof and original
+captured user message. `recordSensorDecision(work,proof)` (or `engine decide`
+kind `sensor-decision`) records it through the existing owner. Full-route
+deferral also binds `designTargetHash` to the actual complete approved target.
+Unjournaled user-shaped JSON is not adoption. No exclusion waives tests,
+reviews, host permissions or the applicable human approval.
+
+### Explicit scoped standing guidance
+
+Historical memory remains byte-for-byte history, not automatically active
+policy. `resolveRules(work,stage)` reads only explicit `workflow-config.json`
+membership and selected packs:
+
+```json
+{
+  "schemaVersion": 2,
+  "ruleMemberships": [{
+    "repository": "<the actual GitIdentity object from WorkContext>",
+    "scopes": [
+      {"kind":"org","id":"explicit-org"},
+      {"kind":"team","org":"explicit-org","id":"explicit-team"},
+      {"kind":"repository","repository":"<the same actual GitIdentity object>"}
+    ],
+    "packs": ["engineering"]
+  }]
+}
+```
+
+The quoted identity placeholders must be replaced by genuine objects, not
+repository names or invented ADO identities. Originless/local repositories
+work too: their physical common Git directory identifies the repository; an
+anchor commit is identity evidence, not a mutable HEAD-based rule scope.
+Equal names in different identities stay isolated. No company/team
+membership is inferred from a remote or folder spelling.
+
+`proposeRule(work,{packId,scope,stages,key,text,rationale,supersedes,
+sourceDecision})` creates an inactive content-hashed candidate. Its source is
+the actual scoped correction/decision; stages are exact registered IDs.
+`approveRule(work,candidateHash,proof)` accepts only a version-2 `rule-decision`
+with operation `adopt`, exact candidate hash/pack/scope and original captured
+user message. Generic code/PR approval is not adoption.
+`promoteRule(work,candidateHash)` applies that approval; equivalent content
+deduplicates and preserves provenance. Explicit `supersedes` names actual
+active content in that pack. `revokeRules(work,packId,ruleIds,proof)` requires
+operation `revoke` and the exact IDs/scope, preserving history.
+
+These operations emit `rule-operation` through `report` (candidate/promote)
+or `decide` (approve/revoke). All use the same admission/reducer/journal.
+Shared writes are only exact typed `rule-pack` targets at
+`rules/packs/<pack>-<scope hash>.json`, serialized by the shared scope guard.
+Immutable adopted rule-source snapshots remain in the originating work's
+engine records. Changed candidates, stale decisions, missing scopes and
+unexpected third states fail without rewriting history. Same-key differing
+guidance remains visible as conflicts, not silently overridden.
+
+The first actual worker pins guidance and its source/content hashes.
+Metadata operations do not pin an empty set prematurely, and later promotion
+does not reshuffle a running worker or approved scope.
+`refreshRules(work,proof)` / `engine decide` kind `rules-refresh` is optional,
+explicit boundary adoption: its `rule-refresh` source binds subject,
+`rulesHash`, `application:"guidance-only"` and the original user message.
+It refuses active workers/questions; material scope changes remain the design
+revision owner's work. There is no fifth profile or phase before/after feature.
 
 ## Credits
 

@@ -11,13 +11,15 @@ import { resolveWork, refreshWork, resolveWorkRepository, workArtifactPath, type
 import { AsdfError, fail, git, parseJson } from './util.ts';
 import { designTarget, pendingDesignRevision } from './approval.ts';
 import { inspectDesignFeedback } from './liveContinuation.ts';
-import { admitEvent, fingerprint, inspectLocalDesignFeedback, legacyFeedback, verifyArtifact, verifyFacts, verifyProof } from './engineEvidence.ts';
+import { admitEvent, fingerprint, inspectLocalDesignFeedback, legacyFeedback, verifyArtifact, verifyFacts, verifyProof, executeTestEvidence } from './engineEvidence.ts';
 import { commitTransition, enginePath, guarded, image, jsonBytes, preparedTransitions, projectionPath, readBytes,
-  readSnapshot, readTransition, recoverPrepared, requestLocation, snapshotPath, projectionConflict, workflowConflict, workLocation, writeCompiledPlan, textImage, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
+  readSnapshot, readTransition, transitions, recoverPrepared, requestLocation, snapshotPath, projectionConflict, workflowConflict, workLocation, writeCompiledPlan, textImage, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
 import { emptyAttempt, graphHash, initialSnapshot, nextFromSnapshot, reduceEvent, sameValue, stagesOf } from './engineTransitions.ts';
 import { integer, invalid, parseEvent, parseSelection, parseSubject, record, string, type ActionTicket, type ArtifactProof,
   type Directive, type EngineEvent, type EnginePlan, type MutationResult, type Selection, type Subject, type WorkflowSnapshot } from './engineTypes.ts';
 import type { CompiledStage } from './workflowTypes.ts';
+import { resolveRules } from './rules.ts';
+import { validateEvidenceIndexes, validateInputIndex } from './sensors.ts';
 export { nextAction, reduceEvent } from './engineTransitions.ts';
 export type { Directive, EngineEvent, WorkflowSnapshot, ActionTicket } from './engineTypes.ts';
 
@@ -144,7 +146,7 @@ export function loadWorkflow(work: WorkContext): { snapshot: WorkflowSnapshot; l
   const location = workLocation(work);
   return { location, snapshot: load(location) };
 }
-function load(location: EngineLocation): WorkflowSnapshot {
+function load(location: EngineLocation, previewRules = true): WorkflowSnapshot {
   const pending = preparedTransitions(location);
   let snapshot = readSnapshot(location);
   if (!snapshot && pending.length) {
@@ -161,7 +163,12 @@ function load(location: EngineLocation): WorkflowSnapshot {
     if (conflict) snapshot.error = { code: 'ASDF_ENGINE_AUTHORITY_CONFLICT', message: conflict };
   }
   snapshot.observedChanges = [];
+  if (previewRules && location.work && !snapshot.rules && !pending.length) snapshot.rules = resolveRules(location.work, null);
   if (location.work) {
+    for (const proof of Object.values(snapshot.indexes ?? {})) {
+      try { verifyProof(location, proof); }
+      catch { snapshot.observedChanges.push(proof.path); }
+    }
     for (const artifact of Object.values(snapshot.artifacts)) {
       try { verifyArtifact(location, snapshot, artifact); }
       catch (error) {
@@ -274,10 +281,12 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     if (replay) { assertRecordedLifecycle(location, event.eventId, options.expectedLifecycle); return replay; }
   }
   if (location.work) location.work = refreshWork(location.work);
-  const current = load(location), at = options.at ?? new Date().toISOString();
+  const current = load(location, false), at = options.at ?? new Date().toISOString();
   if (current.error?.code === 'ASDF_ENGINE_AUTHORITY_CONFLICT') fail(current.error.code, current.error.message);
   if (!Number.isFinite(Date.parse(at))) invalid('captured clock must be a valid timestamp');
   location.readSet = new Map();
+  location.absentPaths = new Set();
+  location.pathBindings = new Map();
   const admitted = admitEvent(location, current, event, at);
   for (const path of [settingsPath(), join(contextPath(), 'local.config.json'), join(contextPath(), 'asdf.config.json')]) {
     if (stat(path)) location.readSet.set(path, fingerprint(path).sha256);
@@ -296,6 +305,16 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     // content target. Rebind concurrency, not the person's decision.
     admitted.event = { ...event, expectedRevision: current.revision, graphHash: graphHash(current.plan) };
   }
+  if (event.kind === 'stage-result' && event.expectedRevision < current.revision) {
+    const intervening = transitions(location).filter(t => t.status === 'committed' && t.afterRevision > event.expectedRevision);
+    const a = current.stages[event.stageId];
+    if (!a || a.attemptId !== event.attemptId || a.actionId !== event.actionId || !intervening.length
+      || intervening.some(t => { const e = t.event as EngineEvent; return e.kind !== 'check-execution'
+        || e.stageId !== event.stageId || e.attemptId !== event.attemptId || e.actionId !== event.actionId; })) {
+      fail('ASDF_ENGINE_STALE', 'other authority changed since this action; refresh the exact current report');
+    }
+    admitted.event = { ...event, expectedRevision: current.revision };
+  }
   if (event.kind === 'plan-revision') {
     if (!work) validateRequestSelection(location, event.selection);
     admitted.plan = work ? compiled(event.selection, refreshWork(work)) : current.plan.mode === 'request'
@@ -305,6 +324,27 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     if (admitted.plan.mode === 'profile') for (const external of admitted.plan.compiled.externalInputs) admitted.revisedArtifacts[external.id] = {
       ...fingerprint(external.path), id: external.id, type: external.type,
     };
+    admitted.revisedIndexes = {};
+    const candidateSnapshot = { ...current, plan: admitted.plan, artifacts: { ...current.artifacts, ...admitted.revisedArtifacts } };
+    for (const [id, proof] of Object.entries(current.indexes ?? {})) {
+      if (!current.observedChanges.includes(proof.path)) continue;
+      const producer = stagesOf(admitted.plan).find(s => s.produces.some(o => o.id === id));
+      if (!producer) {
+        if (admitted.plan.mode === 'profile' && admitted.plan.compiled.externalInputs.some(i => i.id === id)) {
+          Object.assign(admitted.revisedIndexes, validateInputIndex({
+            work: work!, snapshot: candidateSnapshot, ticket: { ...ticketForRevision(current, event), stageId: 'external-input' }, base: '',
+            readSet: location.readSet, readArtifact: p => verifyArtifact(location, candidateSnapshot, { path: p.path, sha256: p.sha256 }),
+          }, fingerprint(proof.path)));
+        }
+        continue;
+      }
+      const artifact = candidateSnapshot.artifacts[id], freshProof = fingerprint(proof.path);
+      if (!artifact) fail('ASDF_ENGINE_INPUT_REQUIRED', 'a revised index requires its exact current artifact');
+      Object.assign(admitted.revisedIndexes, validateEvidenceIndexes({
+        work: work!, snapshot: candidateSnapshot, ticket: { ...ticketForRevision(current, event), stageId: producer.id }, base: '',
+        readSet: location.readSet, readArtifact: p => verifyArtifact(location, candidateSnapshot, { path: p.path, sha256: p.sha256 }),
+      }, producer, { outputs: [{ path: artifact.path, sha256: artifact.sha256 }], indexes: [freshProof] }));
+    }
     if (work) verifyFacts(location, { ...current, plan: admitted.plan });
     capturePlanReads(location, admitted.plan);
   }
@@ -334,18 +374,22 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
   if (gates.length) admitted.outputs = gates.map(i => ({ ...fingerprintBytes(i.path, i.after), id: stagesOf(current.plan)
     .find(s => s.id === effectiveEvent.stageId)!.produces.find(o => enginePath(location, o.path) === i.path)!.id,
     type: stagesOf(current.plan).find(s => s.id === effectiveEvent.stageId)!.produces.find(o => enginePath(location, o.path) === i.path)!.type }));
-  const records = [...(admitted.records ?? []).map(r => image(r.path, r.value)), ...(admitted.textRecords ?? []).map(r => textImage(r.path, r.text))];
+  const records = [...(admitted.records ?? []).map(r => image(r.path, r.value)), ...(admitted.textRecords ?? []).map(r => textImage(r.path, r.text)),
+    ...(admitted.sharedRecords ?? []).map(r => ({ ...image(r.path, r.value), sharedTarget: r.target }))];
+  location.sharedTargets = admitted.sharedRecords?.map(r => r.target);
   let result: MutationResult;
   result = guarded(location, () => {
     recoverPrepared(location, options.storage);
     replay = committedEvent(location, event); if (replay) { assertRecordedLifecycle(location, event.eventId, options.expectedLifecycle); return replay; }
-    const fresh = load(location);
+    const fresh = load(location, false);
     // Slow checks were performed before acquiring the guard. Their exact
     // artifacts/sources and authoritative inputs are revalidated at commit.
     if (fresh.revision !== current.revision || !sameValue(fresh, current)) fail('ASDF_ENGINE_STALE', 'authoritative inputs changed while admitting the event');
     for (const [path, hash] of location.readSet!) {
-      if (fingerprint(path).sha256 !== hash) fail('ASDF_ENGINE_EVIDENCE_STALE', `admitted evidence changed before commit: ${path}`);
+      if (physical(path, 'ASDF_ENGINE_EVIDENCE_STALE') !== path || fingerprint(path).sha256 !== hash) fail('ASDF_ENGINE_EVIDENCE_STALE', `admitted evidence changed before commit: ${path}`);
     }
+    for (const path of location.absentPaths!) if (stat(path)) fail('ASDF_ENGINE_EVIDENCE_STALE', `admitted missing source changed before commit: ${path}`);
+    for (const [path, target] of location.pathBindings!) if (physical(path, 'ASDF_ENGINE_EVIDENCE_STALE') !== target) fail('ASDF_ENGINE_EVIDENCE_STALE', `admitted source target changed before commit: ${path}`);
     if (admitted.repositoryBinding) {
       const repo = admitted.repositoryBinding.repository;
       if (physical(repo.workspacePath, 'ASDF_ENGINE_REPOSITORY') !== repo.workspacePhysicalPath) fail('ASDF_ENGINE_REPOSITORY', 'selected repository physical identity changed before commit');
@@ -391,6 +435,9 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
         image(enginePath(location, 'engine', 'effects', `${hashContent(e.effectId)}.json`), e))];
     const output: Omit<MutationResult, 'transitionId'> = { operationApplied: true, revision: after.revision };
     if (admitted.legacySignals) output.legacySignals = admitted.legacySignals;
+    if (admitted.checks && admitted.checkResults) output.checks = admitted.checks.map((proof, index) => ({
+      proof, result: admitted.checkResults![index], mode: stagesOf(after.plan).find(s => s.id === event.stageId)!.sensors.find(s => s.id === admitted.checkResults![index].checkId)!.mode,
+    }));
     if (event.kind === 'start') output.ticket = { ...event.ticket, expectedRevision: after.revision };
     return commitTransition(location, event, fresh.revision, images, output, at, options.storage);
   });
@@ -413,6 +460,11 @@ function assertRecordedLifecycle(location: EngineLocation, eventId: string, expe
   if ((p?.stage ?? p?.lifecycle?.stage) !== expected) fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'that recorded event belongs to another lifecycle result');
 }
 const fingerprintBytes = (path: string, bytes: string) => ({ path, sha256: hashContent(bytes) });
+function ticketForRevision(snapshot: WorkflowSnapshot, event: EngineEvent): ActionTicket {
+  return { schemaVersion: 2, eventId: event.eventId, subject: snapshot.subject, expectedRevision: snapshot.revision, graphHash: graphHash(snapshot.plan),
+    directiveId: event.actionId, actionId: event.actionId, stageId: event.stageId, attemptId: event.attemptId, kind: 'run-stage',
+    inputs: [], target: null, effect: null };
+}
 function effectiveFeedback(location: EngineLocation, snapshot: WorkflowSnapshot): WorkflowSnapshot['pendingFeedback'] {
   const legacy = legacyFeedback(location, snapshot);
   if (legacy) return legacy;
@@ -535,7 +587,7 @@ function openRequest(v: Record<string, any>): MutationResult {
 }
 function start(ticketValue: unknown): MutationResult {
   const ticket = record(ticketValue, ['schemaVersion', 'eventId', 'subject', 'expectedRevision', 'graphHash', 'directiveId', 'actionId', 'stageId', 'attemptId', 'kind',
-    'inputs', 'target', 'effect'], 'action ticket') as ActionTicket;
+    'inputs', 'target', 'effect', 'rulesHash'], 'action ticket') as ActionTicket;
   const subject = parseSubject(ticket.subject);
   const event: EngineEvent = { schemaVersion: 2, eventId: ticket.eventId, subject, expectedRevision: ticket.expectedRevision,
     graphHash: ticket.graphHash, stageId: ticket.stageId, actionId: ticket.actionId, attemptId: ticket.attemptId, kind: 'start', ticket };
@@ -558,6 +610,7 @@ export const ENGINE_HELP = `ASDF deterministic engine
   report|decide|observe -File <event.json>
   pause -Work <key> -File <pause.json>
   compile -File <selection.json>
+  verify -File <verification.json>
 Queries never write or dispatch. Engine resume resumes workflow, not a conversation.
 Open: {eventId,work,selection?:{profile,options}} OR {eventId,request:{title,tracking?:null|"local"|"ado",workspacePath?,selection?,adoTarget?}}.
 adoTarget: {org,project,kind:"parent"|"task"|"feature",type,parentId:number|null,assignee,areaPath,iterationPath}.
@@ -576,7 +629,7 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
   try {
     if (!args.length || args.length === 1 && ['--help', 'help'].includes(args[0])) return { exitCode: 0, output: ENGINE_HELP };
     const operation = args[0];
-    if (!['open', 'next', 'start', 'report', 'decide', 'observe', 'pause', 'resume', 'recover', 'compile', 'status'].includes(operation)) invalid(`unknown engine operation ${operation}`);
+    if (!['open', 'next', 'start', 'report', 'decide', 'observe', 'pause', 'resume', 'recover', 'compile', 'status', 'verify'].includes(operation)) invalid(`unknown engine operation ${operation}`);
     const p: Record<string, string> = {};
     for (let i = 1; i < args.length; i += 2) {
       const flag = args[i].replace(/^-/, '').toLowerCase();
@@ -592,9 +645,17 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
     let value: unknown;
     if (operation === 'open') value = openWork(readInput(p.file));
     else if (operation === 'start') value = start(readInput(p.file));
+    else if (operation === 'verify') {
+      const v = record(readInput(p.file), ['schemaVersion', 'work', 'ticket', 'scope', 'taskNumber', 'base'], 'verification request');
+      if (v.schemaVersion !== 2 || !['task', 'final'].includes(v.scope)) invalid('verification requires version 2 and task/final scope');
+      const ticket = record(v.ticket, ['schemaVersion', 'eventId', 'subject', 'expectedRevision', 'graphHash', 'directiveId', 'actionId', 'stageId', 'attemptId', 'kind', 'inputs', 'target', 'effect', 'rulesHash'], 'verification ticket') as ActionTicket;
+      const work = resolveWork(v.work), proof = executeTestEvidence(work, ticket, v.scope, v.taskNumber, v.base);
+      value = { proof, outcome: (readInput(proof.path) as any).outcome, revision: loadWorkflow(work).snapshot.revision };
+    }
     else if (['report', 'decide', 'observe'].includes(operation)) {
       const event = parseEvent(readInput(p.file));
-      if (operation === 'report' ? !['stage-result', 'effect-result', 'design-operation', 'work-relation', 'blocker-result', 'task-effect'].includes(event.kind) : operation === 'decide' ? event.kind !== 'decision' : !['observation', 'repository-bind', 'design-operation', 'feedback-reconcile', 'work-relation', 'task-effect'].includes(event.kind)) invalid('event kind is incompatible with this operation');
+      if (operation === 'report' ? !['stage-result', 'effect-result', 'design-operation', 'work-relation', 'blocker-result', 'task-effect', 'rule-operation', 'input-index'].includes(event.kind) : operation === 'decide' ? !['decision', 'rule-operation', 'rules-refresh', 'sensor-decision'].includes(event.kind) : !['observation', 'repository-bind', 'design-operation', 'feedback-reconcile', 'work-relation', 'task-effect'].includes(event.kind)) invalid('event kind is incompatible with this operation');
+      if (event.kind === 'rule-operation' && (operation === 'decide' ? event.operation !== 'approve' && event.operation !== 'revoke' : event.operation === 'approve' || event.operation === 'revoke')) invalid('rule candidates/promotions use report; explicit adoption/revocation uses decide');
       value = applyEngineEvent(event.subject.kind === 'work' ? resolveWork(event.subject.key) : null, event,
         { requestId: event.subject.kind === 'request' ? event.subject.id : undefined });
     } else if (operation === 'next' || operation === 'status') {

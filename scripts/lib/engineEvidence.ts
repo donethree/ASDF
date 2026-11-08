@@ -1,6 +1,6 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
 import { canonical, hashContent } from './harness.ts';
 import { inside, physical, atomicJson, stat } from './localState.ts';
@@ -24,13 +24,23 @@ import { admitTaskEffect } from './engineTaskEffects.ts';
 import { getTransition, isMarkedComment, readyIfWaiting, governing as observedGoverning } from './signalRules.ts';
 import { fail, git } from './util.ts';
 import { bodyText, digest, parseProof, parseTarget, proofs, record, string, type ActionTicket, type ArtifactProof, type EngineEvent,
-  type FileProof, type WorkflowSnapshot } from './engineTypes.ts';
+  type FileProof, type WorkflowSnapshot, type MutationResult } from './engineTypes.ts';
 import { parseDisplayPatch, parseCapturedUser } from './engineTypes.ts';
 import { graphHash, nextFromSnapshot, sameValue, stagesOf, targetFor, type AdmittedEvent } from './engineTransitions.ts';
 import { enginePath, type EngineLocation } from './engineStore.ts';
+import { verificationPolicy, policyChecks, verificationSources, executeVerification, type VerificationPolicy, type VerificationSources } from './verification.ts';
+import { DOCUMENT_SENSORS, TOOL_SENSORS, evaluateSensors, sensorDefinitionHash, validateEvidenceIndexes, validateInputIndex, decisionRegister, type SensorContext, type SensorInputs, type SensorResult } from './sensors.ts';
+import { admitRuleOperation, admitRulesRefresh, resolveRules } from './rules.ts';
+import { loadWorkflow, applyEngineEvent } from './engine.ts';
+import { captureAdapterSource, adapterEvent } from './engineAdapters.ts';
+import { readSnapshot, readTransition, transitions } from './engineStore.ts';
+
+// Only a real in-process execution supplies this admission capability. The
+// committed journal makes its exact receipt reusable across later processes.
+const actualTestRuns = new Map<string, FileProof>();
 
 export function fingerprint(path: string): FileProof {
-  return { path, sha256: hashContent(readFileSync(path, 'utf8')) };
+  return { path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') };
 }
 export function verifyProof(location: EngineLocation, proof: FileProof): string {
   parseProof(proof);
@@ -154,7 +164,7 @@ function reviewReceipt(location: EngineLocation, proof: FileProof, ticket: Actio
 }
 function testReceipt(location: EngineLocation, proof: FileProof, ticket: ActionTicket, scope: 'task' | 'final'): void {
   const v = record(proofValue(location, proof), ['schemaVersion', 'kind', 'runId', 'subject', 'stageId', 'attemptId', 'actionId', 'scope',
-    'head', 'base', 'codeRoot', 'branch', 'taskNumber', 'policy', 'runs'], 'test receipt');
+    'head', 'base', 'codeRoot', 'branch', 'taskNumber', 'policy', 'runs', 'sources', 'outcome', 'source', 'inputs', 'reason', 'pathBindings', 'absentGitMetadata'], 'test receipt');
   const context = verifyExecution(location.work!);
   string(v.runId, 'actual test run identity');
   if (v.schemaVersion !== 2 || v.kind !== 'test-execution' || v.scope !== scope || !sameValue(v.subject, ticket.subject)
@@ -162,54 +172,105 @@ function testReceipt(location: EngineLocation, proof: FileProof, ticket: ActionT
     || v.codeRoot !== context.codeRoot || v.branch !== context.branch || !Number.isSafeInteger(v.taskNumber) || v.taskNumber <= 0
     || !Array.isArray(v.runs) || !v.runs.length) fail('ASDF_ENGINE_TEST_REQUIRED', 'actual task/final command receipts for this exact attempt are required');
   currentRange(context, v.head, v.base);
-  const policy = checkPolicy(context);
+  if (v.source === undefined) {
+    const historical = transitions(location).find(t => t.status === 'committed' && (t.event as any).kind === 'stage-result'
+      && (t.event as any).evidence?.some((p: FileProof) => sameValue(p, proof))
+      && (t.event as any).stageId === ticket.stageId && (t.event as any).attemptId === ticket.attemptId && (t.event as any).actionId === ticket.actionId);
+    if (!historical || git(context.codeRoot, ['status', '--porcelain']).out.trim()) fail('ASDF_ENGINE_TEST_REQUIRED', 'unregistered legacy evidence or changed worktree requires a real current verification run');
+    const after = JSON.parse(historical.images.find(i => i.path.endsWith('workflow.json'))!.after) as WorkflowSnapshot;
+    if (!sameValue(after.stages[ticket.stageId]?.inputs, ticket.inputs)) fail('ASDF_ENGINE_TEST_REQUIRED', 'legacy verification belongs to another admitted input scope');
+    const policy = checkPolicy(context, location.absentPaths ??= new Set());
+    if (!sameValue(policy, v.policy) || scope === 'final' && !sameValue(v.runs.map((r: any) => r.command), policy.commands)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'legacy verification policy changed; execute its actual current checks');
+    location.readSet?.set(policy.source.path, policy.source.sha256);
+    captureVerifiedSources(location, verificationSources(location.work!, policyChecks(policy)));
+    for (const raw of v.runs) {
+      const run = record(raw, ['command', 'exitCode', 'recorded', 'log', 'knownFailure'], 'historically admitted command');
+      if (!policy.commands.includes(run.command)) fail('ASDF_ENGINE_TEST_REQUIRED', 'legacy command was not an admitted applicable check');
+      admitCommandResult(location, context, run);
+    }
+    return;
+  }
+  const runTransition = readTransition(location, `check-execution-${v.runId}`);
+  const journalSource = runTransition?.status === 'committed' && (runTransition.event as EngineEvent).kind === 'check-execution'
+    ? (runTransition.event as Extract<EngineEvent, { kind: 'check-execution' }>).source : undefined;
+  const executed = actualTestRuns.get(v.runId) ?? (sameValue(journalSource, readSnapshot(location)?.checkRuns?.[v.runId]) ? journalSource : undefined);
+  if (!executed || !sameValue(executed, proof)) fail('ASDF_ENGINE_TEST_REQUIRED', 'matching receipt fields/logs are not proof that this command run actually executed through its owner');
+  for (const transition of transitions(location).reverse()) {
+    const event = transition.event as EngineEvent;
+    if (transition.status !== 'committed' || event.kind !== 'check-execution' || event.stageId !== ticket.stageId
+      || event.attemptId !== ticket.attemptId || event.actionId !== ticket.actionId) continue;
+    const newer = proofValue(location, event.source) as Record<string, unknown>;
+    if (newer.scope !== v.scope || newer.taskNumber !== v.taskNumber) continue;
+    if (!sameValue(event.source, proof)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'a more recent actual verification superseded this run; use or rerun the latest exact task/scope result');
+    break;
+  }
+  if (!sameValue(v.inputs, ticket.inputs)) fail('ASDF_ENGINE_TEST_REQUIRED', 'verification input hashes differ from the exact action');
+  const policy = checkPolicy(context, location.absentPaths ??= new Set());
   location.readSet?.set(policy.source.path, policy.source.sha256);
   if (!sameValue(v.policy, policy)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'repository verification commands/configuration changed');
-  if (scope === 'final' && !sameValue(v.runs.map((r: any) => r.command), policy.commands)) fail('ASDF_ENGINE_TEST_REQUIRED', 'final verification must run every applicable repository check');
+  const checks = policyChecks(policy).filter(c => scope === 'final' || c.id === 'test');
+  const capture = record(proofValue(location, parseProof(v.source)), ['schemaVersion', 'kind', 'result'], 'verification capture');
+  const { source: capturedSource, ...result } = v;
+  if (capture.schemaVersion !== 2 || capture.kind !== 'verification-capture' || !sameValue(capture.result, result)) fail('ASDF_ENGINE_TEST_REQUIRED', 'receipt differs from its actual process adapter result');
+  const sources = verificationSources(location.work!, checks);
+  if (!sameValue(sources.files, v.sources) || !sameValue(sources.bindings, v.pathBindings) || !sameValue(sources.absentGitMetadata, v.absentGitMetadata)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'verification sources changed after execution');
+  captureVerifiedSources(location, sources);
+  if (!sameValue(v.runs.map((r: any) => r.id), checks.map(c => c.id))) fail('ASDF_ENGINE_TEST_REQUIRED', 'verification must account for every configured applicable check');
   for (const raw of v.runs) {
-    const r = record(raw, ['command', 'exitCode', 'recorded', 'log', 'knownFailure'], 'command receipt');
-    if (!policy.commands.includes(r.command) || r.recorded !== true || !Number.isInteger(r.exitCode)) fail('ASDF_ENGINE_TEST_REQUIRED', 'test command was not an applicable completed repository check');
-    const log = readFileSync(verifyProof(location, parseProof(r.log)), 'utf8');
-    if (!log.startsWith(`$ ${r.command}\n`) || !log.includes(`Exit code: ${r.exitCode}\n`)) fail('ASDF_ENGINE_TEST_REQUIRED', 'the actual command/exit result is absent from its log');
-    if (r.exitCode !== 0) {
-      const baseline = requireBaseline(context);
-      if (baseline.passed || typeof r.knownFailure !== 'string' || !r.knownFailure.trim()) fail('ASDF_ENGINE_TEST_REQUIRED', 'a new test failure cannot be accepted as a pass');
-      const baselineLog = readFileSync(workArtifactPath(location.work!, String(baseline.log)), 'utf8');
-      if (!baselineLog.includes(r.knownFailure) || !log.includes(r.knownFailure)) fail('ASDF_ENGINE_TEST_REQUIRED', 'known failure must match the actual baseline and current failure');
+    const r = record(raw, ['id', 'command', 'exitCode', 'recorded', 'log', 'knownFailure', 'outcome', 'reason', 'process'], 'command receipt');
+    const check = checks.find(c => c.id === r.id)!;
+    if (check.notApplicable) {
+      if (r.outcome !== 'not-applicable' || r.reason !== check.notApplicable || r.command !== undefined || r.log !== undefined) fail('ASDF_ENGINE_TEST_REQUIRED', 'not-applicable must match its exact configured reason');
+      continue;
     }
+    if (!policy.commands.includes(r.command)) fail('ASDF_ENGINE_TEST_REQUIRED', 'test command was not an applicable repository check');
+    if (r.knownFailure !== undefined && r.knownFailure !== check.knownFailure) fail('ASDF_ENGINE_TEST_REQUIRED', 'known failure differs from the captured configured policy');
+    if (r.outcome !== 'pass' && r.exitCode === 0 || r.outcome === 'could-not-run' || r.process?.timedOut || r.process?.overflow || r.process?.launchError
+      || r.process?.exitCode !== r.exitCode) fail('ASDF_ENGINE_TEST_REQUIRED', 'malformed, timed-out or unavailable checks cannot become verified success');
+    admitCommandResult(location, context, r);
   }
 }
-// Task 6 may extend this with source-bound non-Node repository policies. A
-// missing policy is explicit, never permission to treat one focused test as final.
-export function checkPolicy(context: WorkExecutionContext): { source: FileProof; commands: string[] } {
-  const path = workCodePath(resolveWork(context.workKey), 'package.json').path;
-  let v: any;
-  try { v = JSON.parse(readFileSync(path, 'utf8')); }
-  catch (error) { fail('ASDF_ENGINE_CHECK_POLICY', `missing/invalid repository package.json policy: ${(error as Error).message}`); }
-  if (!v.scripts || typeof v.scripts.test !== 'string' || !v.scripts.test.trim()) fail('ASDF_ENGINE_CHECK_POLICY', 'repository final-test policy is missing');
-  const names = ['build', 'test', 'lint', 'typecheck'].filter(k => typeof v.scripts[k] === 'string' && v.scripts[k].trim());
-  return { source: fingerprint(path), commands: names.map(k => k === 'test' ? 'npm test' : `npm run ${k}`) };
+function admitCommandResult(location: EngineLocation, context: WorkExecutionContext, run: Record<string, any>): void {
+  if (run.recorded !== true || !Number.isInteger(run.exitCode)) fail('ASDF_ENGINE_TEST_REQUIRED', 'actual completed command/exit evidence is required');
+  const log = readFileSync(verifyProof(location, parseProof(run.log)), 'utf8');
+  if (!log.startsWith(`$ ${run.command}\n`) || !log.includes(`Exit code: ${run.exitCode}\n`)) fail('ASDF_ENGINE_TEST_REQUIRED', 'the actual command/exit result is absent from its log');
+  if (run.exitCode !== 0) {
+    const baseline = requireBaseline(context);
+    if (baseline.passed || typeof run.knownFailure !== 'string' || !run.knownFailure.trim()) fail('ASDF_ENGINE_TEST_REQUIRED', 'a new test failure cannot be accepted as a pass');
+    const baselineLog = readFileSync(workArtifactPath(location.work!, String(baseline.log)), 'utf8');
+    if (!baselineLog.includes(run.knownFailure) || !log.includes(run.knownFailure)) fail('ASDF_ENGINE_TEST_REQUIRED', 'known failure must match the actual baseline and current failure');
+  }
 }
-// Executes real existing SDD checks outside the short guard and publishes a
-// strict result envelope. This creates test proof, never lifecycle advancement.
+export const admitTestReceipt = testReceipt;
+function captureVerifiedSources(location: EngineLocation, sources: VerificationSources): void {
+  for (const p of sources.files) location.readSet?.set(p.path, p.sha256);
+  for (const path of sources.absentGitMetadata) (location.absentPaths ??= new Set()).add(path);
+  for (const p of sources.bindings) (location.pathBindings ??= new Map()).set(p.path, p.physicalPath);
+}
+function captureGitMetadata(location: EngineLocation, path: string): void {
+  const actual = physical(path, 'ASDF_ENGINE_EVIDENCE_STALE');
+  location.readSet?.set(actual, fingerprint(actual).sha256);
+  (location.pathBindings ??= new Map()).set(path, actual);
+}
+export function checkPolicy(context: WorkExecutionContext, absent?: Set<string>): VerificationPolicy {
+  return verificationPolicy(context, absent);
+}
 export function executeTestEvidence(work: WorkContext, ticket: ActionTicket, scope: 'task' | 'final', taskNumber: number, base: string): FileProof {
-  if (!sameValue(ticket.subject, { kind: 'work', key: work.key }) || !['task', 'final'].includes(scope)
-    || !Number.isSafeInteger(taskNumber) || taskNumber <= 0) fail('ASDF_ENGINE_BINDING', 'exact work/attempt/test scope is required');
-  const context = verifyExecution(work), policy = checkPolicy(context), runs = [], runId = randomUUID();
-  currentRange(context, context.head, base);
-  for (const command of scope === 'final' ? policy.commands : policy.commands.filter(c => c === 'npm test')) {
-    const copy = workArtifactPath(work, 'evidence', `${ticket.attemptId}-${scope}-${runId}-${runs.length}-test.log`);
-    const r = runVerificationCommand(work, base, command, copy);
-    runs.push({ command, exitCode: r.exitCode, recorded: r.recorded, log: fingerprint(copy) });
-    if (r.exitCode !== 0 || !r.recorded) fail('ASDF_ENGINE_TEST_FAILED', `required command failed: ${command}; inspect ${copy}`);
+  const snapshot = loadWorkflow(work).snapshot;
+  if (graphHash(snapshot.plan) !== ticket.graphHash || !stagesOf(snapshot.plan).some(s => s.id === ticket.stageId)) fail('ASDF_ENGINE_BINDING', 'verification must bind the actual selected graph/stage');
+  const attempt = snapshot.stages[ticket.stageId];
+  if (attempt?.attemptId && (attempt.attemptId !== ticket.attemptId || attempt.actionId !== ticket.actionId)) fail('ASDF_ENGINE_BINDING', 'verification ticket names a superseded stage attempt');
+  for (const input of ticket.inputs) {
+    if (!sameValue(snapshot.artifacts[input.id], input)) fail('ASDF_ENGINE_INPUT_STALE', 'verification ticket contains unregistered input sources');
+    verifyArtifact(loadWorkflow(work).location, snapshot, { path: input.path, sha256: input.sha256 });
   }
-  const after = verifyExecution(work);
-  if (after.head !== context.head) fail('ASDF_ENGINE_EVIDENCE_STALE', 'test commands changed checkout HEAD');
-  const receipt = workArtifactPath(work, 'evidence', `${ticket.attemptId}-${scope}-${runId}-tests.json`);
-  atomicJson(receipt, { schemaVersion: 2, kind: 'test-execution', runId, subject: ticket.subject, stageId: ticket.stageId,
-    attemptId: ticket.attemptId, actionId: ticket.actionId, scope, head: context.head, base, codeRoot: context.codeRoot,
-    branch: context.branch, taskNumber, policy, runs });
-  return fingerprint(receipt);
+  const proof = executeVerification(work, ticket, scope, taskNumber, base), value = JSON.parse(readFileSync(proof.path, 'utf8'));
+  if (value.kind === 'verification-unavailable') return proof;
+  actualTestRuns.set(value.runId, proof);
+  try {
+    applyEngineEvent(work, adapterEvent(work, 'check-execution', { source: proof, stageId: ticket.stageId, attemptId: ticket.attemptId, actionId: ticket.actionId }, `check-execution-${value.runId}`));
+  } finally { actualTestRuns.delete(value.runId); }
+  return proof;
 }
 function ticketFromEvent(snapshot: WorkflowSnapshot, event: EngineEvent): ActionTicket {
   const a = snapshot.stages[event.stageId];
@@ -276,6 +337,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     }
     if (event.kind === 'start' && event.stageId === 'planning') governing(work, snapshot, location);
     if (event.kind === 'start') {
+      if (!snapshot.rules) admitted.rules = resolveRules(work, null, location.readSet, location.absentPaths);
       const stage = stagesOf(snapshot.plan).find(s => s.id === event.stageId);
       for (const binding of stage ? [stage.bindings.agent, ...stage.bindings.skills, ...stage.bindings.instructions] : []) {
         if (!binding.path) continue;
@@ -291,7 +353,45 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 });
     }
   }
-  if (event.kind === 'display-update') {
+  if (event.kind === 'input-index') {
+    if (!work) fail('ASDF_ENGINE_BINDING', 'input index needs an actual work context');
+    admitted.indexes = validateInputIndex({ work, snapshot, ticket, base: '', readSet: location.readSet,
+      readArtifact: p => verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 }) }, event.source);
+    const ids = Object.keys(admitted.indexes);
+    if (Object.values(snapshot.stages).some(a => ['running', 'awaiting-input', 'awaiting-approval'].includes(a.state) && a.inputs.some(p => ids.includes(p.id)))
+      || Object.values(snapshot.approvals).some(a => a.target.artifacts.some(p => ids.some(id => snapshot.artifacts[id]?.path === p.path)))) fail('ASDF_ENGINE_BUSY', 'revise an already consumed/approved source through its explicit plan revision, rather than reshuffling the current scope');
+    admitted.legacyProjection = { stage: work.lifecycle.stage };
+  } else if (event.kind === 'sensor-decision') {
+    const v = sensorDecisionValue(location, snapshot, event.source);
+    admitted.sensorDecision = { id: event.source.sha256, proof: event.source };
+    admitted.legacyProjection = { stage: work!.lifecycle.stage };
+  } else if (event.kind === 'check-execution') {
+    const v = proofValue(location, event.source) as any;
+    if (v?.kind !== 'test-execution' || !sameValue(actualTestRuns.get(v.runId), event.source)
+      || !sameValue(v.subject, event.subject) || v.stageId !== event.stageId || v.attemptId !== event.attemptId || v.actionId !== event.actionId) fail('ASDF_ENGINE_EXECUTOR_REQUIRED', 'only a real configured execution can record its original command outcome');
+    admitted.execution = verifyExecution(work!);
+    currentRange(admitted.execution, v.head, v.base);
+    const policy = checkPolicy(admitted.execution, location.absentPaths ??= new Set());
+    if (!sameValue(v.policy, policy)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'actual verification policy changed before result admission');
+    location.readSet?.set(policy.source.path, policy.source.sha256);
+    const actual = verificationSources(work!, policyChecks(policy).filter(c => v.scope === 'final' || c.id === 'test'));
+    if (!sameValue(actual.files, v.sources) || !sameValue(actual.bindings, v.pathBindings) || !sameValue(actual.absentGitMetadata, v.absentGitMetadata)) fail('ASDF_ENGINE_EVIDENCE_STALE', 'actual verification sources changed before result admission');
+    captureVerifiedSources(location, actual);
+    for (const run of v.runs) if (run.log) verifyProof(location, parseProof(run.log));
+    verifyProof(location, parseProof(v.source));
+    for (const input of v.inputs) {
+      if (!sameValue(snapshot.artifacts[input.id], input)) fail('ASDF_ENGINE_INPUT_STALE', 'verification source inputs changed');
+      verifyArtifact(location, snapshot, { path: input.path, sha256: input.sha256 });
+    }
+    admitted.checkRun = { runId: v.runId, proof: event.source };
+    admitted.legacyProjection = { stage: work!.lifecycle.stage };
+  } else if (event.kind === 'rules-refresh') {
+    admitted.rules = admitRulesRefresh(location, snapshot, event.source, p => verifyProof(location, p));
+    admitted.legacyProjection = { stage: work!.lifecycle.stage };
+  } else if (event.kind === 'rule-operation') {
+    Object.assign(admitted, admitRuleOperation(location, snapshot, event, at, p => verifyProof(location, p)));
+    admitted.legacyProjection = { stage: work!.lifecycle.stage };
+  } else if (event.kind === 'display-update') {
     const display = parseDisplayPatch(event.display);
     admitted.legacyProjection = { stage: work!.lifecycle.stage, display };
   } else if (event.kind === 'watch-update') {
@@ -316,6 +416,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     if (new Set(admitted.outputs.map(o => o.id)).size !== admitted.outputs.length) fail('ASDF_ENGINE_OUTPUT', 'duplicate output');
     if (['complete', 'ready-for-approval'].includes(event.outcome)) {
       if (expected.some(o => !admitted.outputs!.some(p => p.id === o.id))) fail('ASDF_ENGINE_OUTPUT', 'required output artifact is missing');
+      for (const output of admitted.outputs) if (!readFileSync(output.path, 'utf8').trim()) fail('ASDF_ENGINE_OUTPUT', 'required output artifact is empty');
       if (snapshot.plan.mode !== 'request' && snapshot.plan.executionMode === 'container' && stage.id === 'close-out') {
         if (!snapshot.children?.completed) fail('ASDF_ENGINE_CHILDREN_REQUIRED', 'complete source-bound child observations are required');
         verifyProof(location, snapshot.children.source);
@@ -327,6 +428,19 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
         verifyCloseoutEffects(location, snapshot);
         return admitted;
       }
+      const sensorInputs: SensorInputs = { outputs: event.outputs, indexes: event.sensorInputs?.indexes ?? [],
+        tests: event.evidence.filter(p => (proofValue(location, p) as any)?.kind === 'test-execution') };
+      const base = sensorInputs.tests?.length ? String((proofValue(location, sensorInputs.tests[0]) as any).base) : admitted.execution?.head ?? '';
+      const sensorContext: SensorContext = { work, snapshot, ticket, base, readSet: location.readSet,
+        readArtifact: p => verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 }),
+        verifyDecision: p => admitSensorDecision(location, p),
+        verifyTests: (p, scope) => testReceipt(location, p, ticket, scope ?? (stage.id === 'verification' ? 'final' : 'task')) };
+      const checksRun = captureSensorResults(sensorContext, stage, sensorInputs);
+      try { admitted.indexes = validateEvidenceIndexes(sensorContext, stage, sensorInputs); }
+      catch { admitted.indexes = {}; }
+      admitted.checks = checksRun;
+      admitted.checkResults = checksRun.map(p => (proofValue(location, p) as any).source).map(s => (proofValue(location, s.capture) as any).result as SensorResult);
+      for (const proof of checksRun) verifyProof(location, proof);
       const checks = stage.sensors.filter(s => s.mode === 'blocking');
       for (const check of checks) {
         if (check.id === 'identity') continue;
@@ -369,8 +483,8 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
           } else verifyCompletedEvidence(location, snapshot, 'verification');
         } else if (check.id === 'pr-policy') fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'supply current real provider votes, policies and PR identity through observe');
         else {
-          if (check.id !== 'acceptance') fail('ASDF_ENGINE_EVIDENCE_UNAVAILABLE', `required deterministic sensor ${check.id} needs its actual Task 6 executor/receipt adapter; a reviewer assertion is not sensor execution`);
-          const receipt = event.evidence.find(p => (proofValue(location, p) as any)?.kind === 'check'
+          if (![...DOCUMENT_SENSORS, ...TOOL_SENSORS].includes(check.id)) fail('ASDF_ENGINE_EVIDENCE_UNAVAILABLE', `required deterministic sensor ${check.id} has no configured executor; no pass was inferred`);
+          const receipt = checksRun.find(p => (proofValue(location, p) as any)?.kind === 'check'
             && (proofValue(location, p) as any)?.checkId === check.id);
           if (!receipt) fail('ASDF_ENGINE_EVIDENCE_UNAVAILABLE', `required check ${check.id} needs its actual source-bound receipt`);
           admitCheckReceipt(location, receipt, ticket, check.id,
@@ -432,7 +546,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     }
     const common = git(actual.codeRoot, ['rev-parse', '--git-common-dir']);
     const config = resolve(actual.codeRoot, common.out.trim(), 'config');
-    location.readSet?.set(config, fingerprint(config).sha256);
+    captureGitMetadata(location, config);
   } else if (event.kind === 'workspace-binding') {
     if (!work || work.ref.kind !== 'ado') fail('ASDF_ENGINE_REPOSITORY', 'numeric item-repo binds an actual configured ADO workspace');
     const repository = resolveWorkRepository(event.workspacePath);
@@ -444,7 +558,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     admitted.repositoryBinding = { repository, source: event.source };
     const common = git(event.workspacePath, ['rev-parse', '--git-common-dir']);
     const config = resolve(event.workspacePath, common.out.trim(), 'config');
-    location.readSet?.set(config, fingerprint(config).sha256);
+    captureGitMetadata(location, config);
     admitted.legacyProjection = { stage: work.lifecycle.stage, repo: { name: repository.identity.name, org: repository.identity.org,
       project: repository.identity.project, clonePath: repository.workspacePath } };
   } else if (event.kind === 'repository-bind') {
@@ -464,7 +578,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     const directory = resolve(event.workspacePath, common.stdout.trim());
     for (const name of ['config', 'HEAD', 'packed-refs']) {
       const path = join(directory, name);
-      if (stat(path)) location.readSet?.set(path, fingerprint(path).sha256);
+      if (stat(path)) captureGitMetadata(location, path);
     }
   } else if (event.kind === 'decision') {
     if (event.decision === 'approve') verifyPublishedDesign(location);
@@ -703,7 +817,7 @@ export function verifyCompletedEvidence(location: EngineLocation, snapshot: Work
   const a = snapshot.stages[stageId];
   if (!a || a.state !== 'completed') fail('ASDF_ENGINE_EVIDENCE_REQUIRED', `completed ${stageId} evidence is required`);
   for (const p of a.inputs) verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 });
-  for (const p of [...a.outputs, ...a.evidence]) verifyProof(location, { path: p.path, sha256: p.sha256 });
+  for (const p of [...a.outputs, ...a.evidence, ...(a.checks ?? [])]) verifyProof(location, { path: p.path, sha256: p.sha256 });
   const ticket: ActionTicket = { schemaVersion: 2, eventId: 'revalidation', subject: snapshot.subject,
     expectedRevision: snapshot.revision, graphHash: graphHash(snapshot.plan), directiveId: a.actionId!, actionId: a.actionId!,
     stageId, attemptId: a.attemptId!, kind: 'run-stage', inputs: a.inputs, target: null, effect: null };
@@ -716,29 +830,99 @@ export function verifyCompletedEvidence(location: EngineLocation, snapshot: Work
     if (!review) fail('ASDF_ENGINE_REVIEW_REQUIRED', 'self-review has no actual review receipt');
     reviewReceipt(location, review, ticket, 'self', a.outputs.map(({ path, sha256 }) => ({ path, sha256 })));
   }
+  const stage = stagesOf(snapshot.plan).find(s => s.id === stageId)!;
+  for (const check of stage.sensors.filter(s => a.checks !== undefined && s.mode === 'blocking' && [...DOCUMENT_SENSORS, ...TOOL_SENSORS].includes(s.id))) {
+    const proof = a.checks?.find(p => (proofValue(location, p) as any)?.checkId === check.id);
+    if (!proof) fail('ASDF_ENGINE_CHECK_REQUIRED', 'completed stage is missing its actual deterministic check result');
+    admitCheckReceipt(location, proof, ticket, check.id, stage.bindings.sensors.find(b => b.name === check.id)!.provenance.hash,
+      a.outputs.map(({ path, sha256 }) => ({ path, sha256 })));
+  }
 }
 // Strict normalized sensor seam for Task 6. A verdict without an observed
 // executor, exact definition/inputs/outputs and covered evidence is not a pass.
 export function admitCheckReceipt(location: EngineLocation, proof: FileProof, ticket: ActionTicket,
   checkId: string, definitionHash: string, outputs: FileProof[]): void {
   const v = record(proofValue(location, proof), ['schemaVersion', 'kind', 'subject', 'stageId', 'attemptId', 'actionId',
-    'checkId', 'definitionHash', 'inputs', 'outputs', 'head', 'base', 'outcome', 'findings', 'coverage', 'source'], 'check receipt');
+    'checkId', 'definitionHash', 'inputs', 'outputs', 'head', 'base', 'outcome', 'findings', 'coverage', 'source', 'reason', 'sensorInputs'], 'check receipt');
   if (v.schemaVersion !== 2 || v.kind !== 'check' || v.checkId !== checkId || v.definitionHash !== definitionHash
     || !sameValue(v.subject, ticket.subject) || v.stageId !== ticket.stageId || v.attemptId !== ticket.attemptId
     || v.actionId !== ticket.actionId || !sameValue(v.inputs, ticket.inputs) || !sameValue(v.outputs, outputs)
-    || v.outcome !== 'pass' || !Array.isArray(v.findings) || v.findings.length || !Array.isArray(v.coverage) || !v.coverage.length) {
+    || !(v.outcome === 'pass' || v.outcome === 'not-applicable' && TOOL_SENSORS.includes(checkId) && checkId !== 'test')
+    || !Array.isArray(v.findings) || v.findings.length || !Array.isArray(v.coverage)) {
     fail('ASDF_ENGINE_CHECK_REQUIRED', `an exact executed ${checkId} receipt is required`);
   }
-  const captured = source(v.source, 'reviewer');
+  const captured = record(v.source, ['kind', 'runId', 'capture'], 'sensor execution source');
+  if (captured.kind !== 'sensor-run' || ![...DOCUMENT_SENSORS, ...TOOL_SENSORS].includes(checkId) || definitionHash !== sensorDefinitionHash(checkId)) {
+    fail('ASDF_ENGINE_CHECK_REQUIRED', 'a reviewer assertion cannot substitute for deterministic sensor execution');
+  }
+  const raw = record(proofValue(location, parseProof(captured.capture)), ['schemaVersion', 'kind', 'runId', 'subject', 'stageId', 'attemptId', 'actionId', 'inputs', 'outputs', 'head', 'base', 'sensorInputs', 'result'], 'sensor capture');
+  const stage = stagesOf(loadWorkflow(location.work!).snapshot.plan).find(s => s.id === ticket.stageId)!;
+  if (raw.schemaVersion !== 2 || raw.kind !== 'sensor-capture' || raw.runId !== captured.runId
+    || !sameValue(raw.subject, ticket.subject) || raw.stageId !== ticket.stageId || raw.attemptId !== ticket.attemptId || raw.actionId !== ticket.actionId
+    || !sameValue(raw.inputs, ticket.inputs) || !sameValue(raw.outputs, outputs) || raw.head !== v.head || raw.base !== v.base || !sameValue(raw.sensorInputs, v.sensorInputs)) fail('ASDF_ENGINE_CHECK_REQUIRED', 'sensor receipt differs from its exact executor capture');
+  const snapshot = loadWorkflow(location.work!).snapshot;
+  const context: SensorContext = { work: location.work!, snapshot, ticket, base: v.base, readSet: location.readSet,
+    readArtifact: p => verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 }),
+    verifyDecision: p => admitSensorDecision(location, p),
+    verifyTests: (p, scope) => testReceipt(location, p, ticket, scope ?? (stage.id === 'verification' ? 'final' : 'task')) };
+  const actual = evaluateSensors(context, { ...stage, sensors: [{ id: checkId, mode: 'blocking' }] }, v.sensorInputs)[0];
+  if (!sameValue(raw.result, actual) || !sameValue({ outcome: v.outcome, findings: v.findings, coverage: v.coverage, reason: v.reason },
+    { outcome: actual.outcome, findings: actual.findings, coverage: actual.coverage, reason: actual.reason })) fail('ASDF_ENGINE_CHECK_REQUIRED', 'sensor result/input/target differs from the current actual deterministic evaluation');
   for (const raw of v.coverage) {
     const row = record(raw, ['criterion', 'evidence'], 'check coverage');
     string(row.criterion, 'covered criterion');
     for (const p of proofs(row.evidence)) verifyProof(location, p);
     if (!row.evidence.length) fail('ASDF_ENGINE_CHECK_REQUIRED', 'coverage must name actual observed evidence');
   }
-  currentRange(verifyExecution(location.work!), v.head, v.base);
-  runCapture(location, captured, ticket, `check:${checkId}`, v.head, v.base, outputs,
-    { outcome: v.outcome, findings: v.findings, coverage: v.coverage });
+  if (location.work!.repository?.checkout) currentRange(verifyExecution(location.work!, false), v.head, v.base);
+}
+function captureSensorResults(context: SensorContext, stage: import('./workflowTypes.ts').CompiledStage, inputs: SensorInputs): FileProof[] {
+  const head = context.work.repository?.checkout ? workExecutionContext(context.work).head : null;
+  return evaluateSensors(context, stage, inputs).map(result => {
+    const runId = randomUUID();
+    const capture = captureAdapterSource(context.work, { schemaVersion: 2, kind: 'sensor-capture', runId, subject: context.ticket.subject,
+      stageId: context.ticket.stageId, attemptId: context.ticket.attemptId, actionId: context.ticket.actionId, inputs: context.ticket.inputs,
+      outputs: inputs.outputs, head, base: context.base, sensorInputs: inputs, result });
+    const path = workArtifactPath(context.work, 'evidence', `sensor-${runId}.json`);
+    atomicJson(path, { ...result, kind: 'check', subject: context.ticket.subject, stageId: context.ticket.stageId, attemptId: context.ticket.attemptId,
+      actionId: context.ticket.actionId, inputs: context.ticket.inputs, outputs: inputs.outputs, head, base: context.base, sensorInputs: inputs,
+      source: { kind: 'sensor-run', runId, capture } });
+    return fingerprint(path);
+  });
+}
+export function executeSensorEvidence(work: WorkContext, ticket: ActionTicket, inputs: SensorInputs, base: string): FileProof[] {
+  const { snapshot, location } = loadWorkflow(work), stage = stagesOf(snapshot.plan).find(s => s.id === ticket.stageId);
+  if (!stage) fail('ASDF_ENGINE_BINDING', 'sensor execution requires the exact active stage');
+  return captureSensorResults({ work, snapshot, ticket, base,
+    readArtifact: p => verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 }),
+    verifyDecision: p => admitSensorDecision(location, p),
+    verifyTests: (p, scope) => testReceipt(location, p, ticket, scope ?? (stage.id === 'verification' ? 'final' : 'task')) }, stage, inputs);
+}
+function sensorDecisionValue(location: EngineLocation, snapshot: WorkflowSnapshot, proof: FileProof): Record<string, any> {
+  const v = record(proofValue(location, proof), ['schemaVersion', 'kind', 'subject', 'stageId', 'requirementId', 'status', 'reason', 'artifactHash', 'register', 'designTargetHash', 'source'], 'scoped sensor decision');
+  if (!location.work || v.schemaVersion !== 2 || v.kind !== 'sensor-exclusion' || !sameValue(v.subject, snapshot.subject)
+    || !['not-applicable', 'deferred'].includes(v.status) || !stagesOf(snapshot.plan).some(s => s.id === v.stageId)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'use the exact recorded work/stage/criterion exclusion');
+  source(v.source, 'user'); bodyText(v.reason, 'explicit exclusion reason');
+  const register = decisionRegister({ work: location.work, snapshot, ticket: ticketFromEvent(snapshot, {
+    subject: snapshot.subject, stageId: v.stageId, eventId: 'scope-decision', expectedRevision: snapshot.revision, graphHash: graphHash(snapshot.plan),
+    attemptId: 'scope', actionId: 'scope', schemaVersion: 2, kind: 'sensor-decision', source: proof,
+  }), base: '', readSet: location.readSet, readArtifact: p => verifyArtifact(location, snapshot, { path: p.path, sha256: p.sha256 }) }, parseProof(v.register));
+  if (register.artifact.sha256 !== v.artifactHash || !register.entities.some(e => e.kind === 'requirement' && e.id === v.requirementId)) fail('ASDF_ENGINE_TARGET_CHANGED', 'decision is not for an actual requirement in that exact source register');
+  if (v.status === 'deferred' && snapshot.plan.mode === 'profile' && snapshot.plan.compiled.policy.designApproval === 'required'
+    && (!snapshot.approvals['design-approval'] || v.designTargetHash !== snapshot.approvals['design-approval'].target.hash)) fail('ASDF_ENGINE_TARGET_CHANGED', 'deferring approved scope requires the explicit decision for its current complete design target');
+  return v;
+}
+export function recordSensorDecision(work: WorkContext, proof: FileProof): MutationResult {
+  return applyEngineEvent(work, adapterEvent(work, 'sensor-decision', { source: proof }, `sensor-decision-${proof.sha256}`));
+}
+export function registerInputIndex(work: WorkContext, proof: FileProof): MutationResult {
+  return applyEngineEvent(work, adapterEvent(work, 'input-index', { source: proof }, `input-index-${proof.sha256}`));
+}
+export function admitSensorDecision(location: EngineLocation, proof: FileProof): void {
+  const snapshot = readSnapshot(location), transition = readTransition(location, `sensor-decision-${proof.sha256}`);
+  if (!snapshot || !sameValue(snapshot.sensorDecisions?.[proof.sha256], proof) || transition?.status !== 'committed'
+    || (transition.event as EngineEvent).kind !== 'sensor-decision' || !sameValue((transition.event as any).source, proof)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'a worker-written exclusion is not an adopted human scope decision');
+  sensorDecisionValue(location, snapshot, proof);
 }
 export function legacyFeedback(location: EngineLocation, snapshot?: WorkflowSnapshot): WorkflowSnapshot['pendingFeedback'] {
   if (location.work?.ref.kind !== 'ado') return null;
