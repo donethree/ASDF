@@ -1,4 +1,4 @@
-// ADO signals -> stage transitions. Pure rules over a signals object that bg-orch gathers through the ADO MCP server.
+// Pure ADO-signal transition rules over the controller's captured provider observations.
 import { isFalse, isTrue, now, oneOf, parseTime, prop, same, stamp, toList, type Json } from './util.ts';
 import { designTarget, designRevisionBlocks, pendingDesignRevision } from './approval.ts';
 

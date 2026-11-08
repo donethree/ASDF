@@ -3,7 +3,8 @@ import { atomicJson, atomicText, check, object, optionalJson, text, time } from 
 import { getItem, getItems } from './itemStore.ts';
 import { identity, listRuns, readBinding, runPath, sessionPath,
   type ErrorInfo, type ItemIdentity, type SessionBinding, type WorkerRun } from './sessions.ts';
-import { readWorkerClaim, withItemGuard, workerNeedsRecovery } from './workerLease.ts';
+import { readWorkerClaim, workerNeedsRecovery } from './workerLease.ts';
+import { withItemGuard } from './itemGuard.ts';
 import { fail, same } from './util.ts';
 import { readLiveWatch, type LiveWatch } from './liveWatch.ts';
 import { readRecordVersion, type RecordVersion } from './recordVersion.ts';

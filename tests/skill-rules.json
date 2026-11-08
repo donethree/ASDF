@@ -101,15 +101,5 @@
     "Close the HLD task only when ado.hldOwned is true.",
     "Use the returned path, not a name-only index.",
     "Push only repo.branch."
-  ],
-  "bg-orch": [
-    "Most-finished work first.",
-    "Do not stop after one item.",
-    "Skip any org whose Azure DevOps MCP server is unavailable, and report it.",
-    "Skip any org without a WIQL tool, and report it.",
-    "If item-new returns ASDF_OWN_TASK, skip that id.",
-    "When signals move an item to blocked, post the blocker comment with that reason.",
-    "If item-new returns ASDF_ID_CLASH, skip that id and report it in the summary.",
-    "Never move a waiting PBI to In Progress; list it as ready to start."
   ]
 }

@@ -1,16 +1,19 @@
 import { getItem } from './itemStore.ts';
 import { designTarget, sameDesignTarget } from './approval.ts';
-import { LIVE_INTERVAL_SECONDS, LIVE_MAX_INTERVAL_SECONDS, LIVE_RESERVATION_GRACE_SECONDS, parseLiveWatch, readLiveWatch } from './liveWatch.ts';
+import { LIVE_INTERVAL_SECONDS, parseLiveWatch, readLiveWatch } from './liveWatch.ts';
 import { enginePath, readBytes, type EngineLocation } from './engineStore.ts';
 import { hashContent } from './harness.ts';
 import { sameValue, type AdmittedEvent } from './engineTransitions.ts';
 import type { EngineEvent, FileProof } from './engineTypes.ts';
 import { fail, parseJson } from './util.ts';
+import { admitLocalWatchUpdate } from './localPRWatch.ts';
+import { admitCadence } from './watchCadence.ts';
 
 export function admitWatchUpdate(location: EngineLocation, event: Extract<EngineEvent, { kind: 'watch-update' }>,
   at: string, verify: (location: EngineLocation, proof: FileProof) => string): Partial<AdmittedEvent> {
   if (process.env.ASDF_WORKER_REQUEST) fail('ASDF_LIVE_INTERACTIVE_ONLY', 'unattended workers cannot control live watches');
   const work = location.work;
+  if (work?.ref.kind === 'local') return admitLocalWatchUpdate(location, event, at, verify);
   if (work?.ref.kind !== 'ado') fail('ASDF_WORK_REFERENCE', 'numeric live watches cannot impersonate local work');
   const item = getItem(work.legacyId!), previous = readLiveWatch(work.legacyId!);
   const path = enginePath(location, 'live-watch.json'), bytes = readBytes(path);
@@ -43,15 +46,8 @@ export function admitWatchUpdate(location: EngineLocation, event: Extract<Engine
     const allowed = changing[event.operation];
     for (const field of Object.keys(previous)) if (!allowed.includes(field)
       && !sameValue((previous as any)[field], (watch as any)[field])) fail('ASDF_LIVE_INVALID', `typed ${event.operation} cannot change watch ${field}`);
-    const nextGeneration = ['suspend', 'stop'].includes(event.operation) || event.operation === 'finish' && watch.status === 'preparing';
-    if (watch.generation !== previous.generation + Number(nextGeneration)) fail('ASDF_LIVE_STALE', 'use the exact current generation');
-    if (event.operation === 'bind' && (previous.status !== 'preparing' || watch.status !== 'armed' || watch.scheduleId === null)) fail('ASDF_LIVE_STALE', 'bind only the actual host schedule for the preparing generation');
-    if (event.operation === 'enter' && watch.status !== 'checking') fail('ASDF_LIVE_INVALID', 'enter must record checking');
-    if (event.operation === 'suspend' && (watch.status !== 'working' || watch.intervalSeconds !== LIVE_INTERVAL_SECONDS || watch.lastSuccessfulCheckAt !== null)) fail('ASDF_LIVE_INVALID', 'suspension resets the next wait, not the design');
-    if (event.operation === 'stop' && watch.status !== 'stopped') fail('ASDF_LIVE_INVALID', 'stop must retire this generation');
+    admitCadence(previous, watch, event.operation);
     if (event.operation === 'finish') {
-      if (previous.status !== 'checking' || !['preparing', 'armed'].includes(watch.status)
-        || ![previous.intervalSeconds, Math.min(previous.intervalSeconds + LIVE_INTERVAL_SECONDS, LIVE_MAX_INTERVAL_SECONDS)].includes(watch.intervalSeconds)) fail('ASDF_LIVE_INVALID', 'finish preserves the five-to-sixty-minute live cadence');
       if (watch.lastSuccessfulCheckAt !== previous.lastSuccessfulCheckAt) {
         const target = designTarget(item);
         if (watch.waitStage !== item.stage || watch.prId !== (item.ado?.prId ?? null)

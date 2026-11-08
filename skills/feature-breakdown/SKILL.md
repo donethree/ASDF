@@ -16,10 +16,8 @@ and `design-role` observation, including fresh unattended ownership after a
 stopped live session. Read session receipt content, record it idempotently,
 and consume the revision or confirmed forwarding before publication/delegation.
 
-Follow [the phase-instructions contract](../using-asdf/phase-instructions.md),
-including separate qualified templates/checkpoints for every named repository
-of a multi-repo Feature. This skill owns its breakdown/investigation boundaries,
-not the controller or its builder-check child.
+Use current engine-selected stage bindings and normal instructions for every
+named repository of a multi-repo Feature.
 
 ## Cases
 
@@ -31,7 +29,7 @@ not the controller or its builder-check child.
 | `pbis-done`: every PBI is finished | 8 |
 | `intake` or `asdf:brainstorming` is making a PBI into a Feature | 10 |
 
-A Feature at `awaiting-pbis` needs nothing from this skill. Each `bg-orch` pass lists its PBIs that are ready for a person to start.
+A Feature at `awaiting-pbis` waits for its explicitly selected eligible children.
 
 ## 1. Set up
 
@@ -39,7 +37,7 @@ Run `asdf.ts item -Id <id>`. If `ado.hldId` is set, carry on. Otherwise look for
 
 - **None:** create the Breakdown task, store its id with `"hldOwned":true`, and move it into the `InProgress` category.
 - **One assigned to you, not Completed, and not driven by another independent item in this org:** it's yours to drive. Non-owning waiters and legacy managed children are not drivers (`asdf:brainstorming`). Store its id with `"hldOwned":true`.
-- **One in the `Completed` category:** it's approved already. Resolve its named workspaces and apply `designApproval.before` for the current approved target before adoption, not retrospective drafting hooks. Store its id, copy its newest breakdown attachment into `breakdown.md` and `breakdown.v1.md`, write `{"hld":{"version":1,"approvedBy":"state","approvedAt":"<utc now>"}}`, run `asdf.ts stage -Id <id> -Stage approved`, and continue with section 7.
+- **One in the `Completed` category:** it's approved already. Resolve its named workspaces and current approved target before adoption. Store its id, copy its newest breakdown attachment into `breakdown.md` and `breakdown.v1.md`, write `{"hld":{"version":1,"approvedBy":"state","approvedAt":"<utc now>"}}`, run `asdf.ts stage -Id <id> -Stage approved`, and continue with section 7.
 - **Anything else** (assigned to someone else, or another item's `ado.hldId`): never write over a breakdown that another person drives. Store its id, write `{"hld":{"approvalRequestedAt":"<utc now>"}}`, run `asdf.ts stage -Id <id> -Stage awaiting-approval`, and stop.
 
 If the project's process doesn't allow a Task under a Feature (`add_child` fails), store the Feature's own id as `ado.hldId` with `"hldOwned":false`. Its comments then carry the rounds and the approval: shared signals require an unconditional approval, and ASDF never closes the Feature as a design task.
@@ -50,19 +48,16 @@ If the project's process doesn't allow a Task under a Feature (`add_child` fails
 - Its existing child PBIs (`asdf:ado-work-items`, "Reading a Feature's PBIs"): titles, descriptions, states and assignees.
 - **The workspaces it touches.** Match each package the Feature names to a workspace in `asdf.ts config`. Never search the disk for code.
 - **The memory index** of each repo: resolve with `asdf.ts memory-path -Org <org> -Project <project> -Repo <repo>`. Read that qualified index and its linked specs. Follow brainstorming's identity checks before reusing any legacy name-only entry.
-- **The code** in those workspaces, read-only. With workspace identity and design
-  ownership verified, read/apply `investigation.before` before this deep dive.
+- **The code** in those workspaces, read-only. Verify workspace identity and design ownership before this deep dive.
   Do the deep dive from `asdf:brainstorming` step 2 at the Feature's breadth, and write it to the Feature's `deep-dive.md`. Cover each area the Feature touches, what depends on it, and what each step would break if it shipped alone. Each PBI's own deep dive starts from it.
 - The current `breakdown.md`, `questions.md` and `decisions.md`, if they exist.
 
-When `deep-dive.md` is ready, re-read/apply `investigation.after`, incorporate
-findings and check the evidence before drafting. Reuse completed revision
+When `deep-dive.md` is ready, incorporate findings and check the evidence before drafting. Reuse completed revision
 checkpoints on resume.
 
 ## 3. Draft or revise `breakdown.md`
 
-For the current breakdown revision, read/apply `featureBreakdown.before` after
-the repository/ownership checks and inputs, before drafting.
+Verify repository/ownership and current inputs before drafting.
 
 Whoever designs a PBI must be able to write its HLD from the breakdown without going back to anyone. Cover:
 
@@ -96,9 +91,8 @@ Record every decision in `decisions.md` with how it was made, as `asdf:brainstor
 
 ## 5. Builder check
 
-On the completed breakdown, re-read/apply `featureBreakdown.after`; incorporate
-its feedback before the normal builder check and approval path. A changed
-scope/dependency still needs approval; a hook cannot start dependent PBIs.
+Check the completed breakdown before the normal builder check and approval
+path. A changed scope/dependency still needs approval.
 
 Before requesting approval, once per version, dispatch a fresh subagent with [breakdown-check-prompt.md](./breakdown-check-prompt.md) and the paths to `breakdown.md` and the Feature's `deep-dive.md`. Sort what comes back as in `asdf:brainstorming` step 8.
 
@@ -118,11 +112,9 @@ explicit comment/session approval is required, not a Done shortcut.
 
 ## 7. After approval: create the PBIs (stage `approved`)
 
-After refreshing the current approved target and ownership as in step 1,
-complete `designApproval.after` once for that target before closing the
-Breakdown or creating/updating PBIs. Read fresh hooks; changes to the approved
-breakdown return to its existing revision/approval path, never implicit approval.
-Section 6 uses brainstorming's `designApproval.before` publication boundary.
+Refresh the current approved target and ownership as in step 1 before closing
+the Breakdown or creating/updating PBIs. Changes to the approved breakdown
+return to its existing revision/approval path, never implicit approval.
 
 1. **Recheck the approved design and ownership.** For a shared/delegated
    Breakdown, copy the owner's current approved attachment/description into
@@ -136,7 +128,7 @@ Section 6 uses brainstorming's `designApproval.before` publication boundary.
 4. **Update the reused PBIs.** Re-read assignment first; leave any PBI no longer assigned to you untouched. Within that owned set, the PBI this Feature was split from gets its title and scope from the breakdown. You can tell it by its `size` (`phase`) and its `ado.parentId` (this Feature), both set in section 10. Its only round was the size question, so it counts as not started. Do the same for each other existing child PBI the breakdown reuses, if it hasn't started (in the `Proposed` category, with no HLD round posted). That means setting its title from the breakdown and appending `pbi-scope`. Never edit or remove a PBI that has started or is assigned to someone else.
 5. **Track them.** For each of the Feature's PBIs assigned to you, run `asdf.ts item-new -Org <org> -Project <project> -Id <pbi id> -Kind parent -Type "<type>" -Title "<title>" -ParentId <feature id>`, then write `{"size":"phase"}` with `item-set`.
 6. **Record them on the Feature** with `item-set`, in the breakdown's order: `{"ado":{"pbis":[{"id":<id>,"waitsFor":[<ids>]}]}}`, one entry per PBI.
-7. **Start the PBIs that wait for nothing:** re-read each PBI and move it to the first `InProgress` state only if it is still assigned to you and still Proposed. Leave other people's and already-started PBIs untouched. Unattended entry leaves pickup to bg-orch. Never start a PBI that waits for another; a person starts it.
+7. **Start the PBIs that wait for nothing:** re-read each PBI and move it to the first `InProgress` state only if it is still assigned to you and still Proposed. Leave other people's and already-started PBIs untouched. Never start a PBI that waits for another; a person starts it.
 8. Run `asdf.ts stage -Id <feature id> -Stage awaiting-pbis`.
 9. In live mode return to live-continuation: refresh all child identities/states,
    select the next ready child with live-child and refresh that child's state.
@@ -148,13 +140,11 @@ Section 6 uses brainstorming's `designApproval.before` publication boundary.
 
 Every PBI of the Feature is in the `Completed` or `Removed` category.
 
-Verify those states and current ownership, then read/apply `closeOut.before`.
+Verify those states and current ownership before close-out.
 
 1. Close the Feature only if it is assigned to you and every child is complete. Otherwise leave it as it is.
 2. Post the `feature-summary` comment on the Feature, listing each PBI with its PR.
-   With the summary ready, re-read/apply `closeOut.after`, incorporate feedback
-   and recheck child completion/ownership before marking done. Both hooks use
-   the terminal breakdown/child revision checkpoint, not a polling/session ID.
+   With the summary ready, recheck child completion/ownership before marking done.
 3. Run `asdf.ts stage -Id <feature id> -Stage done`.
 
 The Feature writes no memory entry of its own; each PBI's entry names its Feature.
@@ -181,7 +171,7 @@ Someone moved the Breakdown task out of `Completed`, so the Feature is back at `
 3. **Park the PBI.** Move it to the first `Proposed` state, so nothing works on it as one piece. Write `{"size":"phase","ado":{"parentId":<feature id>}}` with `item-set`, and run `asdf.ts stage -Id <pbi id> -Stage tracked`. It starts again once the breakdown is approved (section 7).
 4. **Track the Feature:** `asdf.ts item-new -Org <org> -Project <project> -Id <feature id> -Kind feature -Type "<type>" -Title "<title>"`, and write its `item.md` snapshot as `intake` does.
    - In a live session, run `asdf.ts stage -Id <feature id> -Stage new` and carry on with section 1 on the Feature, asking its questions with `ask_user`.
-   - Unattended, stop here. The next `bg-orch` pass picks the Feature up.
+   - Return the actual result to the current engine response route.
 
 ## Never
 
@@ -189,4 +179,4 @@ Someone moved the Breakdown task out of `Completed`, so the Feature is back at `
 - Never create a Feature without the person's OK, or a PBI the approved breakdown doesn't list.
 - Never start a PBI that waits for another.
 - Never edit or remove a PBI that has started or is assigned to someone else.
-- Never call `ask_user` in a `bg-orch` pass.
+- Use the current request's actual chat/ADO question transport.

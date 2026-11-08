@@ -7,7 +7,8 @@ import { newItem } from '../scripts/lib/items.ts';
 import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { lockItem } from '../scripts/lib/lock.ts';
 import { prepareLiveWait } from '../scripts/lib/liveContinuation.ts';
-import { reserveBinding, writeRun, type WorkerRun } from '../scripts/lib/sessions.ts';
+import { type WorkerRun } from '../scripts/lib/sessions.ts';
+import { fixtureBinding as reserveBinding, fixtureRun as writeRun } from './session-fixtures.ts';
 import { newContext, runCli } from './helpers.ts';
 import { sessionFixture } from './session-fixtures.ts';
 

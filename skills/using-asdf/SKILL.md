@@ -11,25 +11,19 @@ If you were dispatched as a subagent to execute a specific task, ignore this ski
 
 ASDF (Automated Software Development Workflow) runs the whole development cycle against Azure DevOps (ADO) work items. It designs an HLD, gets it approved, plans, implements one task at a time with TDD, reviews its own work, opens the PR, and merges. It does the steering between those steps itself, so people only answer HLD questions, approve the HLD, and review the PR. Every key decision goes into ADO with who made it.
 
-**Persistent worker entry:** if the invocation supplies `ASDF_WORKER_REQUEST`,
-load `asdf:work-item`, not intake or bg-orch. Validate the current request
-with `worker-request` before mutations. Completed task claims are not evidence
-of current state. The Node runner manages its worker-run lifecycle;
-nested skills never finalize that run or recursively dispatch workers.
-This exception changes orchestration, not the ADO, approval or code-root rules.
-
 **Live continuation:** direct manually started item work preserves origin live,
 threadId and rootItemId through skill handoffs. At design/PR waits use
 `asdf:live-continuation` for same-session checks starting at five minutes,
 increasing by five up to sixty, chat approval/feedback and safe resumption.
 A scheduled prompt for an existing live watch
-keeps that live origin. bg-orch, persistent workers and subagents never arm
+keeps that live origin. Historical workers and subagents never arm
 these watches. A missing host scheduler is reported, not silently substituted.
 
-**Repository phase instructions:** read [phase-instructions.md](./phase-instructions.md)
-at workflow entry and follow its discovery, gate and ledger contract at the
-owning skill's boundaries. Re-read `phase-instructions` there, not only at
-session start. Controllers and child reviewers do not execute duplicate hooks.
+**Stage customization:** the current engine ticket's selected harness bindings
+provide the worker, skills and instructions. Read those exact sources and the
+normal repository instructions. Retained packets and hook ledger entries are
+inert history; they never select a driver, replay instructions or prove a stage
+completed. Reconcile an actual unfinished child before another dispatch.
 
 ## The rules
 
@@ -47,16 +41,15 @@ session start. Controllers and child reviewers do not execute duplicate hooks.
 | Situation | Skill |
 |---|---|
 | The user asks to work on, build, fix, or change something | `asdf:intake` |
-| "bg-orch", "background orchestrator", "make progress", or an automation run | `asdf:bg-orch` |
-| A runner-supplied worker request or an inline item handoff from bg-orch | `asdf:work-item` |
+| Continue one explicit work key from the engine | `asdf:work-item` |
 | A registered live-check prompt, live approval/feedback, or manual rejoin of a watched item | `asdf:live-continuation` |
 | "Answer the open questions for <id>" | `asdf:brainstorming` |
 | ASDF isn't initialized, or its settings should change | Tell the user to run the manual setup command shown in session context, then stop; setup is not a skill |
 | Any ADO read or write | `asdf:ado-work-items` |
 
-`bg-orch` advances only intake-tracked items and verified descendants. Existing
-local records remain eligible. New unrelated assignments require intake first;
-project/team watches never enroll them in a background pass.
+Background portfolio allocation is retired. Existing schedules must be stopped
+by their owner on the old runtime; never cancel unrelated schedules or kill
+processes. Historical records, transcripts and worktrees remain inspectable.
 
 The engine, by stage:
 
@@ -66,7 +59,7 @@ The engine, by stage:
 | Break a Feature into PBIs, or make a large PBI a Feature | `asdf:feature-breakdown` |
 | Plan once the HLD is approved | `asdf:writing-plans` |
 | Worktree and branch for the item | `asdf:using-git-worktrees` |
-| Implement the plan | `asdf:subagent-driven-development` (fallback: `asdf:executing-plans`); an explicit `implementation.before` replacement driver uses the shared contract |
+| Implement the plan | Current engine-selected stage worker; built-in tasks use `asdf:subagent-driven-development`, or its inline fallback |
 | Every code change | `asdf:test-driven-development` |
 | A bug, a failing test, an unexpected result | `asdf:systematic-debugging` |
 | Before claiming anything is done | `asdf:verification-before-completion` |
@@ -84,7 +77,7 @@ The session context gives you three lines:
 - `ASDF CLI: node ".../scripts/asdf.ts" <command>`
 - `asdf-context: ...`
 
-In ASDF's skills, `asdf.ts <command>` is short for that CLI line. Use the CLI for all ASDF state: item folders, stages, the work queue, ADO signals, and the SDD workspace. Never edit `state.json` by hand. The CLI prints JSON and exits 1 with `{"error": ...}` on failure. If settings or config are missing, tell the user to run `node "<plugin root>\asdf.js" --init` manually and stop. Never launch the interactive wizard from a skill or automation.
+In ASDF's skills, `asdf.ts <command>` is short for that CLI line. Use the CLI for all ASDF state: item folders, typed engine transitions, ADO signals, and the SDD workspace. Never edit `state.json` by hand. The CLI prints JSON and exits 1 with `{"error": ...}` on failure. If settings or config are missing, tell the user to run `node "<plugin root>\asdf.js" --init` manually and stop. Never launch the interactive wizard from a skill or automation.
 
 Manual setup stages a dedicated remote ADO MCP entry per configured org,
 with `X-MCP-Toolsets: wit,repos,pipelines` and `X-MCP-Insiders: true` for WIQL,
@@ -124,11 +117,10 @@ or revoke session authority; `-Owner` is optional on session helpers.
    PR target. A matching session check continues without an owner token;
    stale generations stop. A worker claim does not block manual session work
    or its scheduled checks. Do not delete or impersonate a worker claim.
-4. Persistent workers still validate the current runner-supplied request.
-   The runner atomically reserves a run to avoid launching duplicate workers;
-   only it finalizes or recovers its process record. Background dispatch
-   respects active worker claims and unexpired live waits. These are dispatch
-   coordination, not authorization gates for session mutations.
+4. Before native handoff, inspect historical attachment state. An active or
+   uncertain old worker on that conversation prevents automatic attachment,
+   not manual work in a different conversation. Terminal-only reconciliation
+   requires confirmed descendant termination, never an elapsed heartbeat guess.
 
 Live wait priority expires after the next polling delay plus ten minutes of
 grace without successful required reads (initially 15 minutes). Expiry never
@@ -162,10 +154,8 @@ checkout itself. Invoke helpers with the packet's quoted `cli.executable` and
 checkout's repository origin and the recorded branch, and that no other
 unfinished item uses the checkout. It does not change the host's cwd or grant permissions.
 
-The packet also includes current repository `customInstructions` (path,
-exists, schemaVersion and phases). Every implementation, review and repair
-worker reads it under [phase-instructions.md](./phase-instructions.md);
-receiving it does not make that worker another phase-hook owner.
+The packet includes normal repository instruction paths. Stage-specific
+customization comes only from the current engine-selected harness bindings.
 
 - Refresh the packet at worker entry, on resume, and before commits or pushes. Compare item, repository, roots and branch with the dispatch; a mismatch stops work rather than silently changing the assignment.
 - Before each code-file edit, run `asdf.ts code-path -Id <id> -Path "<target>"`. Relative paths are rooted at `codeRoot`, never the launcher. Use the returned absolute path in file tools. Paths outside that checkout, another item, artifacts, nested repositories or Git metadata are rejected, including directory-link escapes. During implementation, this also requires a recorded baseline for the checkout and branch.

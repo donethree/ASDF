@@ -70,17 +70,16 @@ actual discovered schema's equivalent operations and argument names, never a
 guessed prefix or action. Required query scope, ownership and paging remain
 unchanged across server implementations.
 
-## Background scope and assignment
+## Explicit work scope and assignment
 
-`bg-orch` starts with locally tracked items, enrolled through intake, and their
-verified descendants. Existing records are grandfathered. A new unrelated
-Feature, PBI or Task requires intake even when assigned to you and In Progress.
-Configured project/team watches do not authorize background enrollment.
+Work is scoped to an explicit selected item/request and its verified
+descendants. Configured project/team roots are menu inputs, not subscriptions
+or permission to enroll/execute unrelated assignments.
 
 ### Read descendants of tracked work
 
-1. Read `asdf.ts items`. Empty roots mean no background ADO work. Use only
-   each root's recorded org/project/ID and verified downward hierarchy links
+1. Read the explicitly selected root. Use only
+   its recorded org/project/ID and verified downward hierarchy links
    to establish scope, never an assigned-items search or watch query.
 2. Read each root with child relations using a discovered MCP work-item read.
    Follow only hierarchy child links, recursively, deduplicating org/project/ID.

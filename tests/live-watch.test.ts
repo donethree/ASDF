@@ -6,9 +6,8 @@ import { artifactPath } from '../scripts/lib/artifacts.ts';
 import { newItem } from '../scripts/lib/items.ts';
 import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { isLocked, lockItem } from '../scripts/lib/lock.ts';
-import { getQueueReport } from '../scripts/lib/queue.ts';
 import { isLiveReserved, readLiveWatch, validateLiveKey, writeLiveWatch, type LiveWatch } from '../scripts/lib/liveWatch.ts';
-import { writeWorkerClaim } from '../scripts/lib/workerLease.ts';
+import { fixtureClaim as writeWorkerClaim } from './session-fixtures.ts';
 import { enterLiveCheck, prepareLiveWait } from '../scripts/lib/liveContinuation.ts';
 import { newContext } from './helpers.ts';
 
@@ -44,7 +43,7 @@ describe('live reservations', () => {
     writeFileSync(artifactPath(42, 'live-watch.json'), '{}');
     setItemStage(42, 'new');
     assert.throws(() => readLiveWatch(42), { code: 'ASDF_LIVE_INVALID' });
-    assert.equal(getQueueReport(minute(5)).deferred[0].error?.code, 'ASDF_LIVE_INVALID');
+    assert.throws(() => readLiveWatch(42), { code: 'ASDF_LIVE_INVALID' });
   });
   it('loads legacy watches at five minutes and rejects malformed persisted delays', () => {
     const { intervalSeconds: _, ...legacy } = watch;

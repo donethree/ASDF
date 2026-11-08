@@ -3,13 +3,11 @@
 import { readFileSync } from 'node:fs';
 import { runEngine } from './engine.ts';
 import { codePath, executionContext, workCodePath, workExecutionContext } from './execution.ts';
-import { phaseInstructions, repositoryPhaseInstructions } from './customInstructions.ts';
 import { getItem, getItems, itemPath, newItem, setItem, setItemRepo, setItemStage } from './items.ts';
 import { heartbeat, lockItem, unlockItem } from './lock.ts';
-import { getQueue, getQueueReport } from './queue.ts';
-import { completeWorker, failWorker, recoverSession, validateRequest, validateWorkerRequest } from './sessions.ts';
+import { recoverSession } from './sessions.ts';
 import { getSessions, getSessionStatus, refreshSessionStatus } from './sessionStatus.ts';
-import { withItemGuard } from './workerLease.ts';
+import { withItemGuard } from './itemGuard.ts';
 import { findRepoSkills } from './repoSkills.ts';
 import { ledgerAdd, reviewPackage, runBaseline, taskBrief, taskDone, taskStart } from './sdd.ts';
 import { recordCheckout, sourceFallback, recordWorkCheckout, workSourceFallback } from './sourceBranch.ts';
@@ -29,6 +27,7 @@ import { consumeLocalDesignFeedback, readLocalDesignFeedback, receiveLocalDesign
 import { applyEngineEvent } from './engine.ts';
 import { adapterEvent, captureAdapterSource } from './engineAdapters.ts';
 import { fingerprint } from './engineEvidence.ts';
+import { getSessionCatalog, prepareResume } from './sessionResume.ts';
 
 type Params = Record<string, Json>;
 
@@ -153,17 +152,6 @@ export const COMMANDS: Record<string, Command> = {
     run: (p) => setItemRepo(p.Id, p.Name, p.Org, p.Project),
   },
   'memory-path': { required: ['Org', 'Project', 'Repo'], run: (p) => ({ path: memoryPath(p.Org, p.Project, p.Repo) }) },
-  'phase-instructions': {
-    required: ['Phase'], optional: ['Id', 'Org', 'Project', 'Repo'], numbers: ['Id'],
-    run: (p) => {
-      const hasRepository = ['Org', 'Project', 'Repo'].some(key => p[key] !== undefined);
-      if (p.Id !== undefined && !hasRepository) return phaseInstructions(p.Id, p.Phase);
-      if (p.Id !== undefined || !['Org', 'Project', 'Repo'].every(key => typeof p[key] === 'string' && p[key].trim())) {
-        fail('ASDF_BAD_ARGUMENT', 'phase-instructions needs either -Id or all of -Org -Project -Repo, not both');
-      }
-      return repositoryPhaseInstructions({ org: p.Org, project: p.Project, name: p.Repo }, p.Phase);
-    },
-  },
   'worktree-path': { work: true, optional: ['Owner'], run: (p) => p.Work === undefined ? reserveWorktreePath(p.Id, p.Owner) : reserveWorkWorktreePath(resolveWork(p.Work)) },
   'source-fallback': { work: true, required: ['BaseRef', 'Reason'], optional: ['Owner'],
     run: (p) => p.Work === undefined ? sourceFallback(p.Id, p.Owner, p.BaseRef, p.Reason) : workSourceFallback(resolveWork(p.Work), p.BaseRef, p.Reason) },
@@ -181,13 +169,10 @@ export const COMMANDS: Record<string, Command> = {
     required: ['Id', 'File'], optional: ['Now', 'Owner'], numbers: ['Id'], file: 'Signals',
     run: (p) => invokeSignals(p.Id, p.Signals, p.Now, p.Owner),
   },
-  'queue': { optional: ['Now'], run: (p) => getQueue(p.Now) },
-  'queue-report': { optional: ['Now'], run: (p) => getQueueReport(p.Now) },
   'sessions': { run: () => getSessions() },
+  'session-catalog': { run: () => getSessionCatalog() },
+  'session-prepare': { required: ['Selection'], run: p => prepareResume(p.Selection) },
   'session-info': { required: ['Id'], numbers: ['Id'], run: (p) => getSessionStatus(p.Id) },
-  'worker-request': { required: ['Id', 'RunId', 'Owner'], numbers: ['Id'], run: (p) => validateWorkerRequest(p.Id, p.RunId, p.Owner) },
-  'worker-complete': { required: ['Id', 'RunId', 'Owner', 'File'], numbers: ['Id'], file: 'Result', run: (p) => completeWorker(p.Id, p.RunId, p.Owner, p.Result) },
-  'worker-fail': { required: ['Id', 'RunId', 'Owner', 'File'], numbers: ['Id'], file: 'Result', run: (p) => failWorker(p.Id, p.RunId, p.Owner, p.Result) },
   'session-recover': {
     required: ['Id', 'RunId', 'Action', 'Reason'], optional: ['ProcessesStopped'], numbers: ['Id'],
     run: (p) => {
@@ -268,21 +253,13 @@ export function runCli(argv: string[]): { exitCode: number; output: string } {
     if (!Object.hasOwn(COMMANDS, name)) fail('ASDF_UNKNOWN_COMMAND', name);
     const command = COMMANDS[name];
     const params = parseArgs(name, command, tokens);
-    let workerOwner: string | undefined;
-    if (process.env.ASDF_WORKER_REQUEST) {
-      const raw = readJsonFile(process.env.ASDF_WORKER_REQUEST);
-      const request = validateRequest(raw?.item?.id, raw);
-      validateWorkerRequest(request.item.id, request.runId, request.owner);
-      if (name === 'automation-log' && params.PassId !== request.passId) fail('ASDF_BAD_ARGUMENT', 'automation-log must use the current worker request.passId, not its owner or session ID');
-      workerOwner = request.owner;
-    }
     const mutates = ['ledger-add', 'task-brief'].includes(name);
     let operationApplied = false;
     const invoke = () => {
       const value = command.run(params);
       if (['stage', 'item-set', 'item-repo', 'signals'].includes(name) && !(name === 'signals' && (value as Json).processed === false)) {
         operationApplied = true;
-        refreshSessionStatus(params.Id, name === 'signals' ? new Date(params.Now ?? Date.now()).toISOString() : undefined, workerOwner ?? params.Owner);
+        refreshSessionStatus(params.Id, name === 'signals' ? new Date(params.Now ?? Date.now()).toISOString() : undefined, params.Owner);
       }
       return value;
     };

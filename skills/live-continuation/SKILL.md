@@ -6,19 +6,14 @@ description: Use when a manually started interactive ASDF item waits for design 
 # Continue the current interactive work
 
 This controller stays in the originating conversation. It uses the host's
-session scheduler, not bg-orch, another CLI process or a sleeping shell command.
-Unattended bg-orch, persistent workers (`ASDF_WORKER_REQUEST`) and subagents
+session scheduler, not another CLI process or a sleeping shell command.
+Historical workers (`ASDF_WORKER_REQUEST`) and subagents
 never enter it or create watches. A scheduled check for an existing live watch
 retains its original **live** mode; it is not an unattended worker.
 
-Read [the phase-instructions contract](../using-asdf/phase-instructions.md).
-This controller does not execute phase hooks during loading, signal checks or
-idle polling. Hand current ownership/target and ledger history to the stage
-owner through work-item; that owner re-reads hooks at its actual boundaries.
-After current approval, writing-plans/Feature section 7 owns
-`designApproval.after` before planning/PBI creation. Completed hooks do not
-replay on chat reentry or timer generation changes; interrupted hook effects
-must be reconciled before resuming.
+Hand the current ownership/target and durable evidence to the engine-selected
+stage worker. Retained customization packets and hook ledger text are inert.
+Only an actual unfinished child/effect needs reconciliation before dispatch.
 
 ## Session identity
 
@@ -59,7 +54,7 @@ After refreshing the item's identity and current wait:
 
 1. Discover the host scheduler's actual schema. When `manage_schedule` supports
    create/list/stop, use it below. If unavailable or disallowed, say automatic
-   checks are unavailable; retain manual/bg-orch behavior.
+   checks are unavailable; retain manual continuation.
    Do not enable experiments, change permissions or substitute a daemon.
 2. `live-prepare -Id <id> -ThreadId <threadId> -RootId <rootId>`.
    Save the returned key and presented target. Reuse an already-armed matching
@@ -72,7 +67,7 @@ After refreshing the item's identity and current wait:
    ASDF live check: item <id>, watch <watchId>, generation <generation>.
    Use asdf:live-continuation in this same originating interactive thread.
    Reload live-info and validate this exact key before continuing.
-   Stop stale checks; do not run bg-orch, create workers or infer approval from chat history.
+   Stop stale checks; do not create persistent workers or infer approval from chat history.
    CLI: <quoted executable/script from session context>; context: <context path>.
    ```
 
@@ -221,9 +216,8 @@ local watch; manual rejoin starts fresh after current identity/assignment checks
 Dispatch `asdf:work-item` with origin live, threadId and rootItemId.
 Its shared stage table handles planning/implementation/review/merge in this
 conversation. At the next supported wait return here once. Do not recurse into
-intake, bg-orch or a persistent CLI worker.
-Preserve the stage owner's hook result/failure and checkpoint: later repository
-instruction edits apply at later boundaries, not by restarting finished phases.
+intake or a persistent CLI worker. Preserve actual durable stage evidence;
+current selected harness bindings apply without replaying retained hook records.
 Invalid config/unavailable named skills are explicit live failures, never
 authorization to fall back, change permissions or continue with the old design.
 

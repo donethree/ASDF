@@ -36,7 +36,7 @@ describe('the CLI', () => {
     writeFileSync(patch, JSON.stringify({ title: 'Display title' }));
     assert.equal(runCli('item-set', '-Id', '42', '-File', patch).json.title, 'Display title');
 
-    assert.equal(runCli('queue').json.length, 1);
+    assert.equal(runCli('queue').json.error, 'ASDF_UNKNOWN_COMMAND');
     assert.deepEqual(runCli('items', '-Stage', 'new,approved').json.map((item: { id: number }) => item.id), [42]);
   });
 

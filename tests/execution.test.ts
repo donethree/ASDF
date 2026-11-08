@@ -65,16 +65,14 @@ describe('item execution context', () => {
     assert.deepEqual(target.json.instructions.directory, [join(realpathSync.native(work.repo), 'src', 'billing', 'AGENTS.md')]);
   });
 
-  it('passes current repository phase instructions to implementation and review workers', () => {
+  it('ignores malformed retired phase files in implementation and review packets', () => {
     const file = join(ctx.context, 'custom-instructions', 'org-contoso', 'project-storage', 'repo-storage', 'instructions.json');
     mkdirSync(join(file, '..'), { recursive: true });
-    writeFileSync(file, JSON.stringify({
-      schemaVersion: 1, phases: { implementation: { before: 'Use agent X to drive the approved plan.', after: '' } },
-    }));
+    writeFileSync(file, '{malformed retired instruction file');
     const result = packet();
     assert.equal(result.code, 0, JSON.stringify(result.json));
-    assert.equal(result.json.customInstructions.path, file);
-    assert.equal(result.json.customInstructions.phases.implementation.before, 'Use agent X to drive the approved plan.');
+    assert.equal('customInstructions' in result.json, false);
+    assert.equal(readFileSync(file, 'utf8'), '{malformed retired instruction file');
   });
 
   it('finds applicable local instructions even when Git ignores them', () => {

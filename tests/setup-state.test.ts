@@ -8,7 +8,7 @@ import { itemPath, newItem, setItemRepo } from '../scripts/lib/items.ts';
 import { lockItem } from '../scripts/lib/lock.ts';
 import { addMcpEntry, findMcpMatches, loadSetup, loadSetupMcp, prepareSetupSave, saveSetup, selectContext, setupStore, type LoadedSetup } from '../scripts/lib/setupState.ts';
 import { contextPath, getConfig } from '../scripts/lib/settings.ts';
-import { writeWorkerClaim } from '../scripts/lib/workerLease.ts';
+import { fixtureClaim as writeWorkerClaim } from './session-fixtures.ts';
 import { newContext, newFolder, newWorkspace } from './helpers.ts';
 
 describe('offline setup persistence', () => {
@@ -33,28 +33,19 @@ describe('offline setup persistence', () => {
     assert.equal(getConfig().schemaVersion, 2);
   });
 
-  it('creates a complete empty phase template only on confirmed save', () => {
+  it('confirmed setup no longer creates phase templates', () => {
     const file = join(loaded.draft.contextPath, 'custom-instructions', 'org-contoso', 'project-storage', 'repo-storage', 'instructions.json');
     const plan = prepareSetupSave(loaded);
     assert.equal(existsSync(file), false);
     saveSetup(plan);
-    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
-      schemaVersion: 1,
-      phases: {
-        intake: { before: '', after: '' }, featureBreakdown: { before: '', after: '' },
-        investigation: { before: '', after: '' }, design: { before: '', after: '' },
-        designApproval: { before: '', after: '' }, planning: { before: '', after: '' },
-        checkout: { before: '', after: '' }, implementation: { before: '', after: '' },
-        selfReview: { before: '', after: '' }, pullRequest: { before: '', after: '' },
-        prFeedback: { before: '', after: '' }, merge: { before: '', after: '' },
-        closeOut: { before: '', after: '' },
-      },
-    });
+    assert.equal(existsSync(file), false);
+    assert.equal(plan.loaded.snapshots.some(s => s.path === file), false);
   });
 
   it('preserves user instruction files byte-for-byte when setup is repeated', () => {
     saveSetup(prepareSetupSave(loaded));
     const file = join(loaded.draft.contextPath, 'custom-instructions', 'org-contoso', 'project-storage', 'repo-storage', 'instructions.json');
+    mkdirSync(dirname(file), { recursive: true });
     const text = '{ "schemaVersion": 1, "phases": { "planning": { "after": "Use skill X" } } }\r\n';
     writeFileSync(file, text);
     const plan = prepareSetupSave(loadSetup(loaded.paths));

@@ -8,8 +8,8 @@ import { hostname } from 'node:os';
 import { describe, it, mock } from 'node:test';
 import { recordAutomationEvent } from '../scripts/lib/automationLog.ts';
 import { runCli } from '../scripts/lib/cli.ts';
-import { writeRun, runPath } from '../scripts/lib/sessions.ts';
-import { writeWorkerClaim } from '../scripts/lib/workerLease.ts';
+import { runPath } from '../scripts/lib/sessions.ts';
+import { fixtureRun as writeRun, fixtureClaim as writeWorkerClaim } from './session-fixtures.ts';
 import { fixtureStage as setItemStage } from './helpers.ts';
 import { sessionFixture } from './session-fixtures.ts';
 import { newContext, newFolder, REPO, uninitialized } from './helpers.ts';
@@ -179,7 +179,7 @@ describe('automation decision log', () => {
     } finally { replacement.mock.restore(); syncBuiltinESMExports(); }
   });
 
-  it('binds worker log calls to the parent pass rather than owner or session identity', () => {
+  it('retained worker requests cannot override explicit live log correlation', () => {
     const { request } = sessionFixture();
     writeRun(42, { schemaVersion: 1, request, state: 'running', cliMode: 'create',
       startedAt: NOW.toISOString(), endedAt: null, host: hostname(), runnerPid: process.pid, childPid: null,
@@ -192,7 +192,7 @@ describe('automation decision log', () => {
     try {
       const args = ['-Action', 'stage-finished', '-Id', '42', '-From', 'new', '-To', 'awaiting-answers', '-Outcome', 'waiting'];
       for (const wrong of [request.owner, request.sessionId]) {
-        assert.equal(JSON.parse(runCli(['automation-log', '-PassId', wrong, ...args]).output).error, 'ASDF_BAD_ARGUMENT');
+        assert.equal(runCli(['automation-log', '-PassId', wrong, ...args]).exitCode, 0);
       }
       const good = runCli(['automation-log', '-PassId', request.passId, ...args]);
       assert.equal(good.exitCode, 0);

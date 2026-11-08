@@ -7,7 +7,7 @@ import { getItem, getItems, managedChildReason } from './itemStore.ts';
 import { LIVE_INTERVAL_SECONDS, LIVE_MAX_INTERVAL_SECONDS, LIVE_RESERVATION_GRACE_SECONDS, LIVE_WAIT_STAGES,
   isLiveReserved, readLiveWatch, validateLiveKey, writeLiveWatch, type LiveKey, type LiveWatch } from './liveWatch.ts';
 import { getConfig, withSettingsGuard } from './settings.ts';
-import { withItemGuard } from './workerLease.ts';
+import { withItemGuard } from './itemGuard.ts';
 import { fail, isObject, now, same, toList } from './util.ts';
 import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
 import { applyEngineEvent, loadWorkflow } from './engine.ts';
@@ -16,9 +16,14 @@ import { adapterEvent, captureAdapterSource } from './engineAdapters.ts';
 import { fingerprint } from './engineEvidence.ts';
 import { resolveWork, workArtifactPath, type WorkContext } from './work.ts';
 import type { FileProof } from './engineTypes.ts';
+import { finishCadence, resetCadence, reconcileSchedules, type ObservedSchedule } from './watchCadence.ts';
 
 function interactive(): void {
   if (process.env.ASDF_WORKER_REQUEST) fail('ASDF_LIVE_INTERACTIVE_ONLY', 'unattended workers cannot control live watches');
+}
+export function reconcileLiveSchedules(id: number, key: LiveKey, schedules: ObservedSchedule[], complete: boolean) {
+  const watch = validateLiveKey(id, key), item = getItem(id);
+  return reconcileSchedules(`ado:${String(item.org).toLowerCase()}:${id}`, watch, schedules, complete);
 }
 function guarded<T>(id: number, action: () => T): T {
   interactive();
@@ -88,8 +93,6 @@ export function finishLiveCheck(id: number, key: LiveKey, owner: string, readsSu
     const watch = validateLiveKey(id, key);
     if (watch.status !== 'checking') fail('ASDF_LIVE_STALE', 'no live check is in progress');
     if (typeof readsSucceeded !== 'boolean') fail('ASDF_BAD_ARGUMENT', 'ReadsSucceeded must be true or false');
-    const intervalSeconds = watch.scheduleId === null || scheduleMissing ? watch.intervalSeconds
-      : Math.min(watch.intervalSeconds + LIVE_INTERVAL_SECONDS, LIVE_MAX_INTERVAL_SECONDS);
     if (readsSucceeded) {
       const item = getItem(id);
       const target = designTarget(item);
@@ -97,33 +100,18 @@ export function finishLiveCheck(id: number, key: LiveKey, owner: string, readsSu
         || (target && watch.target ? !sameDesignTarget(target, watch.target) : target !== watch.target)) {
         fail('ASDF_LIVE_TARGET_CHANGED', 'state changed; suspend and continue or rearm against the new target');
       }
-      watch.lastSuccessfulCheckAt = now(at).toISOString();
-      watch.expiresAt = new Date(now(at).getTime() + (intervalSeconds + LIVE_RESERVATION_GRACE_SECONDS) * 1000).toISOString();
     }
-    if (intervalSeconds !== watch.intervalSeconds || watch.scheduleId === null || scheduleMissing) {
-      watch.intervalSeconds = intervalSeconds;
-      watch.generation++;
-      watch.status = 'preparing';
-      watch.scheduleId = null;
-      writeLiveWatch(id, watch, 'finish');
-      return watch;
-    }
-    watch.status = 'armed';
-    watch.operationOwner = null;
-    writeLiveWatch(id, watch, 'finish');
-    return watch;
+    const finished = { ...finishCadence(watch, readsSucceeded, now(at), scheduleMissing), operationOwner: null };
+    writeLiveWatch(id, finished, 'finish');
+    return finished;
   });
 }
 export function suspendLiveWatch(id: number, key: LiveKey, owner: string): LiveWatch {
   return guarded(id, () => {
     const watch = validateLiveKey(id, key);
-    watch.generation++;
-    watch.status = 'working';
-    watch.operationOwner = null;
-    watch.intervalSeconds = LIVE_INTERVAL_SECONDS;
-    watch.lastSuccessfulCheckAt = null;
-    writeLiveWatch(id, watch, 'suspend');
-    return watch;
+    const reset = { ...resetCadence(watch), operationOwner: null };
+    writeLiveWatch(id, reset, 'suspend');
+    return reset;
   });
 }
 export function stopLiveWatch(id: number, key: LiveKey, owner: string): LiveWatch {

@@ -1,36 +1,30 @@
 ---
 name: sessions
-description: Use when asked to list or inspect tracked ASDF sessions, their Feature and PBI associations, or what work each session is doing
+description: Use when selecting or inspecting recorded ASDF conversations and work associations
 ---
 
-# Sessions
+# Select a recorded conversation
 
-Show a read-only snapshot of recorded ASDF sessions from the configured
-asdf-context. This inspection needs no tracking work item.
+Run the session CLI's `session-catalog` for local/ADO associations, native
+targets and explicit unreadable-history diagnostics. Bare `sessions` remains
+the legacy read-only numeric JSON listing. Neither query refreshes state.
 
-Run `asdf.ts sessions` using the ASDF CLI path from session context:
+Present associations while deduplicating native targets. Bind the person's
+choice to that row's exact opaque `selection`, not its position, title or ID
+prefix. `session-prepare -Selection "<token>"` revalidates fresh context,
+work/mode/native identity, history and uncertain historical attachment.
+Cancel performs no write or launch.
 
-```text
-node "<plugin root>\scripts\asdf.ts" sessions
-```
+For standalone terminal selection the person runs
+`node "<plugin root>\asdf.js" --sessions`. It uses exact native `--resume`
+and inherited interactive stdio. A launched client is not a confirmed native
+switch. In-session/app selection uses `sessionResume.handoffSession` only
+with an actually supported host switch capability. Without one, return its
+exact command and say no switch occurred (`command-only`).
 
-Render the returned rows as a Markdown table with exactly these columns:
-
-| Session | Feature | PBI | Stage | Current work/status |
-|---|---|---|---|---|
-
-- **Session:** session ID and mode (`persistent` or `interactive`).
-- **Feature / PBI:** recorded ID and title; `-` when not locally known.
-- **Stage:** the recorded work-item stage.
-- **Current work/status:** the returned `status` and `work`, including waits/errors.
-
-Use one row per returned session/work-item association, including stopped,
-completed and failed records. Escape pipes and flatten newlines in table cells.
-An interactive thread can appear against several items; do not merge those rows.
-Items without a binding or live-watch record are not sessions. Replaced binding
-history is not included. Empty results mean "No ASDF sessions recorded."
-
-This is local recorded state, not proof that a terminal is open or that a
-process is alive. Missing hierarchy stays unknown; do not query ADO to fill it.
-Report CLI errors explicitly. Do not initialize settings, acquire locks,
-refresh/sync state, run bg-orch, recover, select, resume or launch sessions.
+Reserved bindings, missing native history, exports and ASDF-generated live
+thread UUIDs are not native resume proof. Keep them readable; continuing their
+work in another conversation is a separate explicit action. Active/uncertain
+historical workers on the selected conversation need terminal reconciliation
+before automatic attachment. Never allocate a hidden worker, infer a host API,
+import history or substitute the most-recent session.

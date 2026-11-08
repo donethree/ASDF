@@ -12,20 +12,16 @@ This runs on its own once the HLD is approved (stage `approved`). Nobody is aske
 Pending accepted feedback blocks planning until a revised request is published
 and approved, or a shared owner's fresh approval resolves delegated feedback.
 Preserve live origin/thread/root when supplied: continue the
-same conversation, not bg-orch or another CLI worker. The live controller owns
+same conversation, not another CLI worker. The live controller owns
 wait scheduling; planning and its subagents never create their own watches.
 
 Use the caller's session context (`asdf:using-asdf`), or refresh current state for a direct entry. Carry that context into implementation; no operation owner token is needed. On the standalone Task path, `item.md` defines the deliverable; the approved parent HLD supplies constraints, not additional work. Scope every task and the spec-coverage self-review to that deliverable.
 
 For a PBI with an already-started standalone child, do not generate overlapping work. Block the parent until the child finishes or the scopes are explicitly separated, and reuse its completed changes when planning resumes.
 
-Follow [the phase-instructions contract](../using-asdf/phase-instructions.md).
-First verify the current approved target/ownership, including the spec refresh
-in step 3 below. Read/apply `designApproval.after` once for that approved target
-before closing the HLD or planning; changes to approved scope/dependencies
-return to the existing approval path. Then read/apply `planning.before` for the
-plan revision before drafting. These boundaries apply equally to direct, live,
-inline and persistent entry; the router does not execute another copy.
+Verify the current approved target/ownership, including the spec refresh in
+step 3. Changes to approved scope/dependencies follow the existing approval
+path. Current engine-selected harness bindings supply stage instructions.
 
 1. **Close the HLD task.** Close the HLD task only when ado.hldOwned is true.
    Also recheck that this item currently drives it and it is still assigned
@@ -42,7 +38,7 @@ inline and persistent entry; the router does not execute another copy.
 4. **Decide, don't ask.** Record planning decisions as P-numbered decisions. Gaps, conflicts and choices the HLD leaves open become `P<n>` rows in `decisions.md`, with provenance `ASDF planning decision`, plus a line in the plan. They go in the PR description later.
 5. **Unlisted dependencies block.** A dependency the HLD didn't list must not be planned in. Post the `blocker` comment, run `asdf.ts stage -Id <id> -Stage blocked -Reason "<short reason>"`, and stop.
 6. **Keep it simple.** Plan the smallest change that delivers the item's scope, and nothing it didn't ask for. For a PBI that is the HLD; for a standalone Task it is the Task description within the HLD's constraints. Do not rebuild the rest of its parent.
-7. **Re-planning.** On a re-plan, archive the old plan.md and sdd\ledger.md before writing the new plan. A re-plan happens when the HLD was reopened and approved again, so `plan.md` already exists. Rename `plan.md` to `plan.v<k>.md` and `sdd\ledger.md` to `sdd\ledger.v<k>.md`, where k is the next unused number, so implementation starts fresh from the new plan. Preserve/read archived hook checkpoints as well; do not lose an in-progress planning hook or replay completed older phases. Keep the branch, the worktree and any open PR.
+7. **Re-planning.** On a re-plan, archive the old plan.md and sdd\ledger.md before writing the new plan. A re-plan happens when the HLD was reopened and approved again, so `plan.md` already exists. Rename `plan.md` to `plan.v<k>.md` and `sdd\ledger.md` to `sdd\ledger.v<k>.md`, where k is the next unused number. Preserve completed actual task evidence and keep historical hook text inert. Keep the branch, the worktree and any open PR.
 8. **Keep what works.** Every entry in the HLD's What must keep working and Edge cases sections gets a test in the plan, or the plan names the existing test that covers it. A Task plan maps entries outside its scope to existing tests or an explicit unaffected rationale; it does not implement unrelated requirements.
 
 ## Overview
@@ -91,7 +87,7 @@ independently testable deliverable.
 ```markdown
 # [Feature Name] Implementation Plan
 
-> **For agentic workers:** REQUIRED: Follow the phase-instructions implementation-driver contract. Default to asdf:subagent-driven-development (fallback: asdf:executing-plans when unavailable); an explicit implementation.before replacement driver owns the same task/test/review gates instead. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** Follow the current engine ticket's exact selected worker and instruction/skill bindings. Preserve task/test/review evidence; use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** [One sentence describing what this builds]
 
@@ -198,8 +194,8 @@ opposite failure, and the self-review catches both.
 ## Self-Review
 
 After writing the complete plan, look at the spec with fresh eyes and check the
-plan against it. This default checklist runs inline; it does not replace or
-forbid a plan-check skill/agent explicitly requested by `planning.after`.
+plan against it. This built-in checklist runs inline when selected; explicit
+harness stage bindings may select a different checker.
 
 **1. Spec coverage:** Skim each section/requirement in the spec. Can you point to a task that implements it? List any gaps.
 
@@ -216,19 +212,13 @@ If you find a spec requirement with no task, add the task.
 
 ## After saving: the implementation tasks, then build
 
-No handoff question. On the completed plan, re-read/apply `planning.after`
-**before creating or syncing any ADO implementation task descriptions or
-dispatching implementation**. Run any named checker, incorporate its feedback
-into plan/decisions and reapply the normal plan checks. Checkpoint the finalized
+No handoff question. Verify the completed plan using its selected current
+stage bindings before creating/syncing implementation tasks. Checkpoint the finalized
 revision with `ledger-add`; a changed approved design/dependency returns to
 approval instead of being silently planned in. Task descriptions below use
-that final plan, never the pre-hook draft.
+that final plan, never an unreviewed draft.
 
 1. **Create the implementation tasks.** On a re-plan, first move the old plan's implementation tasks that aren't Completed to the `Removed` category. Create one `Impl <n>: <title>` task under the parent for each plan task, through `asdf:ado-work-items`. Small, related plan tasks may share one task; when they do, say how they were grouped in the plan header. Then store the ids: write `{"ado":{"implIds":[...]}}` and run `asdf.ts item-set`.
 2. **On the Task path** (a single complex Task under someone's PBI), the Task itself is the only implementation task. Create no new tasks. Store `{"ado":{"implIds":[<item id>]}}` on the Task's item and map every plan task to it; mark it complete only after the last plan task passes.
-3. Run `asdf.ts stage -Id <id> -Stage implementing`, then enter
-   `asdf:subagent-driven-development` for preflight and `implementation.before`
-   driver selection before any default task dispatch. Use
-   `asdf:executing-plans` only if subagents can't be dispatched and no
-   replacement driver was selected. A selected driver replaces the default
-   loop; it does not run before another copy of that loop.
+3. Return the actual plan/task evidence through the current engine response
+   route; its next ticket selects the implementation worker.

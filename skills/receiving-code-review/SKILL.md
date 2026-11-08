@@ -7,7 +7,7 @@ description: Use when an ASDF PR has review comments, a failed build, or merge c
 
 ## ASDF: PR feedback (stage `pr-feedback`)
 
-ASDF reaches this skill from bg-orch or live-continuation when a PR has a human
+ASDF reaches this skill from the engine or live-continuation when a PR has a human
 thread, a failed build, or a merge conflict. Everything below about evaluating
 feedback applies. Unattended questions go in the PR thread, never chat. In
 explicit live mode, the user can give direction in the conversation; record
@@ -17,12 +17,9 @@ its provenance without fabricating a PR thread or approval vote.
 
 For active-PR code work, refresh the execution context and follow `asdf:using-asdf`'s Code execution context contract. Validate edit paths, load applicable target-repo instructions, bind each build/Git command to codeRoot, and refresh before commits or pushes. A missing/mismatched checkout blocks rather than choosing another location; the checkout must already be recorded.
 
-Follow [the phase-instructions contract](../using-asdf/phase-instructions.md).
-After the active-PR/ownership/context checks, read/apply `prFeedback.before`
-before cancellation or feedback work below. Key this attempt to the actual new
-thread/update, build or conflict/source revision; idle scans and a new worker
-are not new feedback. Give repair/review children current customInstructions
-and their directions, not a second invocation of the owner's hooks.
+After active-PR/ownership/context checks, use current engine-selected repair/
+review bindings. Key evidence to the actual thread/build/source revision.
+Retained customization packets are inert; idle scans are not new feedback.
 
 1. **Auto-complete first.** If the item came from `merging`, auto-complete is already set. Cancel it before anything else: `repo_pull_request_write update`, with `autoComplete=false`.
 2. **Each active thread whose last comment is human.** Evaluate it with the rigor below, then do exactly one of these:
@@ -31,13 +28,12 @@ and their directions, not a second invocation of the owner's hooks.
 3. **A failed build.** Read the logs (`pipelines_build_log`), find the cause (`asdf:systematic-debugging`), fix it, and push.
 4. **A merge conflict.** Merge the default branch into the item's branch (`git -C "<codeRoot>" merge origin/<default branch>`). Resolve, retest, and push. Never rebase, never force-push.
 5. **Stuck.** After two failed attempts at the same problem, post the `blocker` comment on the item and run `asdf.ts stage -Id <id> -Stage blocked -Reason "<short reason>"`.
-6. **Done.** When every human thread has a reply or a fix, re-read/apply
-   `prFeedback.after` on the responses/fix evidence. Incorporate feedback,
+6. **Done.** When every human thread has a reply or a fix, verify responses/fix evidence. Incorporate feedback,
    verify/review changed code and recheck active PR/ownership before any push
    or PR mutation; update responses only after confirmed effects. Checkpoint
    this feedback revision, then run `asdf.ts stage -Id <id> -Stage pr-open`
    without an operation owner token. Return to live-continuation in live
-   mode to monitor approval/checks; otherwise return to bg-orch as before.
+   mode to monitor approval/checks; otherwise return the actual engine result.
 7. **No new dependencies.** If a reviewer asks for one the HLD didn't list, that's a blocker: stop and ask, don't add it.
 
 ## Overview

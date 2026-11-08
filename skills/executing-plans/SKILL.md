@@ -48,9 +48,8 @@ preflight, ownership, approval or dependency blockers.
 ## ASDF overlay (read first; it overrides anything below)
 
 - **Fallback only.** Use this skill only when subagents cannot be dispatched.
-  If an explicit replacement driver is selected, use SDD's entry
-  preflight/driver selection. Follow [the phase-instructions contract](../using-asdf/phase-instructions.md);
-  an unavailable named driver fails explicitly, never silently falls back here.
+  Current engine-selected harness bindings decide the worker. An unavailable
+  explicitly selected worker fails, never silently falls back here.
 - **Nobody is watching.** Wherever this skill says to stop and ask, or mentions "your human partner", do this instead:
   - post the `blocker` comment on the item (`asdf:ado-work-items`);
   - run `asdf.ts stage -Id <id> -Stage blocked -Reason "<short reason>"`;
@@ -64,7 +63,7 @@ preflight, ownership, approval or dependency blockers.
 - **Session authority.** Refresh current item state and assignment between tasks. No operation lock, owner token or heartbeat is required; resume remaining work in the same session rather than restarting completed tasks.
 - **Task completion.** `task-done` must exit 0 and report `recorded: true`. A nonzero exit or `recorded: false` leaves the task incomplete; read its test log and fix or block, never advance on a success-shaped tool response. Pass `-KnownFailure "<which known failures>"` only when every failure in the log is listed in `known-failures.md`.
 - **Rulings** also become `P<n>` rows in `decisions.md`.
-- **The final review is the Review task.** When every task is done, complete `implementation.after` as in Final Review, then run `asdf.ts stage -Id <id> -Stage self-review` and `asdf:requesting-code-review`. Without subagents, that skill runs its reviews itself and says so in the Review task.
+- **The final review is the Review task.** When every task is done, return actual task/test evidence through the engine response route. Without subagents, the built-in review records that it ran inline.
 
 ## When to Use
 
@@ -161,8 +160,8 @@ and the new one resumes from the same ledger.
   recollection. A ledger whose plan identity names a different plan file is
   another plan's progress: leave it and start your own, fresh.
 - Record the plan identity with `ledger-add`:
-  `# SDD ledger — plan: <plan file path>`. Keep earlier phase-hook records
-  intact; initializing a plan must not erase completed/in-progress hooks.
+  `# SDD ledger — plan: <plan file path>`. Keep historical hook text intact
+  and inert; initializing a plan never erases or replays it.
 - `git clean -fdx` will destroy the workspace (it's git-ignored scratch);
   if that happens, recover from `git log`.
 
@@ -188,14 +187,9 @@ its row, then continue to the implementation boundary below before Task 1.
 Each task's own text is checked when you read
 its brief, not here.
 
-Before Task 1, after the checkout/baseline, scope/dependency and plan preflight,
-read/apply `implementation.before` once for the durable attempt. If it selects
-a replacement driver, follow the shared exclusive-driver contract instead of
-The Task Loop: verify availability, dispatch once with approved plan/spec,
-current ledger and refreshed packet, await/reconcile and verify its completion/
-review/test evidence, then go to Final Review. Unavailable dispatch is explicit
-failure, not permission to ignore the selection. With no selection, execute
-the default inline loop; a hook completed in SDD before fallback is not repeated.
+Before Task 1, verify checkout/baseline, scope/dependencies and the current
+engine ticket. Only its selected built-in inline worker uses The Task Loop.
+Retained customization packets and hook ledger entries are inert history.
 
 ## The Task Loop
 
@@ -275,11 +269,8 @@ mark the todo complete and take the next task.
 
 ASDF has no separate whole-branch review here. When the last task is done:
 
-1. Re-read/apply `implementation.after` on the completed artifacts and test/
-   commit evidence. Incorporate feedback under the normal TDD, completion and
-   verification gates; checkpoint it without replaying completed tasks.
-2. Run `asdf.ts stage -Id <id> -Stage self-review`.
-3. Run `asdf:requesting-code-review`, which runs the whole-branch reviews. Without subagents, it does them itself and records that on the Review task. Then it opens the PR through `asdf:finishing-a-development-branch`.
+1. Verify actual artifacts/tests and current commit evidence without replaying completed tasks.
+2. Report through the current engine response route; use its next selected review stage.
 
 ## Finish
 

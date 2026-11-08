@@ -184,9 +184,8 @@ spaces and commas in a path are literal, not separators.
    org. Save includes `mcp-config.json`; cancel writes nothing. Existing local
    server entries are preserved. Setup does not log in or contact ADO.
 
-Save also creates an empty phase-instruction template for every onboarded
-repository, without asking you to enter instructions. Existing instruction files
-are preserved byte-for-byte. The review shows the paths of files to be created.
+Save does not create or read retired phase-instruction files. Existing files
+remain byte-for-byte unchanged, including malformed JSON.
 
 The config is `<context>\asdf.config.json`; its pointer stays in
 `~/.copilot/asdf/settings.json`, never `~/.asdf`. Only configs with numeric
@@ -194,8 +193,8 @@ The config is `<context>\asdf.config.json`; its pointer stays in
 Projects require explicit `watchScopes`. Custom `workItemTypes` must include
 `parent`, `task` and `feature` lists; an empty `feature` list disables Feature handling.
 At least one repo and one watch source are required by the existing setup.
-Watch settings are retained for compatibility; `bg-orch` does not use them
-to enroll work. Adding a repo does not
+Watch settings are retained as explicit menu roots, never subscriptions.
+Adding a repo does not
 subscribe its project, and a backlog does not implicitly choose a code repo.
 An org's `mcpServer` is optional. Existing values remain preference hints;
 a missing or stale hint does not block runtime discovery of another usable server.
@@ -211,7 +210,7 @@ permissions. Concurrent edits to configuration files involved in the save and
 partial write failures are reported. General Copilot preferences are read only
 for advisory plugin warnings and do not invalidate your setup draft.
 
-ADO access is exercised during normal intake/bg-orch and each item worker, not
+ADO access is exercised during explicitly selected work, not
 a separate first-run verification step. Tools are discovered by capability and
 their org/project routing is checked through the step's required reads before
 writes. Only a genuinely unavailable operation reports an access/capability
@@ -219,76 +218,14 @@ problem; no init rerun is required just to supply a server hint. Unattended runs
 report problems without asking chat questions. If MCP configuration changed,
 an already-running Copilot session may need its normal MCP reload.
 
-## Per-repository phase instructions
+## Stage customization
 
-After init, edit your repository's JSON file under the context folder:
-
-```text
-<context>\custom-instructions\org-<org>\project-<project>\repo-<repo>\instructions.json
-```
-
-Identity components are lowercased and percent-encoded for filesystem safety;
-the prefixes avoid reserved Windows names and keep equal repository names in
-different organizations/projects separate. Files are outside product repos.
-Init fills all 13 phases with empty `before` and `after` strings. For example,
-you can change just these entries in the generated file:
-
-```json
-{
-  "schemaVersion": 1,
-  "phases": {
-    "planning": {
-      "before": "",
-      "after": "Use the plan-check skill to review the completed plan and incorporate its feedback."
-    },
-    "implementation": {
-      "before": "Use the repo-driver agent to drive implementation of the approved plan.",
-      "after": ""
-    }
-  }
-}
-```
-
-Supported phases are `intake`, `featureBreakdown`, `investigation`, `design`,
-`designApproval`, `planning`, `checkout`, `implementation`, `selfReview`,
-`pullRequest`, `prFeedback`, `merge` and `closeOut`. Omitted phases/hooks and
-empty strings keep the normal behavior. Unknown phase/hook names, non-string
-instructions, invalid JSON and unsupported schema versions fail explicitly.
-Older installations with no file retain normal behavior; rerun manual init to
-create the templates.
-
-The owning skill reads instructions at phase boundaries in live, inline and
-persistent execution. A `before` hook runs after the phase's identity/ownership
-and approval checks, before its work. An `after` hook runs on completed outputs
-and incorporates feedback before advancing. In particular, `planning.after`
-finishes before implementation-task descriptions are finalized and any
-implementation begins. An explicitly selected implementation agent replaces
-the default driver; ASDF does not run a duplicate implementation afterward.
-The agent still receives the approved scope, ledger and verified checkout and
-must satisfy the same testing/review requirements.
-
-Instructions name skills/agents available in the running host; they do not
-install tools, grant permissions or bypass approval, ownership, branch,
-dependency or review gates. A required unavailable skill/agent is reported,
-not silently substituted. Hooks are guidance executed by the phase's
-controller, not shell scripts. Once a hook completes, its ledger receipt keeps
-resuming workers and unchanged polls from replaying it. Edits are read at the
-next applicable hook; completed phases are not restarted just because a file
-changed. Repo-specific instructions cannot run until the repo is resolved.
-
-To inspect the current instructions and exact path without running a hook:
-
-```shell
-node "<plugin root>\scripts\asdf.ts" phase-instructions -Id 12345 -Phase planning
-```
-
-For a multi-repository Feature or before an item has a recorded repository, use
-`phase-instructions -Org <org> -Project "<project>" -Repo "<repo>" -Phase <phase>`
-for each resolved configured workspace separately. Do not mix it with `-Id`.
-
-Repeat init creates templates for newly added repos without resetting existing
-files or deleting instructions for removed repos. Changing context folders
-does not migrate your edits from the previous context.
+Select a custom harness's explicit stage worker, instruction files and skill
+sequence. The compiler and current engine ticket are their single owner.
+The removed `phase-instructions` command, phase before/after templates and
+execution-packet `customInstructions` no longer execute or validate anything.
+Old files and hook ledger text are retained, inert and never migrated or
+replayed. Normal repository instructions and build/test/review helpers remain.
 
 ## Daily use
 
@@ -303,7 +240,8 @@ does not migrate your edits from the previous context.
 | Send a design back | Reopen the HLD task before the PR is set to auto-complete. |
 | Review the PR | Review it as usual. ASDF fixes or answers each comment and merges once the PR is approved and green. |
 | Unblock an item | Reply to the `[ASDF] Blocked:` comment on it. The next run picks it up. |
-| Make progress right now | Run `/asdf:bg-orch`. |
+| Continue selected work | Resume its conversation or use the explicit work key with the engine. |
+| Select a conversation | `/asdf:sessions`, or standalone `node "<plugin root>\asdf.js" --sessions`. |
 
 **Name the package in the work item**, for example `Payments` in its title or description. ASDF matches it to one of your workspaces. If the work item names no package you have a workspace for, ASDF asks: in the first HLD question round for a PBI, or in a comment on a Task.
 
@@ -333,7 +271,7 @@ Each decision is recorded with how it was made:
 Azure DevOps has no level between a PBI and a Task, so large work is a **Feature**, built as one or more **PBIs**. Each PBI gets its own HLD and its own reviewable PR, instead of one very large PR.
 
 - **Name a Feature,** and ASDF goes straight to its breakdown: what the Feature needs, and the PBIs to build it in, in order. For example, "move the subscription files into a database" becomes two PBIs: import the existing data, then move the readers to the new tables.
-- **Name a large PBI,** and ASDF checks its size before designing anything. If it would ship as separate steps, or touches more than one repo, ASDF explains why and suggests making it a Feature. You decide. On a yes, ASDF creates the Feature, puts your PBI under it, and parks the PBI until the breakdown is approved. In the hourly run, the suggestion is the only question in the first HLD round. When in doubt, ASDF treats work as not large.
+- **Name a large PBI,** and ASDF checks its size before designing anything. If it would ship as separate steps, or touches more than one repo, ASDF explains why and suggests making it a Feature. You decide. On a yes, ASDF creates the Feature, puts your PBI under it, and parks the PBI until the breakdown is approved. When in doubt, ASDF treats work as not large.
 - **The breakdown** works like a lighter HLD: a deep dive into the code across the Feature, then question rounds and approval on the Feature's **Breakdown task**, with every decision recorded. It holds the requirements, the PBIs, and only the decisions that span PBIs. Each PBI's detailed design stays in its own HLD.
 - **After approval,** ASDF creates the PBIs the breakdown lists, assigned to you, and starts the ones that wait for nothing. Each one then runs the normal flow, and its HLD starts from the breakdown, so settled questions aren't asked again.
 - **You start a PBI that waits for another,** by moving it to In Progress. ASDF never starts it; its run summary tells you when what it waits for is done. That way, for example, you can wait until an import has actually run in production.
@@ -363,15 +301,14 @@ Polling runs only while the host can process this interactive session.
 Busy tools/question forms, suspension or closing it may delay ticks. If
 scheduling is unavailable or disallowed, ASDF says so instead of installing
 a daemon or claiming a check is running. There are no new setup settings.
-Unattended bg-orch (including inline mode), persistent workers and subagents
+Historical workers and subagents
 do not create these live watches.
 
 A reservation covering the next polling delay plus ten minutes of grace
 (initially 15 minutes) is renewed only after a complete successful refresh.
-It keeps the hourly loop from taking the active live item while waiting, but
-expires when checks stop succeeding. Errors do not imply approval or extend
-priority forever. The running session can notice restored access without a
-manual prompt, but must defer to any worker that acquired the item meanwhile.
+It records the freshness of the waiting session and expires when checks stop
+succeeding. Errors do not imply approval. Historical claims never impose an
+item-authority lock or prevent manual continuation.
 Unchanged polls are quiet; decisions/errors use the existing compact log,
 never chat bodies or per-check heartbeat noise.
 
@@ -388,113 +325,71 @@ feedback supersedes an earlier Done transition. ADO comment approvals use
 designs cannot be approved by proxy. Feature self-ID design fallbacks use
 explicit approval, never closing the Feature as a design task.
 
-## The hourly automation (GitHub Copilot app or CLI)
+## Retired automation and selectable sessions
 
-`bg-orch` makes one pass through every tracked work item. It does all the work it finds, starting with the most-finished:
+Portfolio allocation (`bg-orch`, `do-next`, `queue`, `queue-report`) and new
+persistent-worker launch are removed, without aliases. Stop old schedules using
+their owning host/old runtime. ASDF never cancels unrelated schedules, kills
+old processes or deletes historical state/transcripts/worktrees.
 
-1. PRs with new comments
-2. merges
-3. implementation in progress
-4. newly approved HLDs
-5. new answers to questions
-6. intake-tracked or descendant items newly moved to In Progress
+`session-catalog` returns version-2 local/ADO associations, exact opaque
+selection tokens, deduplicated native targets and explicit unreadable-history
+diagnostics. Ordinary inspection uses `loadWorkflow(work)` without executable
+rule preview, so absent old clones or invalid unused rules do not erase history.
+Bare `sessions` preserves the legacy read-only numeric JSON.
 
-It also refreshes snapshots of in-scope tracked items. It never asks you anything; questions go to Azure DevOps. It ends with a short summary of what it did and what's waiting on people.
+`session-prepare -Selection "<token>"` validates a fresh exact selection,
+current work/mode/repository/native identity, readable native history and
+historical attachment state. Confirmed binding IDs are native; generated ASDF
+thread UUIDs are not. Optional version-2 `session\host.json` observations bind
+workKey/threadId to `nativeSessionId` from actual sessionStart or
+COPILOT_AGENT_SESSION_ID provenance. No import or native list/show API is used.
+Missing/unverified/reserved/export-only history cannot resume a native client.
 
-**Intake controls scope.** New unrelated Features, PBIs/User Stories and Tasks
-must go through `/asdf:intake` before background work can begin. `bg-orch`
-starts from local tracked records and follows only verified child relations
-under them, including newly added descendants. Existing tracked items remain
-eligible without re-intake. Managed HLD/Review/implementation tasks still belong
-to their governing item, not independent workers. Related links and ancestor
-reads never enroll new roots or authorize sibling scans.
+Standalone `node "<plugin root>\asdf.js" --sessions` presents a picker, then
+launches exact `copilot -C <verified-directory> --resume <full-native-id>` with
+inherited interactive stdio and no headless/permission-elevation flags. Cancel
+writes/launches nothing. The result is `launched`, not `switched`; failures
+remain failures. In-session/app switching has no established automatic adapter:
+an exact printed command is `command-only`, with no switch claimed. Only an
+actually supported host action confirming the exact ID can return `switched`.
 
-The orchestrator does not search project/team watches or newly assigned work.
-With no tracked items it stops before contacting ADO. Tracked-ID assignment
-queries remain paginated and independent of watch settings; failed/incomplete
-reads are unknown, never evidence of reassignment or completion.
+Historical binding/request/run/claim/error/result/status/export readers remain.
+An active or uncertain old worker on the same native conversation prevents
+automatic attachment, not manual work in another conversation. Terminal-only
+`session-recover -Id <id> -RunId <run-id> -Action retry -Reason "<why>"`
+preserves that conversation. Uncertain runs additionally require explicitly
+confirmed descendant termination (`-ProcessesStopped true`), same-host and
+dead-PID checks. `-Action replace` cannot allocate a conversation.
+Retain authoring-work engine journals and immutable adopted-rule sources even
+after completion; active rule packs require their provenance.
 
-To run it every hour, create the automation in the GitHub Copilot app:
+### Local-keyed PR continuation
 
-1. Create a new **local** automation, named for example "ASDF bg-orch".
-2. **Trigger:** CRON `0 6-23 * * *`, which runs every hour from 6 am to 11 pm.
-3. **Prompt:** `/asdf:bg-orch sessions` for persistent item conversations, or `/asdf:bg-orch` for the existing inline behavior.
-4. **Project:** a neutral local launch folder. The context folder can serve if the app supports it as a non-Git, in-place project; otherwise use a separate launcher project outside it. Do not initialize Git inside the context folder. The project selection does not grant access to all configured workspaces.
-5. Configure tool approvals according to your organization's policy and retain repository branch policies. The guard below is supplementary; it is not a replacement for permissions or server-side enforcement.
-6. Choose **Create and run**. Check that the run finishes and prints a `bg-orch` summary.
+Local work with an actual selected ADO delivery PR uses
+`local\<uuid>\session\live-watch.local.json` (schemaVersion 2), not the numeric
+item/watch parser. `localPRWatch.ts` exports prepare/read/bind/enter/finish/
+suspend/stop operations through the existing typed `watch-update` journal
+owner. Records carry genuine workKey/rootWorkKey, ASDF thread, watch generation,
+numeric schedule identity, five-to-sixty-minute cadence/freshness and the actual
+PR repository/ID/source HEAD/branch. Native identity stays in `session\host.json`.
 
-A session working on a PBI, Task or Feature, including its scheduled checks,
-can make changes without an operation lock, owner token or heartbeat.
-Missing, expired or foreign legacy `.lock` files do not block manual continuation.
-Short atomic file guards remain, along with current assignment and design/PR
-target checks and repository, branch and edit-path validation. Background
-dispatch avoids duplicate persistent workers and respects live wait priority;
-those reservations do not prevent active session work. A failed final suite is
-repaired directly, with at most two attempts before blocking, rather than
-restarting a completed plan.
+`localPRWatchActions` returns bounded `read-pr`/`list-schedules` actions;
+`reconcileLocalPRSchedules` accepts actual inventory and explicit completeness.
+Incomplete/unavailable inventory returns manual-only without registration or
+cancellation. Complete inventory may request one registration, adopt an exact
+matching schedule or cancel only an older generation of the same work/watch.
+Binding requires the real returned schedule ID. The engine never calls ADO or
+a scheduler; Task 9's host/provider adapter owns those actual invocations.
 
-### Persistent item conversations
-
-In **sessions** mode, each independent PBI/User Story, standalone Task/Bug, or
-Feature breakdown keeps one Copilot CLI session across runs. HLD, Review and
-implementation tasks stay in their governing item's conversation. Workers
-run sequentially within a pass and reuse ASDF's existing worktrees and ledger.
-Bare `bg-orch` and `bg-orch inline` keep working in the invoking conversation.
-`bg-orch` replaces `do-next`; update existing automation prompts and `/every`
-schedules to `/asdf:bg-orch` (or `/asdf:bg-orch sessions`). Existing schedules
-are not rewritten automatically.
-
-Both hosts use the same local CLI backend. Install Copilot CLI on PATH;
-ASDF checks for the required session/output options. Version `1.0.103-0` was
-used for the create/resume/export compatibility probe, not established as a
-minimum supported version. No SDK or additional runtime package is needed.
-For CLI scheduling, use `/every 1h /asdf:bg-orch sessions` while that coordinating
-CLI session remains running, or configure an external scheduler yourself.
-This hourly interval is not the app's restricted 6 am-11 pm cron schedule.
-
-The child CLI must already have the appropriate normal permissions, configured
-ADO MCP server authentication and enabled ASDF skills. App approvals do not
-automatically transfer to a child CLI. ASDF never expands access, changes
-disabled skills, or bypasses trust/permission checks. A worker infrastructure
-failure is reported locally, not turned into an ADO business blocker or
-silently retried inline.
-
-**Inspect without intervening:** the automation summary gives the session ID
-and paths to `<item>\session\status.md` and `transcript.md`. Status shows current
-stage, last activity, waiting reason and ADO target. The transcript is the last
-complete export; current-run activity is in `session\runs\<run-id>\events.jsonl`.
-Run `node "<plugin root>\scripts\asdf.ts" session-info -Id <id>` for the same
-read-only metadata. These files remain after merge and worktree cleanup.
-Answers, approvals and PR feedback still belong in ADO.
-
-Use **`/asdf:sessions`** for a read-only table of all locally recorded session
-bindings and interactive watches, with **Session, Feature, PBI, Stage, and
-Current work/status** columns (no Task column). It includes waiting, completed
-and failed records, resolves hierarchy only from tracked local items, and
-does not select/resume sessions or contact ADO. Items without session records
-and replaced binding history are omitted. An interactive thread may have rows
-for several work items. Run `node "<plugin root>\scripts\asdf.ts" sessions`
-for the same snapshot as JSON. Recorded status does not establish whether a
-terminal is currently open.
-
-CLI-created conversations are **not guaranteed to appear as native desktop
-sidebar sessions**. The portable viewing surface is these local files.
-`copilot --resume <session-id>` opens an active client, not a read-only attachment:
-do not attach while a worker runs, and close the inspector before another
-scheduled pass. Reading status/transcripts is safe while automation continues.
-
-An unfinished worker excludes duplicate background worker launches, not manual
-session work or its scheduled checks.
-An uncertain termination reports `recovery-needed`; ASDF does not assume an
-old PID or missing heartbeat proves all tools have stopped. For a proven stopped
-latest run, `session-recover -Id <id> -RunId <run-id> -Action retry -Reason "<why>"`
-keeps its identity; `-Action replace` explicitly archives the old identity and
-reserves a new conversation without deleting history. For an interrupted or
-uncertain run, first verify that **all descendants have stopped**, then explicitly
-add `-ProcessesStopped true` and describe that investigation in `-Reason`.
-This acknowledgement is never supplied by automation. Recovery also checks the
-recorded host and refuses any known live PID or mismatched run; a missing PID
-alone is insufficient. Do not edit or delete worker run records.
+`validateLocalPRResume` requires a current complete version-2
+`local-pr-watch-observation`: exact work/watch/generation/target, observedAt,
+identified complete provider-result source and actual PR repository/ID/source
+HEAD/status. Missing/changed/foreign/stale source or target cannot authorize
+continuation. It returns `validated` with `mergeAuthorized:false`: current
+votes/policies and the existing engine's delivery admission remain mandatory.
+Failed reads never renew freshness. Actionable activity resets to five minutes.
+Numeric version-1/2 watches keep their original payload and recorded version.
 
 Short operation guards record their owner. A guard from a provably dead local
 process is reclaimed without removing a new holder's guard. Foreign-host,
@@ -502,16 +397,14 @@ corrupt or unverifiable guards remain explicit maintenance errors.
 
 ### Lightweight decision log
 
-The automated loop writes compact operational decisions to
+Live work writes compact operational decisions to
 `<asdf-context>\automation-YYYY-MM-DD.log`, directly in the context root.
 Dates and timestamps are UTC; the next append selects the current day's file.
 Expired files are pruned on append only when their entire UTC day is older
 than five days. This may retain today plus five preceding daily files.
 
-The log records selected/tracked work, meaningful state/phase outcomes,
-source failures and a final pass summary. An otherwise idle pass gets one
-`outcome=no-actionable-work` entry, not an entry for each unchanged waiting item.
-An incomplete scan is reported as incomplete, not mistaken for no work.
+The log records meaningful work outcomes and source failures, not unchanged
+polls or heartbeat noise. Historical pass entries remain readable.
 
 These are **not session logs**: no prompts, conversations, internal reasoning,
 CLI session IDs, source code, raw ADO/tool output, or heartbeat chatter is copied.
@@ -719,7 +612,7 @@ Use `asdf.ts memory-path -Org <org> -Project <project> -Repo <repo>` for the enc
 
 - **ASDF doesn't seem active in a session.** Its hooks run on Node.js. Check that `node --version` prints 22.18 or later in a new terminal, and that the plugin is enabled (`/plugin`).
 - **"ASDF is not initialized".** Run the [installed-plugin setup command](#set-up-installed-plugin) manually.
-- **The `bg-orch` summary says "sign-in needed".** Open an interactive Copilot session so that org's Azure DevOps MCP server can sign in (`/mcp`).
+- **A required ADO operation says "sign-in needed".** Use the owning host's normal sign-in procedure (`/mcp`); ASDF does not authenticate automatically.
 - **ADO lookup or WIQL failure.** ASDF first discovers other available tools
   that can target the same org. If none can perform the required operation,
   check the reported server/capability/error. Re-run init only to correct

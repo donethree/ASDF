@@ -14,13 +14,9 @@ a short linked worktree from the default branch. Worktrees may live outside asdf
 Use the current item/session context from `asdf:using-asdf`. The app's selected project
 is only the launch location; the repository is the configured `repo.clonePath`.
 
-Follow [the phase-instructions contract](../using-asdf/phase-instructions.md).
-After reading the current item and validating ownership/repository, read/apply
-`checkout.before` before checkout/setup work below; if the workspace is unresolved,
-do this immediately after step 2 resolves it. For a recorded checkout, first
-verify its execution context in step 1, then apply the hook before step 4.
-Reuse the checkout-attempt checkpoint on entry/resume, not another hook invocation
-merely because preflight verifies an existing checkout.
+Use current engine-selected stage bindings after identity/repository checks.
+Reuse the actual checkout/baseline evidence on resume; normal repository
+bootstrap, build/test and scoped instructions remain applicable.
 
 ## 1. Reuse what's there
 
@@ -126,10 +122,8 @@ asdf.ts baseline -Id <id> -BuildCommand "<repo build command>" -TestCommand "<re
   descends from it. Run it again after `checkout-record` or a fallback changes
   the checkout or branch, or when the README says setup changed.
 
-With the checkout, initialization and recorded baseline ready, re-read/apply
-`checkout.after` before returning to implementation. Incorporate its feedback
-and revalidate origin/branch/baseline and permissions; repeat setup checks only
-when its changes require them. Checkpoint the checkout/branch/baseline identity,
+With checkout, initialization and recorded baseline ready, revalidate
+origin/branch/baseline and permissions. Checkpoint the checkout/branch/baseline identity,
 including on the source-fallback path. A red baseline retains the rules above.
 
 ## 5. Cleanup

@@ -11,7 +11,7 @@ export const STAGES = [
   'implementing', 'self-review', 'pr-open', 'pr-feedback', 'pr-ready', 'merging', 'merged', 'done', 'blocked', 'paused',
 ] as const;
 
-// bg-orch queue priority (lower runs first); stages without an entry are waiting on someone else.
+// Legacy stage classification used by history/compatibility readers.
 export const STAGE_PRIORITY: Readonly<Record<string, number>> = {
   'pr-feedback': 1, 'pr-ready': 2, 'merged': 2, 'pbis-done': 2, 'implementing': 3, 'self-review': 3,
   'approved': 4, 'answers-received': 5, 'new': 6,
@@ -79,7 +79,7 @@ export interface NewItem {
   now?: string | Date;
 }
 
-// Roles may be recorded after an older pass already tracked the child. Queueing rechecks them.
+// Roles may be recorded after a historical caller already tracked the child.
 export function managedChildReason(item: Json, items: Json[]): string | null {
   const unstarted = (item.stage === undefined || oneOf(item.stage, ['tracked', 'new', 'awaiting-parent']))
     && !item.ado?.prId && !item.repo?.worktreePath

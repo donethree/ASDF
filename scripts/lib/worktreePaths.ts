@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { getItem, getItems } from './itemStore.ts';
 import { physical, inside, stat } from './localState.ts';
 import { adoWorkspaceRecords, contextPath, getConfig, validateContextPath, withSettingsGuard } from './settings.ts';
-import { withItemGuard } from './workerLease.ts';
+import { withItemGuard } from './itemGuard.ts';
 import { MAX_WORKTREE_PATH_LENGTH, normalizeWorktreeRoot } from './workspaces.ts';
 import { fail } from './util.ts';
 import { getLocalConfig } from './localConfig.ts';

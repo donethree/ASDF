@@ -288,7 +288,6 @@ export async function runSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupRe
         for (const project of org.projects) io.write(`  Project: ${project.project}; watches: ${project.watchScopes.length}\n`);
       }
       for (const workspace of config().workspaces) io.write(`Repository: ${workspace.org}/${workspace.project}/${workspace.repo} - ${workspace.path}\n`);
-      io.write('Per-repository phase instructions: missing templates are created under custom-instructions in the context folder at Save. Existing files are preserved; before/after instructions start empty.\n');
       for (const watch of watches()) io.write(`Watch: ${watchLabel(watch)}\n`);
       io.write(`Types: ${JSON.stringify(config().workItemTypes)}\nFiles: ${preview ? preview.writes.map(write => write.path).join('; ') || '(no changes)' : 'correct the draft to preview files'}\n`);
       const choice = await number('1) Save configuration\n2) Context\n3) Organizations\n4) Projects\n5) Repositories\n6) Backlogs/watches\n7) Types\n8) Branch user name\n9) MCP entries (required)\n10) Worktree parent\n0) Cancel setup', 10);
@@ -297,9 +296,8 @@ export async function runSetup(io: SetupIO, paths?: SetupPaths): Promise<SetupRe
       if (!preview) { io.write('Correct the draft before saving.\n'); continue; }
       try {
         const result = saveSetup(preview);
-        io.write(`\nConfiguration saved.\n${result.written.join('\n') || 'No file changes were needed.'}\nADO was not contacted. Use normal ASDF intake/bg-orch; failures will identify configuration or MCP access to check.\n`);
+        io.write(`\nConfiguration saved.\n${result.written.join('\n') || 'No file changes were needed.'}\nADO was not contacted. Continue explicitly selected ASDF work; failures identify configuration or MCP access to check.\n`);
         if (result.written.includes(loaded.paths.mcpFile)) io.write('An already-running Copilot session may need its usual MCP reload to see this local change.\n');
-        io.write('See the README hourly automation section for scheduling.\n');
         return { status: 'saved', paths: result.written };
       } catch (error) {
         if (!(error instanceof AsdfError)) throw error;

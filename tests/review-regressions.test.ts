@@ -5,7 +5,7 @@ import { describe, it } from 'node:test';
 import { guardDecision } from '../scripts/lib/guard.ts';
 import { getItem, newItem, setItemRepo } from '../scripts/lib/items.ts';
 import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
-import { getQueue } from '../scripts/lib/queue.ts';
+import { managedChildReason, getItems } from '../scripts/lib/itemStore.ts';
 import { lockItem } from '../scripts/lib/lock.ts';
 import { findRepoSkills } from '../scripts/lib/repoSkills.ts';
 import { reviewPackage } from '../scripts/lib/sdd.ts';
@@ -102,7 +102,7 @@ describe('ownership and PR lifecycle regressions', () => {
     setItemStage(102, 'new');
     parent(100);
     setItemStage(100, 'new');
-    assert.deepEqual(getQueue().map((item) => item.id), [100]);
+    assert.match(managedChildReason(getItem(102), getItems())!, /tracked parent|belongs/);
     assert.throws(() => newItem({
       org: 'contoso', project: 'Commerce', id: 102, kind: 'task', type: 'Task', title: 'Logging', parentId: 100,
     }), { code: 'ASDF_OWN_TASK' });
@@ -115,7 +115,7 @@ describe('ownership and PR lifecycle regressions', () => {
     setItemStage(100, 'paused', 'not assigned');
     newItem({ org: 'contoso', project: 'Commerce', id: 102, kind: 'task', type: 'Task', title: 'Logging', parentId: 100 });
     setItemStage(102, 'new');
-    assert.deepEqual(getQueue().map((item) => item.id), [102]);
+    assert.equal(managedChildReason(getItem(102), getItems()), null);
   });
 
   it('keeps an existing child PR actionable when the parent is tracked later', () => {
@@ -125,7 +125,7 @@ describe('ownership and PR lifecycle regressions', () => {
     setItemStage(102, 'pr-feedback');
     parent(100);
     setItemStage(100, 'new');
-    assert.deepEqual(getQueue().map((item) => item.id), [102, 100]);
+    assert.equal(managedChildReason(getItem(102), getItems()), null);
   });
 
   it('does not absorb a standalone Task whose design is already under way', () => {
@@ -134,7 +134,7 @@ describe('ownership and PR lifecycle regressions', () => {
     setItem(102, { hld: { roundPostedAt: '2026-10-21T10:00:00Z' } });
     setItemStage(102, 'new');
     parent(100);
-    assert.deepEqual(getQueue().map((item) => item.id), [102]);
+    assert.equal(managedChildReason(getItem(102), getItems()), null);
   });
 });
 

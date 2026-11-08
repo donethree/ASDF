@@ -115,7 +115,7 @@ export type EngineEvent =
   | (EventBinding & { kind: 'workspace-binding'; workspacePath: string; source: FileProof })
   | (EventBinding & { kind: 'checkout-binding'; path: string; reason: string; source: FileProof })
   | (EventBinding & { kind: 'work-relation'; role: 'hld' | 'review' | 'implementation' | 'children' | 'parent'; source: FileProof })
-  | (EventBinding & { kind: 'watch-update'; operation: 'prepare' | 'bind' | 'enter' | 'finish' | 'suspend' | 'stop'; watch: unknown; previous: FileProof | null })
+  | (EventBinding & { kind: 'watch-update'; operation: 'prepare' | 'bind' | 'enter' | 'finish' | 'suspend' | 'stop'; watch: unknown; previous: FileProof | null; source?: FileProof })
   | (EventBinding & { kind: 'worktree-reservation'; path: string })
   | (EventBinding & { kind: 'execution-record'; operation: 'baseline-start' | 'baseline-result' | 'task-result'; source: FileProof })
   | (EventBinding & { kind: 'blocker-result'; source: FileProof })
@@ -216,7 +216,7 @@ export function parseEvent(value: unknown): EngineEvent {
     'design-operation': ['operation', 'source'],
     'checkout-binding': ['path', 'reason', 'source'],
     'work-relation': ['role', 'source'],
-    'watch-update': ['operation', 'watch', 'previous'],
+    'watch-update': ['operation', 'watch', 'previous', 'source'],
     'worktree-reservation': ['path'],
     'execution-record': ['operation', 'source'],
     'blocker-result': ['source'],
@@ -268,6 +268,7 @@ export function parseEvent(value: unknown): EngineEvent {
   } else if (v.kind === 'watch-update') {
     if (!['prepare', 'bind', 'enter', 'finish', 'suspend', 'stop'].includes(v.operation)) invalid('unknown live watch operation');
     if (v.previous !== null) parseProof(v.previous);
+    if (v.source !== undefined) parseProof(v.source);
   } else if (v.kind === 'blocker-result' || v.kind === 'task-effect') parseProof(v.source);
   else if (v.kind === 'execution-record') {
     if (!['baseline-start', 'baseline-result', 'task-result'].includes(v.operation)) invalid('unknown execution record operation');

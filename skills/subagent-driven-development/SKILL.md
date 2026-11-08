@@ -35,8 +35,8 @@ preflight, ownership, approval or dependency blockers.
 
 ## ASDF overlay (read first; it overrides anything below)
 
-Follow [the phase-instructions contract](../using-asdf/phase-instructions.md).
-The default task loop below runs only when no replacement driver is selected.
+Use the current engine ticket's selected worker and instruction/skill bindings.
+The built-in task loop applies only when the engine selected it.
 
 - **Nobody is watching.** Wherever this skill says to stop and ask, or mentions "your human partner", do this instead:
   - post the `blocker` comment on the item (`asdf:ado-work-items`);
@@ -47,7 +47,7 @@ The default task loop below runs only when no replacement driver is selected.
 - **Dependencies.** Pause and ask before adding a dependency the HLD did not list. That's a blocker (the `blocker` template), never a ruling.
 - **Workspace and ledger.** The workspace is the item's `sdd\` folder in the asdf-context, never the repo.
   - Use the CLI: `asdf.ts task-brief`, `asdf.ts review-package`, and `asdf.ts ledger-add -Id <id> -Text "..."`. The ledger is `<item>\sdd\ledger.md`.
-  - A later `bg-orch` pass resumes from the ledger. A task with a `Task <N>: complete` or `Task <N> done` line is finished.
+  - A resumed session preserves the ledger. A task with a `Task <N>: complete` or `Task <N> done` line is finished.
 - **The code checkout** is the item's verified `codeRoot`, set up by `asdf:using-git-worktrees` following the repo's README: a linked worktree, the configured checkout, or an existing branch it adopted. Commit there. Pushing happens only in `asdf:finishing-a-development-branch`.
 - **Preflight is a gate.** On every entry and resume, before dispatching any implementation, run `asdf:using-git-worktrees`: verify the recorded checkout or set one up, and reuse its recorded baseline when checkout and branch are unchanged. Continue on `recorded: true`; a red baseline is known failures listed in `<item>\known-failures.md`, not a blocker. Only failures outside that list block a task: `task-done -KnownFailure "<which known failures>"` records a task whose test log shows nothing else.
 - **Persistent entry.** When `ASDF_WORKER_REQUEST` is present, these task/review
@@ -62,9 +62,8 @@ The default task loop below runs only when no replacement driver is selected.
 - **Session authority.** Refresh current item state and assignment between tasks. No operation lock, owner token or heartbeat is required; resume remaining work in the same session rather than restarting completed tasks.
 - **Rulings are planning decisions.** Besides the ledger line, add a `P<n>` row to `decisions.md` with provenance `ASDF planning decision`. The PR description lists them.
 - **Repo build and test.** Implementers run builds and tests through the repo's own skills when `asdf.ts repo-skills -RepoPath "<codeRoot>" -Kind build` (or `-Kind test`) finds any.
-- **No subagents?** If the `task` tool isn't available in this session and no replacement driver is selected, switch to `asdf:executing-plans`. An unavailable named driver fails explicitly; never substitute the default loop.
+- **No subagents?** For the built-in loop, use `asdf:executing-plans` when the task tool is unavailable. An unavailable explicitly selected harness worker fails explicitly.
 - **The final review is the Review task.** When every plan task is complete:
-  - complete `implementation.after` and its normal checks as in Final Review below;
   - run `asdf.ts stage -Id <id> -Stage self-review`;
   - then run `asdf:requesting-code-review`. It reviews the whole branch (the ASDF reviewer plus the repo's review skills) and then opens the PR.
 
@@ -222,17 +221,11 @@ plan is its argument — record the ruling beside its row, and continue to
 driver selection before dispatch. The review loop remains the net for conflicts
 that only emerge from implementation.
 
-### Implementation boundary and driver selection
+### Current worker and durable progress
 
-After checkout/baseline, approved scope/dependencies and the plan preflight
-above pass, read/apply `implementation.before` before any default task dispatch.
-Consult its ledger checkpoint first, including a recorded replacement selection
-on resume. If it selects a named agent, follow the shared **exclusive
-implementation driver** contract: verify availability, dispatch once with the
-approved plan/spec, current task ledger and refreshed execution packet, and
-require the same completion/test/review evidence. Await/reconcile it, then go
-directly to Final Review below. Do not enter The Task Loop for that driver's
-work. Without a selection, continue the existing default task/review loop.
+After checkout/baseline and plan preflight, use the current engine ticket's
+selected worker. Resume actual durable task evidence and reconcile unfinished
+dispatch before another worker. Retained packets and hook ledger text are inert.
 
 ## Model Selection
 
@@ -499,12 +492,8 @@ parked-with-ruling at the cap.
 
 ASDF has no separate whole-branch review here. When the last plan task's review passes:
 
-1. Re-read/apply `implementation.after` on the completed task artifacts,
-   tests/reviews and commit range. Incorporate feedback with normal TDD,
-   verification and scoped task review; a selected driver's report does not
-   waive these checks. Checkpoint completion without rerunning completed tasks.
-2. Run `asdf.ts stage -Id <id> -Stage self-review`.
-3. Run `asdf:requesting-code-review`. It builds the whole-branch review package and dispatches the ASDF reviewer and every review skill the repo provides, then the fixes and scoped re-reviews. When that's done, it runs `asdf:finishing-a-development-branch` to open the PR.
+1. Verify actual task/test/review and current commit evidence without replaying completed tasks.
+2. Report through the current engine response route; use its next selected review stage.
 
 ## Finish
 

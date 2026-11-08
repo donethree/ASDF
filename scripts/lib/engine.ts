@@ -55,7 +55,7 @@ function legacyPlan(work: WorkContext, override?: Record<string, any>): EnginePl
   if (work.delivery.mode === 'local') ids = ids.filter(id => !['pr-review', 'merge'].includes(id));
   const completedTasks: number[] = [];
   const ledger = readBytes(workArtifactPath(work, 'sdd', 'ledger.md')) ?? '';
-  for (const match of ledger.matchAll(/Task (\d+): complete \(commits [0-9a-f]+\.\.[0-9a-f]+, tests: .+ → (?:pass|known baseline failure: .+)\)/g)) completedTasks.push(Number(match[1]));
+  for (const match of ledger.matchAll(/^(?:- \d{4}-\d\d-\d\dT\S+ )?Task (\d+): complete \(commits [0-9a-f]+\.\.[0-9a-f]+, tests: .+ → (?:pass|known baseline failure: .+)\)\r?$/gm)) completedTasks.push(Number(match[1]));
   const stages = ids.map((id, index): CompiledStage => {
     const path = join(ROOT, 'workflows', 'stages', `${id}.json`), definition = parseStageDefinition(readDefinition(path));
     const provenance = { kind: 'builtin' as const, source: 'legacy-remaining-route', path, hash: hashContent(readFileSync(path, 'utf8')) };

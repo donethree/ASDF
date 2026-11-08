@@ -8,7 +8,6 @@ import { getItem } from './itemStore.ts';
 import { fail, git, readJson, same } from './util.ts';
 import { resolveWorkspace } from './workspaces.ts';
 import { artifactPath, inside, physical, stat } from './artifacts.ts';
-import { readCustomInstructions, type RepositoryInstructions } from './customInstructions.ts';
 import { contextPath } from './settings.ts';
 import { branchPrefix } from './settings.ts';
 import { refreshWork, resolveWork, workArtifactPath, workCheckouts, type WorkContext, type WorkDelivery, type WorkRef, type WorkRepository } from './work.ts';
@@ -33,7 +32,6 @@ export interface ExecutionContext {
   head: string;
   checkoutMode: 'worktree' | 'source';
   instructions: InstructionFiles;
-  customInstructions: RepositoryInstructions;
 }
 
 export interface WorkExecutionContext {
@@ -160,11 +158,10 @@ export function workCheckoutUser(work: WorkContext, codeRoot: string): string | 
 }
 
 export function executionContext(id: number, owner = '', requestedRepoPath?: string): ExecutionContext {
-  const packet = executionPacket(id, owner, requestedRepoPath);
-  return { ...packet, customInstructions: readCustomInstructions(contextPath(), getItem(id).repo) };
+  return executionPacket(id, owner, requestedRepoPath);
 }
 
-function executionPacket(id: number, owner = '', requestedRepoPath?: string): Omit<ExecutionContext, 'customInstructions'> {
+function executionPacket(id: number, owner = '', requestedRepoPath?: string): ExecutionContext {
   const { state, repo, artifactRoot, workspaceReadRoot } = workspaceContext(id, owner);
   if (typeof repo.worktreePath !== 'string' || !isAbsolute(repo.worktreePath)) {
     fail('ASDF_EXECUTION_CONTEXT', `item ${id} needs an absolute recorded code checkout`);

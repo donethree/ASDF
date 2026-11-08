@@ -5,12 +5,11 @@ import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.
 import { getSessionStatus, refreshSessionStatus } from '../scripts/lib/sessionStatus.ts';
 import { sessionPath } from '../scripts/lib/sessions.ts';
 import { artifactPath } from '../scripts/lib/artifacts.ts';
-import { runWorker } from '../scripts/lib/worker.ts';
-import { writeWorkerClaim } from '../scripts/lib/workerLease.ts';
+import { fixtureClaim as writeWorkerClaim } from './session-fixtures.ts';
 import { unlockItem } from '../scripts/lib/lock.ts';
 import { runCli, providerSnapshotFixture } from './helpers.ts';
 import { invokeSignals } from '../scripts/lib/signals.ts';
-import { fakeExecutable, sessionFixture } from './session-fixtures.ts';
+import { sessionFixture } from './session-fixtures.ts';
 
 describe('session observation', () => {
   let fixture: ReturnType<typeof sessionFixture>;
@@ -99,16 +98,12 @@ describe('session observation', () => {
     assert.equal(runCli('item', '-Id', '42').json.stage, 'paused');
   });
 
-  it('keeps a good transcript when a later export is absent', async () => {
-    unlockItem(42, fixture.request.owner);
-    assert.equal((await runWorker({ id: 42, passId: 'a' }, fakeExecutable('worker'))).status, 'completed');
+  it('keeps a good historical transcript through later current-state observations', () => {
+    writeFileSync(sessionPath(42, 'transcript.md'), '# Historical completed export\n');
     const before = readFileSync(sessionPath(42, 'transcript.md'), 'utf8');
     const answeredAt = new Date(Date.now() + 1000).toISOString();
     invokeSignals(42, providerSnapshotFixture(42, { hld: { comments: [{ id: 201, text: 'Keep it compatible', author: 'User', createdAt: answeredAt }] } }, answeredAt));
-    const next = await runWorker({ id: 42, passId: 'b' }, fakeExecutable('worker-no-export'));
-    assert.equal(next.status, 'completed');
-    assert.equal(next.observationError?.code, 'ASDF_SESSION_EXPORT_FAILED');
     assert.equal(readFileSync(sessionPath(42, 'transcript.md'), 'utf8'), before);
-    assert.equal(getSessionStatus(42).stage, 'awaiting-approval');
+    assert.equal(getSessionStatus(42).transcriptPath, sessionPath(42, 'transcript.md'));
   });
 });

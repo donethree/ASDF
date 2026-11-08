@@ -1,7 +1,8 @@
 // Compatibility for older skill invocations. Session work no longer acquires operation locks.
 import { getItem } from './itemStore.ts';
-import { now, stamp, type Json } from './util.ts';
-import { readWorkerClaim, withItemGuard, writeWorkerClaim } from './workerLease.ts';
+import { now, type Json } from './util.ts';
+import { readWorkerClaim } from './workerLease.ts';
+import { withItemGuard } from './itemGuard.ts';
 import { isLiveReserved, readLiveWatch, validateLiveKey, type LiveKey } from './liveWatch.ts';
 
 export function lockItem(id: number, owner = '', _at?: string | Date, liveKey?: LiveKey): Json {
@@ -13,8 +14,6 @@ export function lockItem(id: number, owner = '', _at?: string | Date, liveKey?: 
 export function heartbeat(id: number, owner = '', at?: string | Date): true {
   return withItemGuard(id, () => {
     getItem(id);
-    const claim = readWorkerClaim(id);
-    if (claim?.owner === owner) writeWorkerClaim(id, { ...claim, heartbeatAt: stamp(now(at)) });
     return true;
   });
 }

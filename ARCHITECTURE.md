@@ -16,7 +16,7 @@ A step that needs judgment, or talks to ADO, belongs in a skill. A step with one
 
 ```mermaid
 flowchart LR
-    who["You, or the hourly automation<br>(Copilot CLI or app)"]
+    who["You and your originating session<br>(Copilot CLI or app)"]
     start["sessionStart hook"]
     guard["preToolUse hook<br>(the guard)"]
     skills["Skills"]
@@ -169,7 +169,8 @@ verifies its recorded organization/project/repository through the legacy owner.
 optional genuine `legacyId`, CLI entry, repository identity, delivery, source/
 code/artifact roots, branch, HEAD, checkout mode and normal repository instruction
 files. It has no numeric `itemId`, ADO work-item identity or retired
-`customInstructions`. Legacy numeric packets remain unchanged in this task.
+`customInstructions`. Numeric packets likewise no longer emit or consume that
+retired field; normal repository instruction paths remain.
 `workCodePath(work, path)` shares the existing code-path interpreter; local
 product paths always require a current baseline. Both forms of `requireBaseline`
 use the same branch/root/ancestor/exit-result check. Local baselines also bind
@@ -201,14 +202,30 @@ worker/controller integration or setup menus are implemented by these foundation
 manual conversation through design and PR waits using the host's recurring
 prompt capability (five minutes initially, increasing by five to a sixty-minute
 cap while waiting). Actionable activity resets the delay. It does not launch a CLI worker or contain
-its own ADO client. [`work-item`](skills/work-item/SKILL.md) remains the shared
-stage table, with explicit live, unattended inline and persistent origins.
+its own ADO client. [`work-item`](skills/work-item/SKILL.md) continues one explicit
+work key using the engine's current selected worker, never a portfolio router.
 
 | Module | Role |
 |---|---|
 | [approval.ts](scripts/lib/approval.ts) | Design target identity and pending-feedback guards shared by all modes. |
 | [liveWatch.ts](scripts/lib/liveWatch.ts) | Validated item-local live-watch intervals and reservation eligibility through the next delay plus ten minutes. |
 | [liveContinuation.ts](scripts/lib/liveContinuation.ts) | Generation-checked session lifecycle, interaction receipts, publication and sequential child selection. |
+| [localPRWatch.ts](scripts/lib/localPRWatch.ts) | Genuine local-keyed ADO PR watch, source/current-generation validation and bounded host read/schedule actions. |
+| [watchCadence.ts](scripts/lib/watchCadence.ts) | Shared numeric/local backoff, reset, generation and reconciliation admission. |
+
+Local watch storage is exactly `local\<uuid>\session\live-watch.local.json`,
+schemaVersion 2, with workKey/rootWorkKey, threadId, watchId/generation/status,
+scheduleId, interval/freshness and an actual ADO delivery PR target. The same
+`watch-update` admission/reducer/journal owns it; numeric IDs are not widened.
+Local design waits use chat, not empty remote polling.
+`localPRWatchActions` returns typed bounded host reads; explicit complete
+inventory through `reconcileLocalPRSchedules` may request schedule adoption/
+registration or same-watch older-generation cancellation. Missing scheduling
+or incomplete inventory stays manual-only. `reconcileLiveSchedules` delegates
+numeric work to the same pure schedule reconciliation owner.
+Resumed local PR identity/source/generation is checked by
+`validateLocalPRResume`; `mergeAuthorized:false` preserves actual engine
+votes/policy/evidence admission. No engine ADO/scheduler call or daemon exists.
 
 `live-prepare`, `live-bind`, `live-enter`, `live-finish`, `live-suspend`,
 `live-stop` and read-only `live-info` expose the watch lifecycle. `live-interaction`
@@ -221,7 +238,7 @@ feedback was incorporated or forwarded. `design-role` records the currently
 observed owned/shared design driver without discarding ownership history.
 `design-request-check` preflights publication before external effects, and
 `design-request` rechecks and publishes a newer approval cutoff. Neither
-publication nor background approval may discard unconsumed feedback.
+publication nor approval may discard unconsumed feedback.
 Host schedule creation/
 cancellation and ADO calls stay in the skill. No local file claims a timer
 exists without a successful host bind.
@@ -237,9 +254,8 @@ generation when the timer needs replacement. The host
 binds its actual replacement schedule before ending that turn. At the cap,
 an existing timer is reused; `-ScheduleMissing true` restores a lost timer
 without resetting or advancing the persisted delay.
-Stale generations cannot reenter. Worker claims remain intact for runner
-finalization; background dispatch defers active workers and unexpired live
-reservations. Session mutations do not acquire locks. Pending feedback remains durable across resume, while
+Stale generations cannot reenter. Historical worker claims remain inspectable
+until explicit terminal reconciliation. Session mutations do not acquire locks. Pending feedback remains durable across resume, while
 nonowning shared-design waiters do not gain publication rights.
 
 ### Automation decision log
@@ -272,11 +288,9 @@ dedicated entries block Save instead of being overwritten or unrestricted.
 Only final Save persists edits, retaining concurrency and rollback checks.
 Setup makes no ADO calls and cannot establish authentication or availability.
 
-The same save transaction creates missing per-repository instruction templates
-under `custom-instructions\org-<org>\project-<project>\repo-<repo>\instructions.json`.
-It snapshots each destination and never replaces an existing instruction file.
-No directory/file is created during preview; template writes participate in the
-normal conflict detection and conditional rollback.
+Setup neither creates nor reads/validates retired phase-instruction templates.
+Existing bytes and historical hook ledger entries remain inert. Selected
+harness stage bindings are the sole customization owner.
 
 | Module | Responsibility |
 |---|---|
@@ -284,7 +298,6 @@ normal conflict detection and conditional rollback.
 | [setupInputs.ts](scripts/lib/setupInputs.ts) | Local URL/identity parsing and existing checkout validation. |
 | [localState.ts](scripts/lib/localState.ts) | Shared atomic file primitives and owner-marked short directory guards. |
 | [setupState.ts](scripts/lib/setupState.ts) | Draft/snapshots, approved local MCP edits, configuration validation and conditional rollback. |
-| [customInstructions.ts](scripts/lib/customInstructions.ts) | Qualified instruction paths, empty before/after phase templates, strict schema validation and read-only runtime loading. |
 | [setupPrompt.ts](scripts/lib/setupPrompt.ts) | Line-oriented terminal IO, cancellation and concrete input examples. |
 | [setup.ts](scripts/lib/setup.ts) | Add/Edit/Remove collection loops, Add-another prompts and final review/save. |
 | [discovery.ts](scripts/lib/discovery.ts) | Escaped scoped discovery queries, independent assignment queries and paging validation. |
@@ -310,58 +323,60 @@ against conflicting configuration writes. Existing JSON CLI setters remain
 available for programmatic callers.
 Org configuration and worker requests accept an absent `mcpServer` while still
 validating any supplied hint. Old requests/configs retain their values without
-forcing local entry creation. The Node runner does not check host MCP access;
-each worker skill discovers its own tools when needed. Skills verify relevant
+forcing local entry creation. The controller discovers actual host MCP access
+when needed. Skills verify relevant
 reads before writes, try existing alternative candidates on read/access failure,
 and reconcile uncertain write outcomes rather than replaying them on another
 server. Actual inaccessible operations report their target/capability/error.
 
 `discovery-sources` enumerates explicit watches; `discovery-query` verifies the
 source snapshot/index and generates its escaped query. These legacy helpers
-are not used by `bg-orch`; watch settings never enroll background work.
+perform no allocation; watch settings never enroll background work.
 `assignment-query`
 checks tracked IDs independently of discovery filters. `query-page` validates
 ascending ID pages and returns a continuation cursor; these helpers perform
 no network calls. Skills execute the returned queries through ADO MCP.
 
-### Persistent CLI workers
+### Session selection and retained worker history
 
-`bg-orch sessions` uses [asdf-worker.ts](scripts/asdf-worker.ts), an asynchronous
-Node entry point separate from the synchronous ASDF CLI. Bare bg-orch keeps
-inline execution. Both modes share [work-item](skills/work-item/SKILL.md) for
-single-item stage routing, rather than duplicating ADO decisions in Node.
+The `bg-orch` skill, `do-next`, queue allocation, runner entry and headless
+client transport are retired. No compatibility alias or replacement loop exists.
+Owners stop old schedules on their owning host/old runtime; this runtime never
+kills processes, cancels unrelated schedules or deletes retained user history.
 
 | Module | Responsibility |
 |---|---|
 | [artifacts.ts](scripts/lib/artifacts.ts) | Item-local physical path containment, atomic sidecar writes and record primitives. |
 | [recordVersion.ts](scripts/lib/recordVersion.ts) | Numeric version-1/2 validation and version-preserving write selection; record-specific identity/schema checks remain with their readers. |
-| [workerLease.ts](scripts/lib/workerLease.ts) | Short serialized operation guard and unfinished-worker ownership claim. |
-| [sessions.ts](scripts/lib/sessions.ts) | Typed binding/run/request records, acknowledgement and explicit recovery. |
-| [copilotProcess.ts](scripts/lib/copilotProcess.ts) | Shell-free installed CLI resolution, create/resume arguments and streaming JSONL capture. |
-| [worker.ts](scripts/lib/worker.ts) | Per-item runner lifecycle, timer renewal, exact session identity and completion validation. |
+| [itemGuard.ts](scripts/lib/itemGuard.ts) | Extracted short filesystem serialization, not session authority. |
+| [workerLease.ts](scripts/lib/workerLease.ts) | Historical typed claim reader and observation, no allocator/writer. |
+| [sessions.ts](scripts/lib/sessions.ts) | Historical binding/request/run/result/error readers and terminal-only reconciliation. |
+| [copilotProcess.ts](scripts/lib/copilotProcess.ts) | Safe shell-free installed executable resolution only. |
 | [sessionStatus.ts](scripts/lib/sessionStatus.ts) | Read-only current status, ADO wait targets and transcript promotion. |
+| [sessionResume.ts](scripts/lib/sessionResume.ts) | Pure rich catalog, exact fresh selection and truthful terminal/native-action/fallback handoff. |
 
-`queue-report` exposes healthy candidates and ownership diagnostics.
-`worker-request` validates the current dispatch; `worker-complete` records a
-typed acknowledgement; `worker-fail` reports infrastructure failure without
-changing the business stage. `session-info` is read-only. `session-recover`
-requires an explicit stopped-run identity and reason to retry or replace
-history. Unknown/interrupted lifetime additionally requires the operator's
-`-ProcessesStopped true` acknowledgement after inspecting descendants, plus
-same-host/dead-PID checks. Automation cannot provide this acknowledgement.
+`session-catalog` exposes version-2 ADO/local association rows and deduplicated
+native targets, including explicit unreadable/unsupported-record diagnostics.
+`session-prepare` takes `-Selection` and validates its opaque token freshly. Bare `sessions`
+preserves legacy numeric JSON. Ordinary loading does not preview unused rules.
+Confirmed native binding.sessionId differs from an ASDF-generated threadId.
+Version-2 `session\host.json` accepts observed sessionStart or environment
+provenance only; actual readable local native event history is still required.
 
-Sidecars live in `<item>\session\`, outside the code worktree. Copilot owns its
-native session storage. ASDF reserves the UUID before creation and resumes by
-exact ID, never by name/most-recent. The Node runner atomically reserves and
-finalizes its run; stage skills need no operation owner. A normal CLI exit without a
-matching acknowledgement is incomplete. Uncertain termination keeps the
-claim and prevents duplicate worker launches, without blocking session mutations.
+`node asdf.js --sessions` maps a terminal choice to the exact stable token and
+launches full native `--resume` with inherited stdio, without shell evaluation
+or a headless prompt. Cancel writes/launches nothing. Results distinguish
+`command-only`, `launched`, `switched` and `failed`; no programmatic app switch
+API is assumed. A caller-supplied supported native action must confirm the
+exact chosen ID. Active/uncertain old same-conversation attachment prevents
+automatic launch, not manual work elsewhere.
 
-The stable artifact cwd survives worktree removal. Code workers still use the
-verified execution packet and explicit worktree cwd. Transcripts/status are
-for observation; no human takeover or guaranteed native desktop registration
-is provided. Infrastructure and observation failures remain distinct from
-ADO business blockers, and existing approval/merge rules are unchanged.
+`session-info` remains read-only. `session-recover` permits terminal-only
+reconciliation, not allocation/replacement. Unknown/interrupted lifetime needs
+explicit descendant-stop confirmation, same-host/dead-PID checks and a reason.
+Old results are historical, not required to equal today's lifecycle stage.
+Original record versions/extensions survive terminal reconciliation. Keep
+authoring-work engine journals and immutable adopted-rule sources.
 
 ### Entry points
 
@@ -370,7 +385,7 @@ ADO business blockers, and existing approval/merge rules are unchanged.
 | `node asdf.js --init` in a terminal | [Manual wizard](scripts/lib/setup.ts) | Local-only context/config/MCP preparation with examples and repeated individual entries. |
 | "work on PBI 12345" | [`intake`](skills/intake/SKILL.md) | Gets the work item, creates its folder, and routes it. A PBI or User Story gets a size check first, and a large one can become a Feature. |
 | "work on Feature 4120" | [`intake`](skills/intake/SKILL.md), then [`feature-breakdown`](skills/feature-breakdown/SKILL.md) | Breaks the Feature into PBIs, each with its own HLD and PR. |
-| `/asdf:bg-orch`, by hand or from an hourly automation | [`bg-orch`](skills/bg-orch/SKILL.md) | One pass over every tracked item. |
+| `/asdf:sessions` or `node asdf.js --sessions` | [`sessions`](skills/sessions/SKILL.md) | Select an exact recorded native target, or report truthful unsupported-host fallback. |
 | "let's go through the open questions for 12345" | [`brainstorming`](skills/brainstorming/SKILL.md) | Answers a question round in a live session. |
 
 Every session also gets [`using-asdf`](skills/using-asdf/SKILL.md) from the sessionStart hook: the rules, and which skill to use when.
@@ -386,8 +401,8 @@ Every session also gets [`using-asdf`](skills/using-asdf/SKILL.md) from the sess
 
 Every tracked work item has a folder in the asdf-context, and its `state.json` holds exactly one stage. Stages change in two ways:
 
-- **Signals.** `bg-orch` reads ADO (work item states, HLD-task comments, PR state), writes what it read to a signals file, and runs `asdf.ts signals`. Fixed rules turn that into a stage change. This is how people's actions reach ASDF: moving a PBI to In Progress, answering, approving, reviewing.
-- **Skills.** A skill runs `asdf.ts stage` when it finishes its step.
+- **Signals.** The selected work's controller captures actual ADO observations and submits `signals`; the shared typed owner admits their identities and pure transition rules.
+- **Skills.** Actual source-bound stage results enter the engine's shared transition owner, never a generic authority patch.
 
 The main path:
 
@@ -462,12 +477,13 @@ stateDiagram-v2
 ```
 
 - **The design task** of a Feature is its Breakdown task, kept in the same fields as an HLD task (`ado.hldId`, `hld.*`), so the round and approval rules apply unchanged.
-- **The PBIs** are recorded in `ado.pbis`, each with the PBIs it waits for. A PBI that waits for another stays Proposed until a person starts it; `signals` reports it as `ready` once what it waits for is Completed, and `bg-orch` lists it in its summary.
+- **The PBIs** are recorded in `ado.pbis`, each with the PBIs it waits for. A PBI that waits for another stays Proposed until a person starts it; `signals` reports it as `ready` once what it waits for is Completed.
 - **A large PBI** can become a Feature before its design starts: `intake` asks in a session, and `brainstorming` asks in the first round. On a yes, the PBI is parked at `tracked` (Proposed in ADO) until the breakdown is approved, and its `size` is `phase`.
 
 ### Who handles each stage
 
-`bg-orch` works the stages that have a queue priority, lowest number first (`STAGE_PRIORITY` in [`items.ts`](scripts/lib/items.ts)). The other stages wait for a person or for ADO, and only the signal rules move them on.
+The engine chooses the next stage for one explicit work reference. The numeric
+priority column below is historical classification, never an allocation order.
 
 | Stage | Waiting for | Priority | Handled by | Usually moves to |
 |---|---|---|---|---|
@@ -515,46 +531,15 @@ stateDiagram-v2
 
 A *human comment* is one whose plain text doesn't start with `[ASDF]`. Plain text means HTML stripped, `@mention` anchors and Markdown `@<id>` mentions removed, entities decoded, and Markdown escapes and emphasis (`*`, `_`, `~`, backticks) dropped. `invokeSignals` applies the result without operation-owner checks. For a Feature at `awaiting-pbis`, it also returns `ready` from `readyPbis`: the PBIs still Proposed whose every prerequisite is Completed.
 
-Flags that `bg-orch` writes by hand (`assignedToMe`, `lastCommentIsAsdf`, `mergeConflicts`, `approved`) are read leniently: booleans, `1` and `0`, and the text `true` and `false` in any case.
+Historical normalized signal flags are recognized by the pure compatibility
+rules; current admission still requires actual source-bound provider evidence.
 
-### A bg-orch pass
+### Retired feature boundary
 
-```mermaid
-flowchart TD
-    check["settings, config, items,<br>an owner id for this pass"] --> roots{"any tracked roots?"}
-    roots -->|no| summary["summary"]
-    roots -->|yes| orgs{"each scoped org: discovered MCP reads<br>and WIQL usable?"}
-    orgs -->|no| skip["skip the org, and report it"]
-    orgs -->|yes| sync["Tracked roots and verified descendants<br>bounded assignment, item.md, signals"]
-    sync --> queue["asdf.ts queue"]
-    queue --> next{"an item not yet handled<br>at its current stage?"}
-    next -->|yes| work["refresh current state,<br>run the stage's skill"]
-    work --> queue
-    next -->|no| summary
-```
-
-1. **Check.** `asdf.ts settings`, `config` and `items`. Local records are
-   intake roots (existing records are grandfathered); an empty inventory stops
-   before MCP/ADO discovery. Create one owner for every lock this pass takes.
-2. **Reach each org.** Discover work-item/WIQL tools in the running host; use saved
-   hints only as preferences and verify target identity through required reads.
-   Skip/report only when no candidate can perform the operation. Its items stay untouched.
-3. **Sync.**
-   - Follow verified downward hierarchy child relations from tracked roots.
-     New unrelated assignments require intake; no project/team watch queries,
-     ancestor enrollment or sibling scans. Recheck each child's current parent,
-     type and ownership before tracking. Other owners' containers are read-only.
-   - Separate paginated queries for tracked IDs determine assignment without team/area/type/tag/completed filters, including projects without watches. An incomplete/failed batch is unknown and its items receive no signals or work that pass.
-   - Classify Features and PBIs before Tasks. New ids get `item-new`, which refuses design tasks and unstarted children governed by a tracked, nonpaused, unfinished PBI in the same org. Existing standalone work retains its workflow/PR; the parent must not plan overlapping work. Numeric ids that another org already tracks still report a collision.
-   - Refresh each item's current state before writing its snapshot or signals file.
-   - Apply fresh `signals` without an operation owner token.
-4. **Work the queue.** Exclude items whose necessary reads failed. Inline mode invokes the shared item router; sessions mode invokes the Node worker. A pass handles an item at most once per stage. Business failures use the blocker flow; infrastructure failures are reported without changing business state. Invalid worker requests stop that worker.
-5. **Summarize** what moved, what's blocked, what's waiting on people, and which orgs were skipped.
-
-Live sessions and their scheduled checks continue without operation locks or
-owner tokens. `queue` skips active worker claims, unexpired live waits and
-managed-child items; legacy `.lock` files are ignored. Short atomic guards
-still serialize file writes and persistent worker reservation.
+No portfolio pass, queue or new persistent-worker allocator is exposed.
+Historical allocation/phase records are retained, not replayed or migrated.
+The engine selects one work's stage; Task 9's host controller performs bounded
+actions and reports their real results.
 
 ### Work items and comments in ADO
 
@@ -627,7 +612,6 @@ A skill is invoked as `asdf:<name>`, where `<name>` is its folder. Its frontmatt
 |---|---|---|
 | [`using-asdf`](skills/using-asdf/SKILL.md) | The bootstrap: ASDF's rules, and which skill to use when. Injected into every session. | Adapted (from `using-superpowers`) |
 | [`intake`](skills/intake/SKILL.md) | The entry point for session work: finds the work item, creates its folder, routes it. Owns Task routing: small, or complex with or without a parent. | ASDF |
-| [`bg-orch`](skills/bg-orch/SKILL.md) | One unattended pass: sync, signals, then the queue, most-finished work first. Never asks. | ASDF |
 | [`sessions`](skills/sessions/SKILL.md) | Read-only table of recorded sessions, Feature/PBI associations, stages and current work/status. | ASDF |
 | [`ado-work-items`](skills/ado-work-items/SKILL.md) | Every ADO convention: MCP tools, the WIQL, states by category, task titles and tags, comments, the signals recipe. [`templates.md`](skills/ado-work-items/templates.md) holds every comment. | ASDF |
 | [`brainstorming`](skills/brainstorming/SKILL.md) | The HLD. Does the deep dive into the code, drafts the HLD, asks question rounds, records decisions with provenance, runs the [builder check](skills/brainstorming/builder-check-prompt.md) and the [code check](skills/brainstorming/code-check-prompt.md), and requests approval. | Adapted |
@@ -708,7 +692,6 @@ creates local identity only. `local-config` reads the independent config and
 | `item-set` | `setItem` | `-Id -File`: journaled display-only `title` update; all other fields, containers, dotted keys and non-string values fail. |
 | `item-repo` | `setItemRepo` | `-Id -Name [-Org -Project]`: records the workspace, matched by repo name then folder name within optional identity qualifiers. Ambiguity fails explicitly. |
 | `memory-path` | `memoryPath` | `-Org -Project -Repo`: returns the qualified, filesystem-safe memory index path; creates no files. |
-| `phase-instructions` | `phaseInstructions` / `repositoryPhaseInstructions` | `-Phase` and either `-Id` or `-Org -Project -Repo`: reads current before/after instructions by recorded item repo or a qualified configured workspace. Missing legacy files return `exists: false` and empty hooks; invalid files fail explicitly. Executes no instruction and creates no files. |
 | `source-fallback` | `sourceFallback` | `-Id -BaseRef -Reason`: switches the clean configured checkout to the item branch: an existing branch is adopted with its commits; a new one starts at the fetched remote base (`refs/remotes/<BaseRef>`, any branch). Preserves the previous branch/HEAD and any clean detached worktree. Rejects uncommitted changes, Git operations in progress and competing reservations; never resets or stashes. |
 | `checkout-record` | `recordCheckout` | `-Id -Path -Reason`: records a checkout made by the repo's README procedure, or an existing branch to adopt. Requires the item's repository origin, a branch under `user/<userName>/` and no other unfinished item in that checkout. Switches, resets and moves nothing. |
 | `baseline` | `runBaseline` | `-Id -BuildCommand [-TestCommand]`: runs the repo build then baseline tests in verified codeRoot, retaining baseline.json/log in artifactRoot. A failing build skips tests. Always exits 0 once recorded; `passed: false` means known failures, not a blocker. |
@@ -716,7 +699,6 @@ creates local identity only. `local-config` reads the independent config and
 | `code-path` | `codePath` | `-Id -Path`: resolves an edit target against the verified code root and returns an absolute path plus applicable directory-instruction files. Rejects escapes, metadata and nested repos. Scoped instruction files remain candidates whose scope must be evaluated by the worker. |
 | `stage` | `setItemStage` | `-Id -Stage [-Reason] [-WorkItemId]`: moves the item and records when and why. `blocked` needs `-Reason`, and records the blocker. |
 | `signals` | `invokeSignals` | `-Id -File`: applies fresh signal rules without operation-owner checks. A waiting Feature also returns `ready`. |
-| `queue` | `getQueue` | The items `bg-orch` can work on now, in order. |
 | `sessions` | `getSessions` | Read-only local session/work-item associations with Feature, PBI, stage and work/status; no ADO access or resumption. |
 | `lock` | `lockItem` | `-Id [-Owner]`: compatibility response with `acquired: true, locking: "disabled"`; creates no operation lock. |
 | `heartbeat` | `heartbeat` | `-Id [-Owner]`: requires no operation lock; a matching persistent run updates its observation heartbeat. |
@@ -742,8 +724,6 @@ creates local identity only. `local-config` reads the independent config and
 | [`itemStore.ts`](scripts/lib/itemStore.ts) | Acyclic numeric item lookup, initial creation, slugs, stage constants, and managed-child recognition. No update/reducer API. |
 | [`lock.ts`](scripts/lib/lock.ts) | Legacy command compatibility, worker observation heartbeats and background dispatch reservation checks. No operation lock authorization. |
 | [`execution.ts`](scripts/lib/execution.ts) | Validated per-item execution context, instruction inventory, code-path containment and artifact-path containment. Uses native canonical paths for Windows short-name/junction identity. |
-| [`customInstructions.ts`](scripts/lib/customInstructions.ts) | All 13 named workflow phases and schema-version-1 hooks. Normalizes omitted hooks to empty strings, rejects unknown phases/hooks and unsafe linked paths. Uses full repository identity, not work-item project. |
-| [`queue.ts`](scripts/lib/queue.ts) | The work queue: dispatchable items in stages with a priority, ordered by priority, then time in the stage. |
 | [`signals.ts`](scripts/lib/signals.ts) | Source-bound provider observation adapter; original command result shape comes from admitted normalized signals. |
 | [`signalRules.ts`](scripts/lib/signalRules.ts) | The single pure legacy transition/approval/comment/assignment/PR/child recognizer, re-exported by signals for compatibility. |
 | [`repoSkills.ts`](scripts/lib/repoSkills.ts) | Finds a repo's review, build and test skills (under `.github/skills`, `.agents/skills` and `.claude/skills`) and agents (under `.github/agents`). |
@@ -812,7 +792,7 @@ Conventions:
 |---|---|
 | `settings.json`, `asdf.config.json` | Manual guided setup with confirmed local save; programmatic `settings-set` and `config-set` remain compatible |
 | `state.json` | the CLI only; legacy `.lock` files are ignored |
-| `item.md` | `intake` and `bg-orch` |
+| `item.md` | Explicitly selected intake/stage work |
 | `execution-context.json` | The controller saves `execution-context` output after worktree setup and refreshes it before dispatch/resume. Workers revalidate; it is not a host permission grant. |
 | `baseline.json`, `baseline.log` | `baseline` records the actual build/test commands, codeRoot, branch, HEAD, exit code and result. It is reused across sessions while checkout and branch are unchanged and HEAD descends from it. A red result means known failures, summarized by the controller in `known-failures.md`; only other failures block tasks and the PR. |
 | `deep-dive.md` | `brainstorming`, or `feature-breakdown` for a Feature. `writing-plans` and `requesting-code-review` read it. |
@@ -1025,7 +1005,7 @@ npm test
 | [`workspaces.test.ts`](tests/workspaces.test.ts) | Reading Azure DevOps remote URLs, resolving workspaces, and recording an item's workspace |
 | [`items.test.ts`](tests/items.test.ts) | Slugs, item folders, id lookup, stages, blocker bookkeeping, patches, refusing ASDF's own tasks |
 | [`lock.test.ts`](tests/lock.test.ts) | Ownerless legacy command compatibility and ignored legacy lock files |
-| [`queue.test.ts`](tests/queue.test.ts) | Queue order, waiting/blocked stages and ignored legacy operation locks |
+| [`retirement.test.ts`](tests/retirement.test.ts) | Retired public commands, old packets/templates and hook-ledger inertness |
 | [`signals.test.ts`](tests/signals.test.ts) | Comment parsing, approval text, every transition rule (one table row each), and ownerless signals |
 | [`repo-skills.test.ts`](tests/repo-skills.test.ts) | Finding a repo's review, build and test skills and agents |
 | [`sdd.test.ts`](tests/sdd.test.ts) | Task briefs (including code fences), review packages, and the test log and ledger line `task-done` writes |
@@ -1044,7 +1024,7 @@ npm test
 
 | To change | Edit | Also update |
 |---|---|---|
-| A stage or a transition | `items.ts` (stages, priorities) and `signals.ts` (rules) | The signals, items and queue tests; the stage tables in `bg-orch` and in this document |
+| A stage or a transition | Engine admission/reducer and shared signal rules | Engine, signals and items tests; current stage definitions |
 | A CLI command | The library function, and its entry in the command table in `cli.ts` | `cli.test.ts`; the command table above (a test checks it) |
 | A guard rule | `scripts/lib/guard.ts`, plus the matcher in `hooks.json` for a new tool | `guard.test.ts`; the guard section of the README |
 | An ADO comment | `skills/ado-work-items/templates.md` | The skill that posts it |

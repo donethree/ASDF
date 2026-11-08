@@ -5,7 +5,7 @@ import { adapterEvent, captureAdapterSource } from './engineAdapters.ts';
 import { physical, stat } from './localState.ts';
 import { branchPrefix, withSettingsGuard } from './settings.ts';
 import { AsdfError, fail, git, now, same, stamp } from './util.ts';
-import { withItemGuard } from './workerLease.ts';
+import { withItemGuard } from './itemGuard.ts';
 import { resolveWorkspace } from './workspaces.ts';
 import { internalWorkStore, refreshWork, resolveWork, withLocalWorkGuard, type WorkContext } from './work.ts';
 
