@@ -171,7 +171,9 @@ it('repair B native create starts exact effect, retains ID immediately and compl
   assert.equal(p.value.call.arguments.fields.find((x: any) => x.name === 'Custom.Cost').value, 3);
   const item = { ...parent, id: 96, type: 'Task', title: 'Owned repair', assignee: principal.assignment.value,
     assignedToMe: true, fields: { 'Custom.Cost': 3 } };
-  captured(f, p.value.call, { ...actualRaw(item), id: 96 }, { item, assignedIdentity: { scheme: principal.scheme, id: principal.id } });
+  captured(f, p.value.call, { ...actualRaw(item), id: 96,
+    assignedIdentity: { scheme: 'ado-subject-descriptor', id: 'actual-immutable-owner' } },
+    { item, assignedIdentity: { scheme: principal.scheme, id: principal.id } });
   assert.equal(Object.values(readSnapshot(requestLocation(f.subject.id))!.effects)[0].returnedId, 96);
   const created = command(f.root, 'run', { subject: f.subject });
   assert.equal(created.code, 0, JSON.stringify(created));
@@ -187,7 +189,8 @@ it('repair B native create starts exact effect, retains ID immediately and compl
     assert.equal(p.code, 0, JSON.stringify(p));
   }
   assert.deepEqual(p.value.call.arguments, { action: 'link', project: 'Storage', id: 96, linkToId: 81, linkType: 'System.LinkTypes.Hierarchy-Reverse' });
-  captured(f, p.value.call, { ...actualRaw({ ...item, parentId: 81 }), id: 96 },
+  captured(f, p.value.call, { ...actualRaw({ ...item, parentId: 81 }), id: 96,
+    assignedIdentity: { scheme: 'ado-subject-descriptor', id: 'actual-immutable-owner' } },
     { item: { ...item, parentId: 81 }, assignedIdentity: { scheme: principal.scheme, id: principal.id } });
   assert.equal(command(f.root, 'run', { subject: f.subject }).code, 0);
   const adopted = command(f.root, 'run', { subject: f.subject });
@@ -292,7 +295,9 @@ it('repair B native revision parent link uses original child revision and actual
   const f = fixture(revisionTools as any), create = createPlan(f);
   const item = { ...parent, id: 96, type: 'Task', title: 'Owned repair', assignee: principal.assignment.value,
     assignedToMe: true, fields: { 'Custom.Cost': 3 } };
-  captured(f, create, { ...actualRaw(item), id: 96 }, { item, assignedIdentity: { scheme: principal.scheme, id: principal.id } });
+  captured(f, create, { ...actualRaw(item), id: 96,
+    assignedIdentity: { scheme: 'ado-subject-descriptor', id: 'actual-immutable-owner' } },
+    { item, assignedIdentity: { scheme: principal.scheme, id: principal.id } });
   assert.equal(command(f.root, 'run', { subject: f.subject }).code, 0);
   let p = command(f.root, 'run', { subject: f.subject });
   for (let n = 0; p.value.call.operation !== 'link-ado-parent' && n < 4; n++) {
@@ -393,6 +398,15 @@ it('repair B1 captured earlier create remains source-bound after explicit handof
   assert.equal(r.value.call.operation, 'read-effect');
   assert.equal(r.value.call.arguments.id, 96);
   assert.equal(r.value.call.sessionId, f.sessionId);
+  const item = { ...parent, id: 96, type: 'Task', title: 'Owned repair', assignee: 'owner@example.test',
+    assignedToMe: true, fields: { 'Custom.Cost': 3 } };
+  const observed = { item, assignedIdentity: { scheme: 'ado-subject-descriptor', id: 'actual-immutable-owner' } };
+  captured(f, r.value.call, actualRaw(observed), observed);
+  const settled = command(f.root, 'reconcile', { subject: f.subject });
+  assert.equal(settled.code, 0, JSON.stringify(settled));
+  assert.equal(readSnapshot(requestLocation(f.subject.id))!.effects[p.effect.effectId].status, 'confirmed');
+  assert.equal(command(f.root, 'tool-state', { subject: f.subject, callId: p.callId }).value.selectionId, p.selectionId);
+  assert.deepEqual(readFileSync(state.capture.path), bytes);
 });
 it('repair B1 handoff does not admit an unrelated earlier intake capture or altered effect target', () => {
   const f = fixture(), input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
@@ -455,4 +469,67 @@ it('repair B1 conflicting envelopes and unrelated nested identities never select
     assert.equal(proposed.code, 1, JSON.stringify(proposed));
     assert.equal(proposed.value.error, 'ASDF_PROVIDER_NORMALIZATION');
   }
+});
+for (const [label, result] of [
+  ['nested ID', { outcome: 'uncertain', returnedId: 96, result: { id: 97 } }],
+  ['organization', { id: 96, org: 'other-org' }],
+  ['assignee identity', { item: { id: 96 }, assignedIdentity: { scheme: 'ado-subject-descriptor', id: 'invented-principal' } }],
+] as const) {
+  it(`repair B1 each projected ${label} must agree with the exact original entity`, () => {
+    const f = fixture(), p = createPlan(f), state = captureOnly(f, p, { ...actualRaw({ id: 96 }), id: 96 });
+    const proposed = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+      value: { connection, scope, result } });
+    assert.equal(proposed.code, 1, JSON.stringify(proposed));
+    assert.equal(proposed.value.error, 'ASDF_PROVIDER_NORMALIZATION');
+    assert.equal(command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+      value: { connection, scope, result: { outcome: 'uncertain', returnedId: 96, result: null } } }).code, 0);
+  });
+}
+it('repair B1 TextContent-only successful normalization can be corrected and consumed from original bytes', () => {
+  const f = fixture(), input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
+  const p = command(f.root, 'intake', input).value.call;
+  const state = captureOnly(f, p, { content: [{ type: 'text', text: JSON.stringify(actualRaw(processResult)) }], isError: false });
+  const bytes = readFileSync(state.capture.path);
+  assert.equal(command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: processResult } }).code, 0);
+  const next = command(f.root, 'intake', input);
+  assert.equal(next.code, 0, JSON.stringify(next));
+  assert.equal(next.value.call.operation, 'current-user');
+  assert.deepEqual(readFileSync(state.capture.path), bytes);
+});
+it('repair B1 actual work-item identity fields and hierarchy relation URLs support source-bound projection', () => {
+  const f = fixture(), p = createPlan(f);
+  const state = captureOnly(f, p, { id: 96, rev: 4,
+    url: 'https://dev.azure.com/contoso/Storage/_apis/wit/workItems/96',
+    fields: { 'System.TeamProject': 'Storage', 'System.AssignedTo': { id: 'observed-identity-id', descriptor: 'actual-immutable-owner' } },
+    relations: [{ rel: 'System.LinkTypes.Hierarchy-Reverse', url: 'https://dev.azure.com/contoso/Storage/_apis/wit/workItems/81' }] });
+  assert.equal(state.returnedId, 96);
+  const projected = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: { item: { id: 96, parentId: 81 },
+      assignedIdentity: { scheme: 'ado-subject-descriptor', id: 'actual-immutable-owner' } } } });
+  assert.equal(projected.code, 0, JSON.stringify(projected));
+});
+it('repair B1 requested project mentioned in diagnostics cannot replace actual project evidence', () => {
+  const f = fixture(), input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
+  const p = command(f.root, 'intake', input).value.call;
+  const state = captureOnly(f, p, { url: 'https://dev.azure.com/contoso/Other/_apis/wit/workItems',
+    project: 'Other', data: processResult, diagnostics: { requestedProject: 'Storage' } });
+  const proposed = command(f.root, 'tool-submit', { subject: f.subject, callId: p.callId, capture: state.capture,
+    value: { connection, scope, result: processResult } });
+  assert.equal(proposed.code, 1, JSON.stringify(proposed));
+  assert.equal(proposed.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
+});
+it('repair B1 an original parent URL for a different entity cannot authorize the selected relation', () => {
+  const f = fixture(), input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
+  let p = command(f.root, 'intake', input);
+  captured(f, p.value.call, actualRaw(processResult), processResult);
+  p = command(f.root, 'intake', input);
+  captured(f, p.value.call, actualRaw(principal), principal);
+  p = command(f.root, 'intake', input);
+  const value = { complete: true, items: [parent], url: 'https://dev.azure.com/contoso/Storage/_apis/wit/workItems/82' };
+  const state = captureOnly(f, p.value.call, actualRaw(value));
+  const proposed = command(f.root, 'tool-submit', { subject: f.subject, callId: p.value.call.callId, capture: state.capture,
+    value: { connection, scope, result: value } });
+  assert.equal(proposed.code, 1, JSON.stringify(proposed));
+  assert.equal(proposed.value.error, 'ASDF_PROVIDER_NORMALIZATION');
 });

@@ -243,10 +243,15 @@ selection and local work do not gain an identity-lookup requirement.
 New classification selects a profile/eligible variant through engine open or
 explicit plan revision, never writes `route`/`size` patches, and preserves legacy
 resume. Bugfix/Refactor small and Express remain distinct.
-`controller intake` supplies the native invocation bridge through discovered
-provided current-host MCP adapter. It retains original results, observes scope
-and maps literal fields to the discovered schema. No adapter means an explicit
-unavailable capability, not a guessed tool call; local work remains available.
+`controller intake` uses registered current-host tool schemas and the public
+tool-start/capture/tool-submit path; no Node adapter is required. It retains
+original results, observes scope and maps literal fields to the discovered
+schema. Missing discovered capabilities remain explicit; local work is available.
+Direct structured results and coherent MCP structured/text-content envelopes
+are supported. Actual IDs survive before normalization; unsupported IDs,
+assignee identities and relation URLs are refused before the projection is
+frozen, so a corrected source-bound submission remains possible. Failed or
+ambiguous originals never become success or proof that a write did not happen.
 
 Re-run the same command to edit setup. All valid configuration updates are
 allowed, including context, checkout, organization and branch-user changes,
@@ -588,6 +593,14 @@ that the controller did not invoke it admits a new attempt. Invoked exceptions,
 timeouts and unsupported native completion modes remain uncertain. They never
 become false not-applied evidence or permission for another dispatch. Normal
 host permissions and all retained histories remain intact.
+
+After explicit conversation selection, an invoked native mutation keeps its
+original call, target, tool binding and result. `controller tool-state` and
+`tool-submit` can recover that exact earlier effect capture without relabeling
+it into the new session. `run` cannot prepare another create for that effect;
+use its returned pending-call instructions or `controller reconcile` for a
+readonly lookup of the actual returned ID. Unrelated earlier captures remain
+unavailable, and handoff does not ask for approval again.
 
 ### Local work foundation
 
