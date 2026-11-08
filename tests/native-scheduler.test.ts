@@ -125,7 +125,8 @@ it('repair B timer protocol cannot enter human approval capture and stale ticks 
   assert.equal(tick.code, 0, JSON.stringify(tick));
   assert.equal(tick.value.mergeAuthorized, false);
   const duplicate = schedule(f, 'check', { timer: prompt });
-  assert.equal(duplicate.code, 0, JSON.stringify(duplicate));
+  assert.equal(duplicate.code, 1, JSON.stringify(duplicate));
+  assert.equal(duplicate.value.error, 'ASDF_LIVE_STALE', 'a cadence change retires the source before any cached replay');
   assert.equal(loadWorkflow(f.work).snapshot.revision, before.revision + 2, 'one enter and one unavailable-read finish');
   assert.equal(readLocalPRWatch(f.work)!.intervalSeconds, 600);
   const current = readLocalPRWatch(f.work)!;
@@ -263,6 +264,9 @@ it('repair B2 no selection remains honest manual continuation rather than bindin
   const checked = b2Schedule(f, 'check');
   assert.equal(checked.code, 0, JSON.stringify(checked));
   assert.equal(checked.value.mergeAuthorized, false);
+  assert.equal(checked.value.continuation, 'manual-only');
+  assert.equal(checked.value.refreshed, false);
+  assert.equal(checked.value.observationKind, 'manual');
 });
 it('repair B2 known scheduler schema failure preflights before watch preparation or handoff mutation', () => {
   const f = b2Fixture(), first = b2Bound(f);
@@ -280,3 +284,194 @@ it('repair B2 known scheduler schema failure preflights before watch preparation
 
 import { resolveWork } from '../scripts/lib/work.ts';
 function awaitWork(f: ReturnType<typeof b2Fixture>) { return resolveWork(f.key); }
+it('repair B2 genuine hook timer observations are readable and stable-cadence fires do not replay old reads', () => {
+  const f = b2Fixture(true, true, 3600), bound = b2Bound(f);
+  const read = { id: 'selected-read', connectionId: 'controlled-current-provider', operation: 'observation',
+    toolName: 'controlled-provider.workitem', parameters: { project: 'project', id: 'id' }, fixed: { action: 'get' },
+    inputSchema: { type: 'object', properties: { project: { type: 'string' }, id: { type: 'integer' },
+      action: { type: 'string' } }, required: ['project', 'id', 'action'], additionalProperties: false } };
+  assert.equal(cli(f.root, 'tools', { subject: f.subject, tools: [...tools, read] }).code, 0);
+  const fire = (timestamp: number) => {
+    const payload = { sessionId: f.sessionId, timestamp, cwd: f.ctx.workspace, prompt: bound.prompt };
+    const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'user-prompt.ts')],
+      { cwd: REPO, env: process.env, input: JSON.stringify(payload), encoding: 'utf8' }));
+    assert.equal(hook.status, 0, hook.stderr);
+    assert.deepEqual(JSON.parse(hook.stdout), {}, 'command-hook output is dropped; read durable source instead');
+    const sources = b2Schedule(f, 'observations');
+    assert.equal(sources.code, 0, JSON.stringify(sources));
+    const row = sources.value.observations.find((r: any) => r.payload.timestamp === timestamp);
+    assert.ok(row, 'real scoped read route retains the original hook payload');
+    assert.deepEqual(JSON.parse(readFileSync(row.proof.path, 'utf8')).payload, payload);
+    return row.proof;
+  };
+  const firstSource = fire(Date.now()), revision = loadWorkflow(awaitWork(f)).snapshot.revision;
+  const first = b2Schedule(f, 'check', { timer: firstSource });
+  assert.equal(first.code, 0, JSON.stringify(first));
+  assert.equal(first.value.call.operation, 'observation');
+  const normalized = { revision: 101, complete: true, signals: {
+    workItem: { id: 42, assignedToMe: true, stateCategory: 'InProgress' } } };
+  const original = capture(f, first.value.call, { org: 'contoso', project: 'Storage', ...normalized });
+  const submitted = cli(f.root, 'tool-submit', { subject: f.subject, callId: first.value.call.callId,
+    capture: original.capture, value: { connection: { id: read.connectionId, org: 'contoso' },
+      scope: { org: 'contoso', project: 'Storage', scope: { kind: 'project', areaPaths: [] } }, result: normalized } });
+  assert.equal(submitted.code, 0, JSON.stringify(submitted));
+  assert.equal(b2Schedule(f, 'check', { timer: firstSource }).code, 0);
+  assert.equal(readLiveWatch(42)!.generation, bound.watch.generation);
+  const finishedRevision = loadWorkflow(awaitWork(f)).snapshot.revision;
+  assert.ok(finishedRevision > revision);
+  const replay = b2Schedule(f, 'check', { timer: firstSource });
+  assert.equal(replay.code, 0, JSON.stringify(replay));
+  assert.equal(loadWorkflow(awaitWork(f)).snapshot.revision, finishedRevision);
+  const secondSource = fire(Date.now());
+  const second = b2Schedule(f, 'check', { timer: secondSource });
+  assert.equal(second.code, 0, JSON.stringify(second));
+  assert.equal(second.value.call.operation, 'observation');
+  assert.notEqual(second.value.call.callId, first.value.call.callId, 'a distinct actual fire needs a fresh provider call');
+  const secondNormalized = { ...normalized, revision: 102 };
+  const secondOriginal = capture(f, second.value.call, { org: 'contoso', project: 'Storage', ...secondNormalized });
+  assert.equal(cli(f.root, 'tool-submit', { subject: f.subject, callId: second.value.call.callId,
+    capture: secondOriginal.capture, value: { connection: { id: read.connectionId, org: 'contoso' },
+      scope: { org: 'contoso', project: 'Storage', scope: { kind: 'project', areaPaths: [] } }, result: secondNormalized } }).code, 0);
+  const secondFinished = b2Schedule(f, 'check', { timer: secondSource });
+  assert.equal(secondFinished.code, 0, JSON.stringify(secondFinished));
+  assert.equal(secondFinished.value.refreshed, true);
+  assert.equal(readLiveWatch(42)!.generation, bound.watch.generation);
+  assert.ok(loadWorkflow(awaitWork(f)).snapshot.revision > finishedRevision);
+  assert.equal(captureUserPrompt({ sessionId: f.sessionId, timestamp: Date.now(), cwd: f.ctx.workspace,
+    prompt: `Host scheduled prompt:\n${bound.prompt}` }), null, 'no timer-derived human decision');
+});
+it('repair B2 scheduler projection is source bound and corrected submission remains possible', () => {
+  const f = b2Fixture(), inventory = b2Schedule(f, 'inventory').value.call;
+  const source = capture(f, inventory, { tasks: [{ schedule_id: 999, message: 'Unrelated exact prompt' }],
+    inventory: { scope: 'session', complete: true }, truncated: false });
+  const submit = (result: unknown) => cli(f.root, 'tool-submit', { subject: f.subject, callId: inventory.callId,
+    capture: source.capture, value: { result,
+      connection: undefined, scope: undefined } });
+  const value = { complete: true, schedules: [{ id: 999, prompt: 'Unrelated exact prompt' }],
+    evidence: { rows: ['tasks'], id: ['schedule_id'], prompt: ['message'],
+      completeness: ['inventory', 'complete'], sessionScope: ['inventory', 'scope'] } };
+  const bad = submit({ ...value, schedules: [{ id: 12345, prompt: 'Unrelated exact prompt' }] });
+  assert.equal(bad.code, 1);
+  const good = submit(value);
+  assert.equal(good.code, 0, JSON.stringify(good));
+  const create = b2Schedule(f, 'reconcile');
+  assert.equal(create.code, 0, JSON.stringify(create));
+  assert.equal(create.value.call.operation, 'schedule-create');
+});
+it('repair B2 stale generation is refused before a cached timer result can replay', () => {
+  const f = b2Fixture(true, true, 3600), bound = b2Bound(f);
+  const timer = { sessionId: f.sessionId, timestamp: Date.now(), cwd: f.ctx.workspace, prompt: bound.prompt };
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'user-prompt.ts')],
+    { cwd: REPO, env: process.env, input: JSON.stringify(timer), encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+  const checked = b2Schedule(f, 'check', { timer });
+  assert.equal(checked.code, 0, JSON.stringify(checked));
+  const stopped = b2Schedule(f, 'stop');
+  assert.equal(stopped.code, 0, JSON.stringify(stopped));
+  const revision = loadWorkflow(awaitWork(f)).snapshot.revision;
+  const replay = b2Schedule(f, 'check', { timer });
+  assert.equal(replay.code, 1);
+  assert.equal(replay.value.error, 'ASDF_LIVE_STALE');
+  assert.equal(loadWorkflow(awaitWork(f)).snapshot.revision, revision);
+});
+
+it('repair B2 S2 scheduled continuation inventories its own session without borrowing S1 IDs', () => {
+  const f = b2Fixture(), first = b2Bound(f);
+  f.sessionId = 'b2-s2'; b2Select(f);
+  const next = b2Schedule(f, 'prepare', { threadId: f.threadId, rootWorkKey: f.key });
+  assert.equal(next.code, 0, JSON.stringify(next));
+  assert.equal(next.value.call.operation, 'schedule-list');
+  capture(f, next.value.call, { complete: true, schedules: [
+    { id: 123, prompt: first.prompt }, { id: 999, prompt: 'Unrelated current-session timer' },
+  ] });
+  const create = b2Schedule(f, 'reconcile');
+  assert.equal(create.code, 0, JSON.stringify(create));
+  assert.equal(create.value.call.operation, 'schedule-create');
+  assert.notEqual(create.value.call.arguments.prompt, first.prompt);
+  capture(f, create.value.call, { id: 124, prompt: create.value.call.arguments.prompt });
+  const bound = b2Schedule(f, 'bind');
+  assert.equal(bound.code, 0, JSON.stringify(bound));
+  assert.equal(bound.value.watch.scheduleId, 124);
+  assert.ok(bound.value.watch.generation > first.watch.generation);
+  const late = b2Schedule(f, 'check', { timer: { sessionId: 'b2-s1', timestamp: Date.now(),
+    cwd: f.ctx.workspace, prompt: first.prompt } });
+  assert.equal(late.code, 1);
+  assert.equal(late.value.error, 'ASDF_LIVE_STALE');
+});
+
+const b2Evidence = { rows: ['tasks'], id: ['schedule_id'], prompt: ['message'],
+  completeness: ['inventory', 'complete'], sessionScope: ['inventory', 'scope'] };
+function b2Submit(f: ReturnType<typeof b2Fixture>, call: any, original: any, result: unknown) {
+  return cli(f.root, 'tool-submit', { subject: f.subject, callId: call.callId, capture: original.capture, value: { result } });
+}
+it('repair B2 inventory diagnostics are not session completeness and reject without freezing normalization', () => {
+  const f = b2Fixture(), list = b2Schedule(f, 'inventory').value.call;
+  const original = capture(f, list, { tasks: [], diagnostics: { complete: true, scope: 'session' },
+    inventory: { complete: true, scope: 'session' } });
+  const incorrect = b2Submit(f, list, original, { complete: true, schedules: [], evidence: { ...b2Evidence,
+    completeness: ['diagnostics', 'complete'], sessionScope: ['diagnostics', 'scope'] } });
+  assert.equal(incorrect.code, 1, 'arbitrary metadata cannot assert complete actual inventory');
+  const corrected = b2Submit(f, list, original, { complete: true, schedules: [], evidence: b2Evidence });
+  assert.equal(corrected.code, 0, JSON.stringify(corrected));
+});
+it('repair B2 scheduler failed or ambiguous originals cannot freeze a successful empty inventory', () => {
+  for (const raw of [
+    { isError: true, structuredContent: { complete: true, schedules: [] } },
+    { structuredContent: { complete: true, schedules: [] }, content: [{ type: 'text',
+      text: '{"complete":true,"schedules":[{"id":9,"prompt":"other"}]}' }] },
+    { tasks: [], inventory: { complete: true, scope: 'session' }, truncated: true },
+    { tasks: [], inventory: { complete: true, scope: 'session' }, pagination: { nextToken: 'another-page' } },
+    { tasks: [{ schedule_id: 9, message: 'other' }, { schedule_id: 9, message: 'different' }],
+      inventory: { complete: true, scope: 'session' } },
+  ]) {
+    const f = b2Fixture(), list = b2Schedule(f, 'inventory').value.call, original = capture(f, list, raw);
+    const proposed = b2Submit(f, list, original, { complete: true, schedules: [], evidence: b2Evidence });
+    assert.equal(proposed.code, 1, JSON.stringify(raw));
+    assert.equal(cli(f.root, 'tool-state', { subject: f.subject, callId: list.callId }).value.normalized, undefined);
+    const reconcile = b2Schedule(f, 'reconcile');
+    assert.equal(reconcile.code, 0, JSON.stringify(reconcile));
+    assert.equal(reconcile.value.call.operation, 'schedule-list');
+    assert.ok(reconcile.value.issue);
+  }
+});
+it('repair B2 source-bound MCP scheduler create preserves IDs and prompts with corrected original submission', () => {
+  const f = b2Fixture(), list = b2Schedule(f, 'inventory').value.call;
+  capture(f, list, { content: [{ type: 'text', text: JSON.stringify({ complete: true, schedules: [] }) }] });
+  const create = b2Schedule(f, 'reconcile').value.call;
+  const raw = { task: { scheduleId: 432, message: create.arguments.prompt } };
+  const original = capture(f, create, { structuredContent: raw, content: [{ type: 'text', text: JSON.stringify(raw) }] });
+  const evidence = { entity: ['task'], id: ['scheduleId'], prompt: ['message'] };
+  assert.equal(b2Submit(f, create, original, { id: 433, prompt: create.arguments.prompt, evidence }).code, 1);
+  assert.equal(b2Submit(f, create, original, { id: 432, prompt: 'invented prompt', evidence }).code, 1);
+  const good = b2Submit(f, create, original, { id: 432, prompt: create.arguments.prompt, evidence });
+  assert.equal(good.code, 0, JSON.stringify(good));
+  const bound = b2Schedule(f, 'bind');
+  assert.equal(bound.code, 0, JSON.stringify(bound));
+  assert.equal(bound.value.watch.scheduleId, 432);
+  assert.equal(bound.value.mergeAuthorized, false);
+});
+it('repair B2 unknown registration with complete no-match never duplicates or cancels unrelated schedules', () => {
+  const f = b2Fixture(), list = b2Schedule(f, 'inventory').value.call;
+  capture(f, list, { complete: true, schedules: [] });
+  const create = b2Schedule(f, 'reconcile').value.call;
+  assert.equal(cli(f.root, 'tool-start', { subject: f.subject, callId: create.callId }).code, 0);
+  const inventory = b2Schedule(f, 'inventory').value.call;
+  capture(f, inventory, { complete: true, schedules: [{ id: 88, prompt: 'Unrelated watch' }] });
+  const result = b2Schedule(f, 'reconcile');
+  assert.equal(result.code, 0, JSON.stringify(result));
+  assert.equal(result.value.continuation, 'manual-only');
+  assert.equal(result.value.call, undefined);
+  assert.equal(cli(f.root, 'tool-start', { subject: f.subject, callId: create.callId }).code, 1);
+});
+it('repair B2 a known read schema failure leaves the watch unchanged before a manual check', () => {
+  const f = b2Fixture(false), before = readLiveWatch(42);
+  assert.equal(cli(f.root, 'tools', { subject: f.subject, tools: [{ id: 'bad-read', connectionId: 'provider',
+    operation: 'observation', toolName: 'provider.read', parameters: {}, fixed: {},
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false } }] }).code, 0);
+  const revision = loadWorkflow(awaitWork(f)).snapshot.revision;
+  const result = b2Schedule(f, 'check');
+  assert.equal(result.code, 1);
+  assert.equal(result.value.error, 'ASDF_PROVIDER_CAPABILITY');
+  assert.deepEqual(readLiveWatch(42), before);
+  assert.equal(loadWorkflow(awaitWork(f)).snapshot.revision, revision);
+});

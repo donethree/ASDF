@@ -16,6 +16,7 @@ import { graphHash } from './engineTransitions.ts';
 import type { McpCapability, McpRuntime, McpCall } from './providerBridge.ts';
 import { validateNativeScheduleCall } from './nativeScheduler.ts';
 import { adoUrl } from './setupInputs.ts';
+import { schedulerProjection, schedulerIds } from './nativeScheduleResult.ts';
 
 export type NativeOperation = McpCapability['operation'] | 'observation' | 'read-pr' | 'process-source'
   | 'schedule-list' | 'schedule-create' | 'schedule-stop';
@@ -165,6 +166,7 @@ export function nativeTools(subject: Subject): NativeTool[] {
 }
 export class NativeToolNeeded extends AsdfError {
   call: NativeCall;
+  issue?: string;
   constructor(call: NativeCall) {
     super('ASDF_NATIVE_TOOL_NEEDED', 'Invoke/capture only the exact prepared host call.');
     this.call = call;
@@ -173,6 +175,7 @@ export class NativeToolNeeded extends AsdfError {
 export function nativeNeeded(error: unknown) {
   return error instanceof NativeToolNeeded ? { status: error.call.state === 'prepared' ? 'tool-needed'
     : error.call.capture ? 'normalization-needed' : 'awaiting-tool-result', call: error.call,
+    ...(error.issue ? { issue: error.issue } : {}),
     next: error.call.state === 'prepared' ? 'controller tool-start, then invoke these exact native arguments'
       : error.call.capture ? 'controller tool-submit with the original capture and typed projection' : 'retain/reconcile the original outcome; do not invoke it again' } : null;
 }
@@ -336,6 +339,7 @@ function parentIdentity(entity: any): number | null | undefined {
   return itemUrlId(parents[0].url);
 }
 function identityIds(call: NativeCall, data: any): number[] {
+  if (call.operation === 'schedule-create') return schedulerIds(data);
   const body = resultBody(data), entity = resultEntity(data);
   const pr = ['create-pr', 'merge-pr', 'read-pr'].includes(call.operation)
     || call.operation === 'read-effect' && ['create-pr', 'merge-pr'].includes(call.effect?.operation ?? '');
@@ -465,11 +469,22 @@ export function consumeNativeHostCall(subject: Subject, id: string) {
   const call = readCall(subject, id); current(call);
   if (!call.capture || !call.operation.startsWith('schedule-')) fail('ASDF_NATIVE_BINDING', 'use the actual original scheduler call capture');
   const raw = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.capture), 'utf8'));
-  const result = nativeResultData(raw.payload);
+  const decoded = decodeNativeResult(raw.payload);
+  if (call.normalized) {
+    const prior = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.normalized), 'utf8'));
+    if (canonical(prior.capture) !== canonical(call.capture)) fail('ASDF_NATIVE_BINDING', 'scheduler normalization lost its original capture');
+    return { result: schedulerProjection(call, decoded, prior.value.result), capture: call.capture, decoded };
+  }
+  let result;
+  try { result = schedulerProjection(call, decoded); }
+  catch (error) {
+    if (!(error instanceof AsdfError)) throw error;
+    const needed = new NativeToolNeeded(call); needed.issue = error.message; throw needed;
+  }
   const proof = saveNative(subject, `calls/${id}.normalized.json`, { schemaVersion: 2, kind: 'native-tool-normalization',
     subject, callId: id, capture: call.capture, value: { result } });
   atomicJson(callPath(subject, id), { ...call, state: 'normalized', normalized: proof });
-  return { result, capture: call.capture };
+  return { result, capture: call.capture, decoded };
 }
 export function submitNativeTool(input: unknown) {
   const v = record(input, ['subject', 'callId', 'capture', 'value'], 'typed native normalization'), subject = parseSubject(v.subject);
@@ -478,14 +493,18 @@ export function submitNativeTool(input: unknown) {
   if (!call.capture || canonical(call.capture) !== canonical(capture)) fail('ASDF_NATIVE_BINDING', 'submit the original capture of this exact pending call');
   const raw = JSON.parse(readFileSync(verifyProof(l, capture), 'utf8'));
   const value = record(v.value, ['connection', 'scope', 'result'], 'actual scoped native result'), decoded = decodeNativeResult(raw.payload), data = decoded.data;
-  if (call.operation.startsWith('schedule-')) fail('ASDF_NATIVE_BINDING', 'scheduler results use their bounded inventory/ID owner, not provider normalization');
-  validateProjection(call, decoded, value);
-  const actualScope = sourceScope(data);
-  if (value.connection?.id !== call.tool.connectionId || !sourceOrgs(data).includes(value.connection?.org)
+  if (call.operation.startsWith('schedule-')) {
+    if (value.connection !== undefined || value.scope !== undefined) fail('ASDF_LIVE_INVALID', 'session scheduler projections do not claim provider scope');
+    schedulerProjection(call, decoded, value.result);
+  } else {
+    validateProjection(call, decoded, value);
+    const actualScope = sourceScope(data);
+    if (value.connection?.id !== call.tool.connectionId || !sourceOrgs(data).includes(value.connection?.org)
     || sourceOrgs(data).some(org => org !== value.connection?.org)
     || value.scope?.org !== value.connection.org || !verifiedProject(actualScope, value.scope?.project)
     || value.scope.scope?.kind === 'team' && !actualScope.teams.includes(value.scope.scope.team)) {
-    fail('ASDF_PROVIDER_SCOPE_UNVERIFIED', 'positive organization/project/team evidence must come from the original result, not tool registration or desired arguments');
+      fail('ASDF_PROVIDER_SCOPE_UNVERIFIED', 'positive organization/project/team evidence must come from the original result, not tool registration or desired arguments');
+    }
   }
   const path = callPath(subject, call.callId).replace('.json', '.normalized.json');
   const body = { schemaVersion: 2, kind: 'native-tool-normalization', subject, callId: call.callId, capture, value };

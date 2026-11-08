@@ -33,7 +33,8 @@ import { selectedConversation, publishConversationIndex, promptPayload, retainPr
 import { parseHostReturn, nativeTaskReturn, parseTerminalReturn as terminalReturn, nativeStartAcknowledgement } from './controllerReturn.ts';
 import { registerNativeTools, nativeRuntime, nativeTools, nativeJob, nativeNeeded, captureNativeTool,
   startNativeTool, nativeToolState, submitNativeTool } from './nativeTools.ts';
-import { nativeSchedule, nativeRefresh } from './nativeScheduler.ts';
+import { nativeSchedule, nativeRefresh, captureNativeTimer } from './nativeScheduler.ts';
+import { watchTimer } from './watchTimer.ts';
 
 type RunDirective = Extract<Directive, { kind: 'run-stage' }>;
 export interface Invocation {
@@ -630,6 +631,7 @@ export async function reconcileController(subject: Subject, host: ControllerHost
   return { status: 'wait', directive: d, reason: 'No captured terminal result. Observe this exact invocation; an uncertain invocation cannot be dispatched again.' };
 }
 export function captureUserPrompt(input: unknown): { proof: FileProof } | null {
+  if (watchTimer((input as any)?.prompt)) { captureNativeTimer(input); return null; }
   return retainSelectedPrompt(input);
 }
 export function selectControllerConversation(input: unknown) {
@@ -1010,6 +1012,7 @@ export const CONTROLLER_HELP = `ASDF bounded controller
   controller recover-not-invoked -File <{subject,actionId}>
   controller respond -File <{subject,questionId,targetHash,decision,answer,capture}>
   controller capture-user -File <documented-userPromptSubmitted-payload>
+  controller capture-timer -File <original-userPromptSubmitted-timer-payload>
   controller capture-tool -File <documented-postToolUse-payload>
   controller capture-session -File <documented-sessionStart-payload>
   controller tools -File <{subject,tools:[actual-tool/schema/binding...]}>
@@ -1024,7 +1027,7 @@ export const CONTROLLER_HELP = `ASDF bounded controller
   controller user-captures -File <{sessionId}>
   controller session-handoff -File <{selection}> [-Adapter <actual-native-host-module>]
   controller live -File <{workKey,operation:"prepare"|"check",threadId?,rootWorkKey?,key?}> [-Adapter <module>]
-  controller schedule -File <{workKey,operation:"prepare"|"inventory"|"reconcile"|"register"|"bind"|"check"|"suspend"|"stop",threadId?,rootWorkKey?,key?,timer?}>
+  controller schedule -File <{workKey,operation:"prepare"|"inventory"|"reconcile"|"register"|"bind"|"observations"|"check"|"suspend"|"stop",threadId?,rootWorkKey?,key?,timer?:original-timer-proof}>
   controller refresh -File <{subject}> [-Adapter <actual-observation-module>]
 Adapter modules export default ControllerHost. run performs exactly one engine-selected action.
 No Adapter is needed for native provider/scheduler calls: register the actually discovered schemas,
@@ -1060,6 +1063,7 @@ export async function runControllerCli(args: string[]) {
     let value;
     if (operation === 'roots') { record(input, [], 'roots query'); value = intakeRoots(); }
     else if (operation === 'capture-user') value = captureUserPrompt(input);
+    else if (operation === 'capture-timer') value = captureNativeTimer(input);
     else if (operation === 'capture-session') value = captureSessionStart(input);
     else if (operation === 'bind-session') value = bindControllerSession(input);
     else if (operation === 'capture-tool') value = captureToolResult(input);

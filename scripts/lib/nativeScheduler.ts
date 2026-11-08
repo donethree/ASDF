@@ -1,15 +1,15 @@
 // Host scheduling transport only; generations/cadence belong to existing watches.
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join, normalize, resolve } from 'node:path';
 import { resolveWork, type WorkContext } from './work.ts';
 import { loadWorkflow, runEngine } from './engine.ts';
 import { graphHash } from './engineTransitions.ts';
-import { selectedConversation } from './engineNativeChat.ts';
-import { atomicJson } from './localState.ts';
+import { selectedConversation, chatLocation, promptPayload } from './engineNativeChat.ts';
+import { atomicJson, withDirectoryGuard } from './localState.ts';
 import { fingerprint, verifyProof } from './engineEvidence.ts';
 import { canonical, hashContent } from './harness.ts';
-import { record, string, type Subject, type FileProof } from './engineTypes.ts';
+import { record, string, parseProof, type Subject, type FileProof } from './engineTypes.ts';
 import { fail } from './util.ts';
 import { readLiveWatch, type LiveKey } from './liveWatch.ts';
 import { prepareLiveWait, bindLiveSchedule, enterLiveCheck, finishLiveCheck, suspendLiveWatch, stopLiveWatch,
@@ -28,6 +28,12 @@ interface Transport {
   cancellations: { id: number; key: LiveKey; jobId: string; callId: string }[];
   ticks: Record<string, unknown>;
   history?: Omit<Transport, 'history'>[];
+  checks?: Record<string, Check>;
+  activeCheck?: string;
+}
+interface Check {
+  identity: string; key: LiveKey; manual: boolean; capture: FileProof; entered: boolean;
+  result?: unknown;
 }
 function path(work: WorkContext) { return join(work.artifactRoot, 'engine', 'native-tools', 'schedule-transport.json'); }
 function selection(work: WorkContext) {
@@ -79,7 +85,11 @@ function retireTransport(work: WorkContext, t: Transport) {
 }
 async function invoke(work: WorkContext, t: Transport, jobId: string, tool: NativeTool, arguments_: object) {
   const subject: Subject = { kind: 'work', key: work.key };
-  try { return (await nativeRuntime(subject, jobId).call(tool as any, arguments_ as Record<string, unknown>, work.artifactRoot)).result; }
+  try {
+    const actual = await nativeRuntime(subject, jobId).call(tool as any, arguments_ as Record<string, unknown>, work.artifactRoot);
+    const original = JSON.parse(readFileSync((actual.original as any).capture.path, 'utf8'));
+    return consumeNativeHostCall(subject, original.callId).result;
+  }
   catch (e) {
     if (!(e instanceof NativeToolNeeded)) throw e;
     if (!e.call.capture) throw e;
@@ -115,6 +125,71 @@ function assertKey(work: WorkContext, key: LiveKey) {
   if (!w || w.status === 'stopped' || w.watchId !== key.watchId || w.generation !== key.generation) fail('ASDF_LIVE_STALE', 'this timer/watch generation is no longer current');
   return w;
 }
+function timerIdentity(payload: any) {
+  const observed = promptPayload(payload);
+  return hashContent(canonical({ ...payload, timestamp: Date.parse(observed.observedAt),
+    cwd: normalize(resolve(payload.cwd)) }));
+}
+function observationPath(work: WorkContext, identity: string) {
+  return join(work.artifactRoot, 'engine', 'native-tools', 'timer-observations', `${identity}.json`);
+}
+function ownTimer(work: WorkContext, t: Transport, payload: any) {
+  const timer = watchTimer(payload?.prompt), c = selection(work);
+  if (!timer || !c || payload.sessionId !== c.sessionId || timer.sessionId !== c.sessionId
+    || timer.workKey !== work.key || t.sessionId !== c.sessionId
+    || !t.registrations.some(r => canonical(watchTimer(r.prompt)) === canonical(timer))) {
+    fail('ASDF_LIVE_STALE', 'only the exact original selected schedule protocol can trigger this watch');
+  }
+  const key = { watchId: timer.watchId, generation: timer.generation }, w = assertKey(work, key);
+  if (w.scheduleId === null) fail('ASDF_LIVE_STALE', 'bind/reconcile the actual host schedule before checking');
+  return { key, w, c };
+}
+export function captureNativeTimer(input: unknown): { proof: FileProof } | null {
+  const payload = input as any, timer = watchTimer(payload?.prompt);
+  if (!timer || payload.agentId || payload.parentAgentId) return null;
+  const observed = promptPayload(input), selected = selectedConversation(observed.sessionId);
+  if (!selected || selected.location.subject.kind !== 'work' || selected.location.subject.key !== timer.workKey) return null;
+  const work = resolveWork(timer.workKey), t = transport(work);
+  // A copied/retired timer remains non-human but cannot occupy another watch.
+  if (!t.registrations.some(r => canonical(watchTimer(r.prompt)) === canonical(timer))) return null;
+  const { key, w, c } = ownTimer(work, t, payload), identity = timerIdentity(payload), file = observationPath(work, identity);
+  return withDirectoryGuard(`${file}.guard`, () => {
+    if (!existsSync(file)) atomicJson(file, { schemaVersion: 2, kind: 'native-watch-timer-observation',
+      source: 'userPromptSubmitted', identity, workKey: work.key, sessionId: c.sessionId, selectionId: c.selectionId,
+      key, scheduleId: w.scheduleId, observedAt: observed.observedAt, payload: input });
+    return { proof: fingerprint(file) };
+  });
+}
+function timerObservation(work: WorkContext, t: Transport, input: any) {
+  if (!input?.path) {
+    ownTimer(work, t, input);
+    if (!existsSync(observationPath(work, timerIdentity(input)))) fail('ASDF_LIVE_STALE', 'capture/read the original host fire before checking; no timestamp or timer was inferred');
+  }
+  const proof = input?.path ? parseProof(input) : fingerprint(observationPath(work, timerIdentity(input)));
+  const raw = JSON.parse(readFileSync(verifyProof(chatLocation({ kind: 'work', key: work.key }), proof), 'utf8'));
+  const identity = timerIdentity(raw.payload), expected = observationPath(work, identity);
+  if (normalize(resolve(proof.path)) !== normalize(resolve(expected)) || raw.schemaVersion !== 2
+    || raw.kind !== 'native-watch-timer-observation' || raw.source !== 'userPromptSubmitted'
+    || raw.identity !== identity || raw.workKey !== work.key || raw.sessionId !== t.sessionId
+    || t.selectionId && raw.selectionId !== t.selectionId || raw.observedAt !== promptPayload(raw.payload).observedAt) {
+    fail('ASDF_LIVE_STALE', 'read the original scoped timer observation, not an invented fire');
+  }
+  const current = ownTimer(work, t, raw.payload);
+  if (canonical(raw.key) !== canonical(current.key) || raw.scheduleId !== current.w.scheduleId) {
+    fail('ASDF_LIVE_STALE', 'timer source no longer names the actual bound schedule/generation');
+  }
+  return { ...current, identity, proof };
+}
+export function nativeTimerObservations(work: WorkContext) {
+  const c = selection(work), w = watch(work), dir = join(work.artifactRoot, 'engine', 'native-tools', 'timer-observations');
+  if (!c || !w || !existsSync(dir)) return { observations: [], more: false, mergeAuthorized: false };
+  const rows = readdirSync(dir).filter(n => /^[0-9a-f]{64}\.json$/.test(n)).map(name => {
+    const proof = fingerprint(join(dir, name)), raw = JSON.parse(readFileSync(proof.path, 'utf8'));
+    return { proof, ...raw };
+  }).filter(raw => raw.sessionId === c.sessionId && raw.selectionId === c.selectionId
+    && canonical(raw.key) === canonical(keyOf(w))).sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt));
+  return { observations: rows.slice(0, 64), more: rows.length > 64, mergeAuthorized: false };
+}
 export function validateNativeScheduleCall(call: { subject: Subject; callId: string; operation: string; arguments: any }) {
   if (call.subject.kind !== 'work') fail('ASDF_LIVE_INVALID', 'session scheduling belongs to one selected work');
   const work = resolveWork(call.subject.key), t = transport(work), w = watch(work);
@@ -132,6 +207,7 @@ export function validateNativeScheduleCall(call: { subject: Subject; callId: str
 export async function nativeSchedule(input: unknown): Promise<any> {
   const v = record(input, ['workKey', 'operation', 'threadId', 'rootWorkKey', 'key', 'timer'], 'selected session scheduling');
   const work = resolveWork(string(v.workKey, 'selected work key')), bindings = tools(work);
+  if (v.operation === 'observations') return nativeTimerObservations(work);
   let w = watch(work);
   const available = ['schedule-list', 'schedule-create', 'schedule-stop']
     .every(op => bindings.filter(t => t.operation === op).length === 1);
@@ -162,10 +238,12 @@ export async function nativeSchedule(input: unknown): Promise<any> {
   }
   if (!w) fail('ASDF_LIVE_NOT_WAITING', 'prepare the selected watch first');
   if (v.operation === 'check') {
-    const manual = v.timer === undefined;
-    const input = manual ? { kind: 'manual-watch-check', workKey: work.key, sessionId: t.sessionId,
-      key: v.key ?? keyOf(w), revision: loadWorkflow(work).snapshot.revision } : v.timer;
-    return tick(work, t, input, bindings, manual);
+    try { return await tick(work, t, v.timer ?? { key: v.key ?? keyOf(w) }, bindings, v.timer === undefined); }
+    catch (error) {
+      const pending = nativeNeeded(error);
+      if (!pending) throw error;
+      return { continuation: 'reconcile', watch: watch(work), mergeAuthorized: false, ...pending };
+    }
   }
   if (v.operation === 'suspend') { w = suspend(work, keyOf(w)); t.inventoryJob = undefined; }
   if (v.operation === 'stop' && w.status !== 'stopped') { w = stop(work, keyOf(w)); t.inventoryJob = undefined; }
@@ -250,18 +328,34 @@ async function register(work: WorkContext, t: Transport, bindings: NativeTool[],
   }
 }
 async function tick(work: WorkContext, t: Transport, input: any, bindings: NativeTool[], manual = false) {
-  const timer = manual ? { workKey: work.key, sessionId: t.sessionId, ...input.key } : watchTimer(input?.prompt),
-    identity = hashContent(canonical(input));
-  if (t.ticks[identity]) return t.ticks[identity];
-  if (!timer || timer.workKey !== work.key || timer.sessionId !== t.sessionId || input.sessionId !== t.sessionId
-    || !manual && !t.registrations.some(r => canonical(watchTimer(r.prompt)) === canonical(timer))) fail('ASDF_LIVE_STALE', 'only the original selected schedule protocol can trigger this watch');
-  const key = { watchId: timer.watchId, generation: timer.generation }, w = assertKey(work, key);
-  if (!manual && w.scheduleId === null) fail('ASDF_LIVE_STALE', 'bind/reconcile the actual host schedule before checking');
-  if (work.ref.kind === 'local') enterLocalPRCheck(work, key); else enterLiveCheck(work.legacyId!, key, '');
-  const capture = saveNative({ kind: 'work', key: work.key }, `timer-${identity}.json`, {
-    schemaVersion: 2, kind: manual ? 'native-manual-watch-check' : 'native-watch-timer',
-    workKey: work.key, key, scheduleId: w.scheduleId, payload: input });
   const provider = bindings.filter(b => b.operation === 'observation' || b.operation === 'read-pr');
+  if (provider.length === 1) validateNativeArguments(provider[0].inputSchema, refreshArguments(work, provider[0]));
+  const check = withDirectoryGuard(`${path(work)}.check.guard`, () => {
+    Object.assign(t, transport(work));
+    const observed = manual ? null : timerObservation(work, t, input), key = observed?.key ?? input.key;
+    assertKey(work, key); // Never replay a completed observation for a retired generation.
+    t.checks ??= {};
+    const active = t.activeCheck && t.checks[t.activeCheck];
+    const identity = observed?.identity ?? (active && active.manual && canonical(active.key) === canonical(key)
+      ? active.identity : randomUUID());
+    const prior = t.checks[identity];
+    if (prior?.result) return prior;
+    if (active && active.identity !== identity && canonical(active.key) === canonical(key)) {
+      fail('ASDF_LIVE_BUSY', 'Finish/reconcile the original current check before consuming another captured fire.');
+    }
+    const capture = observed?.proof ?? saveNative({ kind: 'work', key: work.key }, `manual-checks/${identity}.json`, {
+      schemaVersion: 2, kind: 'native-manual-watch-check', workKey: work.key, key, sessionId: t.sessionId, input });
+    const next = prior ?? { identity, key, manual, capture, entered: false };
+    t.checks[identity] = next; t.activeCheck = identity;
+    if (!next.entered) {
+      if (work.ref.kind === 'local') enterLocalPRCheck(work, key); else enterLiveCheck(work.legacyId!, key, '');
+      next.entered = true;
+    }
+    save(work, t);
+    return next;
+  });
+  if (check.result) return check.result;
+  const { key, identity, capture } = check, w = assertKey(work, key);
   let succeeded = false, proof: FileProof | null = null;
   if (provider.length === 1) {
     const result = await nativeRefresh(work, provider[0], `timer-read:${identity}`);
@@ -279,23 +373,24 @@ async function tick(work: WorkContext, t: Transport, input: any, bindings: Nativ
   if (!['awaiting-answers', 'awaiting-approval', 'pr-open', 'merging'].includes(next.lifecycle.stage)) suspend(next, key);
   else if (work.ref.kind === 'local') finishLocalPRCheck(next, key, proof);
   else finishLiveCheck(work.legacyId!, key, '', succeeded);
-  const result = { continuation: 'reconcile', watch: watch(next), mergeAuthorized: false, timer: capture,
+  const result = { continuation: succeeded ? 'reconcile' : 'manual-only', watch: watch(next), mergeAuthorized: false,
+    observationKind: manual ? 'manual' : 'timer', refreshed: succeeded, timer: capture,
     reason: succeeded ? 'Actual selected provider state refreshed; engine delivery admission remains required.' : 'Provider reads unavailable; no approval or merge was inferred.' };
-  t.ticks[identity] = result; t.inventoryJob = undefined; save(work, t);
+  withDirectoryGuard(`${path(work)}.check.guard`, () => {
+    const fresh = transport(work);
+    if (fresh.sessionId !== t.sessionId || fresh.selectionId !== t.selectionId || fresh.activeCheck !== identity) {
+      fail('ASDF_LIVE_STALE', 'selected check changed before recording completion');
+    }
+    fresh.checks![identity].result = result; fresh.activeCheck = undefined;
+    fresh.inventoryJob = undefined; save(work, fresh);
+  });
   return result;
 }
 export async function nativeRefresh(work: WorkContext, tool: NativeTool, jobId: string) {
   const subject: Subject = { kind: 'work', key: work.key }, runtime = nativeRuntime(subject, jobId);
-  const values: Record<string, unknown> = work.ref.kind === 'ado' ? { org: work.ref.org, project: getItem(work.legacyId!).project, id: work.ref.id }
-    : work.delivery.mode === 'pr' ? { org: work.delivery.repository.org, project: work.delivery.repository.project,
-      repository: work.delivery.repository.name, id: work.delivery.prId } : {};
-  const args = { ...tool.fixed };
-  for (const [key, value] of Object.entries(values)) {
-    const parameter = tool.parameters[key as keyof typeof tool.parameters];
-    if (key === 'org' && !parameter) continue;
-    if (!parameter) fail('ASDF_PROVIDER_CAPABILITY', `selected observation has no actual ${key} argument`);
-    args[parameter] = value;
-  }
+  const args = refreshArguments(work, tool);
+  const values = work.ref.kind === 'ado' ? { org: work.ref.org, project: getItem(work.legacyId!).project }
+    : work.delivery.mode === 'pr' ? { org: work.delivery.repository.org, project: work.delivery.repository.project } : {};
   const actual = await runtime.call(tool as any, args, work.artifactRoot), value = actual.result as any;
   if (actual.connection.org !== values.org || actual.scope.org !== values.org || actual.scope.project !== values.project) {
     fail('ASDF_PROVIDER_SCOPE', 'actual selected-work read belongs to another organization/project; no business state was inferred');
@@ -308,10 +403,24 @@ export async function nativeRefresh(work: WorkContext, tool: NativeTool, jobId: 
   const source = saveNative(subject, `observation-${hashContent(jobId)}.json`, { schemaVersion: 2, kind: 'provider-observation',
     subject, provider: 'ado', target, revision: value.revision, complete: value.complete, observedAt: actual.observedAt, signals: value.signals });
   saveNative(subject, `normalization-${hashContent(jobId)}.json`, { schemaVersion: 2, kind: 'provider-normalization', original, observation: source });
-  const event = saveNative(subject, `read-event-${hashContent(jobId)}.json`, { schemaVersion: 2, eventId: `native-read-${source.sha256}`,
-    subject, expectedRevision: snapshot.revision, graphHash: graphHash(snapshot.plan), stageId: 'workflow',
-    attemptId: 'workflow', actionId: 'workflow', kind: 'observation', source });
+  const eventFile = join(work.artifactRoot, 'engine', 'native-tools', `read-event-${hashContent(jobId)}.json`);
+  const event = existsSync(eventFile) ? fingerprint(eventFile) : saveNative(subject, `read-event-${hashContent(jobId)}.json`, {
+    schemaVersion: 2, eventId: `native-read-${source.sha256}`, subject, expectedRevision: snapshot.revision,
+    graphHash: graphHash(snapshot.plan), stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow', kind: 'observation', source });
   const result = runEngine(['observe', '-File', event.path]);
   if (result.exitCode) throw Object.assign(new Error(result.output), JSON.parse(result.output));
   return { ...value, observedAt: actual.observedAt, callId: source.sha256, mutation: JSON.parse(result.output) };
+}
+function refreshArguments(work: WorkContext, tool: NativeTool) {
+  const values: Record<string, unknown> = work.ref.kind === 'ado' ? { org: work.ref.org, project: getItem(work.legacyId!).project, id: work.ref.id }
+    : work.delivery.mode === 'pr' ? { org: work.delivery.repository.org, project: work.delivery.repository.project,
+      repository: work.delivery.repository.name, id: work.delivery.prId } : {};
+  const args = { ...tool.fixed };
+  for (const [key, value] of Object.entries(values)) {
+    const parameter = tool.parameters[key as keyof typeof tool.parameters];
+    if (key === 'org' && !parameter) continue;
+    if (!parameter) fail('ASDF_PROVIDER_CAPABILITY', `selected observation has no actual ${key} argument`);
+    args[parameter] = value;
+  }
+  return args;
 }
