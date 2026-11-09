@@ -148,6 +148,20 @@ local formats reject version 1. `internalWorkStore` exposes read/validation only
 The private `workRecordStore.writeLocalRecord(work, record)` persistence seam is imported only
 by the journal store; storage cannot admit an event or select a route.
 
+`localState.renamePrepared` shares one bounded operation policy between atomic
+file replacement and local-directory publication. Only Windows rename
+`EPERM`/`-4048` is retried, at most ten retries with waits of up to 20 ms within
+a 200 ms monotonic budget after the first denial. Filesystem calls and OS
+scheduling can add elapsed time. The source, destination and prepared bytes
+never change; directory publication checks for a destination before every
+attempt, preserving external collisions, including empty directories.
+Other errors and non-Windows renames retain single-attempt behavior.
+No work/engine/provider operation is replayed. Guard acquisition retains its
+own raw-rename loop; the new budget is not nested inside its attempts.
+Failed staging cleanup rethrows the original error with its native fields,
+the cleanup error and the retained staging path, rather than reporting success
+or removing the canonical target.
+
 [`localConfig.ts`](scripts/lib/localConfig.ts) exports `getLocalConfig()` and
 `setLocalConfig(input)` for independent version-2 `local.config.json`, using
 the existing personal settings pointer. It validates `userName`, explicit

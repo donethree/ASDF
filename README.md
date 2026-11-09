@@ -1010,6 +1010,13 @@ reread rather than repeat the work. Slow evidence checks/processes run outside
 short write guards, with fingerprints/HEAD/authority revalidated at commit.
 No session ownership lock or portfolio scheduler is introduced.
 
+On Windows, a short native rename denial gets a bounded retry of the same
+prepared file or directory, not another work creation or engine action.
+Persistent denial still fails explicitly. If staging cleanup also fails, the
+error retains the original failure and names the remaining staging path;
+inspect it after releasing the conflicting handle before removing it. Existing
+canonical records are never deleted to make replacement succeed.
+
 This is process-interruption recovery for cooperating writers, not power-loss
 durability or filesystem-based exactly-once external delivery. Missing result
 identity means reconcile the exact provider target before retrying. Existing

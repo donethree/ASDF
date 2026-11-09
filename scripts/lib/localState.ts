@@ -30,13 +30,52 @@ export function physical(path: string, errorCode: string): string {
     fail(errorCode, `cannot resolve ${path}: ${(error as Error).message}`);
   }
 }
+
+// Only prepared publication/replacement uses this budget. Guard acquisition
+// keeps its separate raw rename loop, rather than multiplying the two waits.
+export function renamePrepared(source: string, destination: string, options: { exclusive?: boolean } = {}): void {
+  let firstError: unknown, deadline = 0;
+  for (let attempt = 0; ; attempt++) {
+    if (attempt && performance.now() >= deadline) throw firstError;
+    if (options.exclusive && stat(destination)) {
+      throw Object.assign(new Error(`EEXIST: destination already exists, rename '${source}' -> '${destination}'`),
+        { code: 'EEXIST', syscall: 'rename', path: source, dest: destination });
+    }
+    try { renameSync(source, destination); return; }
+    catch (error) {
+      const e = error as NodeJS.ErrnoException;
+      if (process.platform !== 'win32' || e.code !== 'EPERM' || e.errno !== -4048 || e.syscall !== 'rename') throw error;
+      // EPERM against a directory is not a transient file replacement.
+      let target;
+      try { target = stat(destination); } catch { throw error; }
+      if (!options.exclusive && target && !target.isFile()) throw error;
+      if (!attempt) { firstError = error; deadline = performance.now() + 200; }
+      const remaining = deadline - performance.now();
+      if (attempt >= 10 || remaining <= 0) throw firstError;
+      Atomics.wait(pause, 0, 0, Math.min(20, remaining));
+    }
+  }
+}
+
+export function cleanupPrepared(path: string, originalError?: unknown, recursive = false): void {
+  try { rmSync(path, { force: true, recursive }); }
+  catch (cleanupError) {
+    if (!(originalError instanceof Error)) throw cleanupError;
+    Object.assign(originalError, { cleanupPath: path, cleanupError });
+    originalError.message += `; cleanup failed at ${path}: ${(cleanupError as Error).message}; inspect retained staging before removing it`;
+    throw originalError;
+  }
+}
+
 export function atomicText(path: string, text: string): void {
   mkdirSync(dirname(path), { recursive: true });
   const temp = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
+  let failure: unknown;
   try {
     writeFileSync(temp, text, { encoding: 'utf8', flag: 'wx' });
-    renameSync(temp, path);
-  } finally { rmSync(temp, { force: true }); }
+    renamePrepared(temp, path);
+  } catch (error) { failure = error; throw error; }
+  finally { cleanupPrepared(temp, failure); }
 }
 export function atomicJson(path: string, value: unknown): void {
   atomicText(path, JSON.stringify(value, null, 2) + '\n');

@@ -1,12 +1,12 @@
 // Work identity/storage only. The engine owns lifecycle transitions; this
 // module creates/resolves records and exposes an internal persistence seam.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { artifactPath } from './artifacts.ts';
 import { getItem, getItems, STAGES } from './itemStore.ts';
 import { getLocalConfig, validateGitIdentity } from './localConfig.ts';
-import { atomicJson, inside, physical, stat, withDirectoryGuard } from './localState.ts';
+import { atomicJson, cleanupPrepared, inside, physical, renamePrepared, stat, withDirectoryGuard } from './localState.ts';
 import { readRecordVersion, type RecordVersion } from './recordVersion.ts';
 import { adoWorkspaceRecords, branchPrefix, contextPath, validateContextPath, withSettingsGuard } from './settings.ts';
 import { AsdfError, fail, isObject, same } from './util.ts';
@@ -287,19 +287,22 @@ function createLocal(input: LocalWorkInput, requestId?: string): WorkContext {
       checkLocalPath(pending, context);
       mkdirSync(pending, { recursive: true });
       const staged = mkdtempSync(join(pending, 'work-'));
+      let failure: unknown;
       try {
         atomicJson(join(staged, 'work.json'), record);
         // The settings guard serializes creators; also preserve entries
         // introduced externally, including empty directories rename can replace.
         if (stat(localRoot(key))) continue;
-        try { renameSync(staged, root); }
+        try { renamePrepared(staged, root, { exclusive: true }); }
         catch (error) {
+          failure = error;
           if (['EEXIST', 'ENOTEMPTY', 'EACCES', 'EPERM'].includes(String((error as NodeJS.ErrnoException).code))
             && stat(localRoot(key))) continue;
           throw error;
         }
         return localContext(record);
-      } finally { rmSync(staged, { recursive: true, force: true }); }
+      } catch (error) { failure = error; throw error; }
+      finally { cleanupPrepared(staged, failure, true); }
     }
     fail('ASDF_WORK_COLLISION', 'could not reserve a unique local work folder');
   });

@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { it, mock } from 'node:test';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -19,6 +19,61 @@ import { runBaseline } from '../scripts/lib/sdd.ts';
 import { git, newContext, newFolder, newItemWorktree, newRepoWithTwoCommits, REPO, independentNodeTests } from './helpers.ts';
 import { consumeLocalDesignFeedback, observeLocalDesignDriver, readLocalDesignFeedback } from '../scripts/lib/liveContinuation.ts';
 import { adapterEvent } from '../scripts/lib/engineAdapters.ts';
+import { heldRename } from './native-rename.ts';
+
+for (const mode of ['release', 'hold'] as const) {
+  it(`filesystem reliability ${mode === 'release' ? 'recovers transient' : 'reports persistent'} native status replacement without replaying committed engine mutation`,
+    { skip: process.platform !== 'win32' }, async () => {
+      const a = await api(), { settings } = newContext(), root = dirname(settings);
+      const work = createLocalWork({ title: 'One committed native filesystem result' });
+      const invoke = (operation: string, value?: unknown) => {
+        const args = [operation];
+        if (value) args.push('-File', file(root, `${operation}.json`, value).path);
+        else args.push('-Work', work.key);
+        const result = a.runEngine(args);
+        return { exit: result.exitCode, json: JSON.parse(result.output) };
+      };
+      const opened = invoke('open', { eventId: 'native-fs-open', work: work.key });
+      assert.equal(opened.exit, 0, JSON.stringify(opened));
+      const directive = invoke('next').json;
+      assert.ok(directive.ticket, JSON.stringify(directive));
+      const status = join(work.artifactRoot, 'engine', 'status.json');
+      const old = JSON.stringify({ schemaVersion: 2, subject: { kind: 'work', key: work.key },
+        revision: 1, transitionId: opened.json.transitionId }) + '\n';
+      writeFileSync(status, old);
+      const result = await heldRename(root, { matches: (_, to) => to === status, hold: 'destination', mode },
+        () => invoke('start', directive.ticket));
+      assert.equal(result.error, undefined);
+      assert.equal(result.observed.oldBytes, old);
+      assert.equal(result.value.exit, mode === 'hold' ? 1 : 0, JSON.stringify(result.value));
+      if (mode === 'hold') {
+        assert.equal(result.value.json.error, 'ASDF_ENGINE_OBSERVATION_FAILED');
+        assert.equal(result.value.json.operationApplied, true);
+        assert.equal(result.value.json.result.revision, 2);
+        assert.match(result.value.json.message, /EPERM.*rename/);
+        assert.equal(readFileSync(status, 'utf8'), old);
+        assert.ok(result.elapsedMs >= 150 && result.elapsedMs < 1500, String(result.elapsedMs));
+      } else {
+        assert.equal(result.value.json.revision, 2);
+        assert.equal(JSON.parse(readFileSync(status, 'utf8')).revision, 2);
+      }
+      const location = a.workLocation(work), snapshot = readFileSync(join(work.artifactRoot, 'workflow.json'), 'utf8');
+      assert.equal(a.readSnapshot(location)!.revision, 2);
+      const replay = invoke('start', directive.ticket);
+      assert.equal(replay.exit, 0, JSON.stringify(replay));
+      assert.equal(replay.json.revision, 2);
+      assert.equal(replay.json.transitionId, (mode === 'hold' ? result.value.json.result : result.value.json).transitionId);
+      assert.equal(replay.json.directive.kind, 'reconcile', 'a committed start cannot dispatch again');
+      const recovered = invoke('recover');
+      assert.equal(recovered.exit, 0, JSON.stringify(recovered));
+      assert.equal(recovered.json.operationApplied, false);
+      assert.equal(recovered.json.revision, 2);
+      assert.equal(readFileSync(join(work.artifactRoot, 'workflow.json'), 'utf8'), snapshot);
+      assert.equal(a.transitions(location).length, 2);
+      assert.ok(a.transitions(location).every(t => t.status === 'committed'));
+      assert.deepEqual(readdirSync(join(work.artifactRoot, 'engine')).filter(name => name.endsWith('.tmp')), []);
+    });
+}
 
 async function api() {
   assert.ok(existsSync(join(REPO, 'scripts', 'lib', 'engine.ts')), 'shared deterministic engine must exist');

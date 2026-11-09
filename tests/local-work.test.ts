@@ -9,6 +9,59 @@ import { getItem, newItem } from '../scripts/lib/items.ts';
 import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.ts';
 import { setSettings } from '../scripts/lib/settings.ts';
 import { CLI, git, newContext, newFolder, newItemWorktree, newRepoWithTwoCommits, REPO } from './helpers.ts';
+import { createIntakeLocalWork } from '../scripts/lib/work.ts';
+import { heldRename } from './native-rename.ts';
+import { randomUUID } from 'node:crypto';
+
+it('filesystem reliability publishes exactly the original intake identity after a native staged-file handle releases', { skip: process.platform !== 'win32' }, async () => {
+  const { settings, context } = newContext(), root = dirname(settings), id = randomUUID();
+  const canonical = join(context, 'local', id);
+  const input = { title: 'One original intake identity', profile: 'express' as const };
+  const result = await heldRename(root, { matches: (_, to) => to === canonical, hold: 'source', mode: 'release' },
+    () => createIntakeLocalWork(input, id));
+  assert.equal(result.error, undefined);
+  assert.equal(result.value.key, `local:${id}`);
+  const bytes = readFileSync(join(canonical, 'work.json'), 'utf8');
+  assert.equal(bytes, result.attempts[0].bytes);
+  assert.equal(JSON.parse(bytes).intakeRequestId, id);
+  assert.equal(JSON.parse(bytes).schemaVersion, 2);
+  assert.deepEqual(readdirSync(join(context, 'local')), [id]);
+  assert.deepEqual(readdirSync(join(context, '.local-work-pending')), []);
+  assert.equal(createIntakeLocalWork(input, id).key, result.value.key);
+  assert.equal(readFileSync(join(canonical, 'work.json'), 'utf8'), bytes);
+});
+
+it('filesystem reliability bounds native publication denial and retains truthful failed-cleanup evidence', { skip: process.platform !== 'win32' }, async () => {
+  const { settings, context } = newContext(), root = dirname(settings), id = randomUUID(), canonical = join(context, 'local', id);
+  const result = await heldRename(root, { matches: (_, to) => to === canonical, hold: 'source', mode: 'hold' },
+    () => createIntakeLocalWork({ title: 'Denied original intake' }, id));
+  assert.ok(result.error);
+  assert.equal(result.error.code, 'EPERM');
+  assert.equal(result.error.errno, -4048);
+  assert.equal(result.error.syscall, 'rename');
+  assert.equal(result.error.path, result.attempts[0].source);
+  assert.equal(result.error.dest, canonical);
+  assert.equal(result.error.cleanupPath, result.attempts[0].source);
+  assert.equal(result.error.cleanupError.code, 'EPERM');
+  assert.ok(result.error.message.includes(result.error.cleanupPath));
+  assert.equal(existsSync(canonical), false);
+  assert.deepEqual(readdirSync(join(context, 'local')), []);
+  assert.equal(readFileSync(join(result.error.cleanupPath, 'work.json'), 'utf8'), result.attempts[0].bytes);
+  assert.ok(result.elapsedMs >= 150 && result.elapsedMs < 1500, String(result.elapsedMs));
+  assert.ok(result.attempts.length > 1 && result.attempts.length <= 11);
+});
+
+it('filesystem reliability never replaces an external empty intake target introduced during native publication wait', { skip: process.platform !== 'win32' }, async () => {
+  const { settings, context } = newContext(), root = dirname(settings), id = randomUUID(), canonical = join(context, 'local', id);
+  const result = await heldRename(root, { matches: (_, to) => to === canonical, hold: 'source', mode: 'collision' },
+    () => createIntakeLocalWork({ title: 'Collision is not permission to replace' }, id));
+  assert.ok(result.error);
+  assert.equal(result.error.code, 'ASDF_WORK_NOT_FOUND');
+  assert.deepEqual(readdirSync(canonical), []);
+  assert.deepEqual(readdirSync(join(context, 'local')), [id]);
+  assert.deepEqual(readdirSync(join(context, '.local-work-pending')), []);
+  assert.equal(result.attempts.length, 1, 'collision must be checked before issuing another native rename');
+});
 
 async function api() {
   assert.ok(existsSync(join(REPO, 'scripts', 'lib', 'work.ts')), 'provider-neutral work API must exist');
