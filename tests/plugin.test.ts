@@ -2,7 +2,7 @@
 // skill frontmatter and links, and text that would only make sense in other agent harnesses.
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, join, relative } from 'node:path';
+import { basename, join, relative, sep } from 'node:path';
 import { describe, it } from 'node:test';
 import { COMMANDS } from '../scripts/lib/cli.ts';
 import { STAGES } from '../scripts/lib/items.ts';
@@ -63,8 +63,9 @@ describe('manifests', () => {
     assert.equal(hooks.preToolUse[0].matcher, 'powershell|bash|.*repo_pull_request_write|.*start_process|.*interact_with_process');
   });
 
-  it('needs nothing but Node: no PowerShell scripts and no runtime packages', () => {
-    const scripts = walk(REPO).filter((path) => /\.(ps1|psm1|psd1)$/i.test(path));
+  it('needs nothing but Node at runtime: no runtime PowerShell scripts or packages', () => {
+    const scripts = walk(REPO).filter((path) => /\.(ps1|psm1|psd1)$/i.test(path)
+      && !relative(REPO, path).startsWith(`tests${sep}`));
     assert.deepEqual(scripts.map((path) => relative(REPO, path)), []);
     const pkg = readJson('package.json');
     assert.equal(pkg.type, 'module');

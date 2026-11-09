@@ -600,7 +600,8 @@ it('keeps genuine numeric ADO execution compatible through the Work selectors', 
   assert.equal(packet.json.codeRoot, old.repo);
   assert.equal(cli('baseline', '-Work', 'ado:contoso:88', '-BuildCommand', 'echo green').code, 0);
   const afterMutation = readFileSync(file, 'utf8');
-  assert.equal(cli('review-package', '-Work', 'ado:contoso:88', '-RepoPath', old.repo, '-Base', old.base, '-Head', old.head).code, 0);
+  const review = cli('review-package', '-Work', 'ado:contoso:88', '-RepoPath', old.repo, '-Base', old.base, '-Head', old.head);
+  assert.equal(review.code, 0, JSON.stringify(review.json));
   assert.equal(cli('code-path', '-Work', 'ado:contoso:88', '-Path', 'new.ts').code, 0);
   assert.equal(cli('execution-context', '-Id', '88').json.itemId, 88);
   assert.equal(a.resolveWork('ado:contoso:88').schemaVersion, 1);

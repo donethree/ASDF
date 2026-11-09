@@ -50,6 +50,13 @@ describe('SDD helpers', () => {
     assert.match(readFileSync(path, 'utf8'), /second change/);
   });
 
+  it('reviews the commit range even when a file has the same name', () => {
+    writeFileSync(join(repo.repo, `${repo.base}..${repo.head}`), 'not a revision\n');
+    const path = reviewPackage(5, repo.repo, repo.base, repo.head, repo.owner);
+    assert.match(readFileSync(path, 'utf8'), /second change/);
+    assert.match(readFileSync(path, 'utf8'), /diff --git a\/a\.txt b\/a\.txt/);
+  });
+
   it('rejects a ref that does not exist', () => {
     assert.throws(() => reviewPackage(5, repo.repo, 'nope', repo.head, repo.owner), { code: 'ASDF_BAD_REF' });
   });

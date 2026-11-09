@@ -11,7 +11,7 @@ import { fixtureItem as setItem, fixtureStage as setItemStage } from './helpers.
 import { unlockItem } from '../scripts/lib/lock.ts';
 import { reviewPackage, taskDone, taskStart } from '../scripts/lib/sdd.ts';
 import { getConfig, setConfig } from '../scripts/lib/settings.ts';
-import { CLI, REPO, git, newContext, newFolder, newItemWorktree, newWorkspace, runCli, type TestContext } from './helpers.ts';
+import { CLI, git, newContext, newFolder, newItemWorktree, newWorkspace, runCli, type TestContext } from './helpers.ts';
 
 describe('item execution context', () => {
   let ctx: TestContext;
@@ -242,15 +242,20 @@ describe('item execution context', () => {
     assert.equal(existsSync(join(work.workspace, 'marker.txt')), false);
   });
 
-  it('records the controller BASE from the item worktree rather than the original checkout', () => {
+  it('records task BASE from the item worktree rather than the original checkout', () => {
     writeFileSync(join(work.workspace, 'a.txt'), 'unrelated user work\n');
     git('-C', work.workspace, 'commit', '-qam', 'user change');
-    const skill = readFileSync(join(REPO, 'skills', 'subagent-driven-development', 'SKILL.md'), 'utf8');
-    const snippet = /Record BASE \(`([^`]+)`\)/.exec(skill)?.[1];
-    assert.ok(snippet, 'the controller supplies an executable BASE command');
-    const result = spawnSync(snippet.replace('<codeRoot>', work.repo), { cwd: work.workspace, shell: true, encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), work.head);
+    const plan = join(ctx.context, '201-orders', 'plan.md');
+    writeFileSync(plan, '### Task 1: Worktree change\nImplement in the selected checkout.\n');
+    const result = spawnSync(process.execPath, [CLI, 'task-start', '-Id', '201',
+      '-PlanPath', plan, '-TaskNumber', '1', '-RepoPath', work.repo], {
+      cwd: work.workspace, encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const task = JSON.parse(result.stdout);
+    assert.equal(task.base, work.head);
+    assert.equal(task.context.codeRoot, work.repo);
+    assert.notEqual(task.base, git('-C', work.workspace, 'rev-parse', 'HEAD'));
   });
 
   it('does not let the Windows command shell fall back from a UNC cwd', { skip: process.platform !== 'win32' }, () => {

@@ -69,9 +69,9 @@ export function reviewPackage(id: WorkTarget, repoPath: string, base: string, he
     return result.out;
   };
   const sections = [
-    checked(['log', '--no-color', '--oneline', range]),
-    checked(['diff', '--no-color', '--stat', range]),
-    checked(['diff', '--no-color', '-U10', range]),
+    checked(['log', '--no-color', '--oneline', range, '--']),
+    checked(['diff', '--no-color', '--stat', range, '--']),
+    checked(['diff', '--no-color', '-U10', range, '--']),
   ];
   if (typeof id !== 'number' && id.ref.kind === 'local' && execution(id, owner, repoPath).head !== h) {
     fail('ASDF_EXECUTION_CONTEXT', 'checkout HEAD changed during review preparation');
