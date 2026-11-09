@@ -735,7 +735,7 @@ with the configuration correction, while non-push tools continue normally.
   asdf.config.json        orgs, projects, optional MCP hints, work item types, workspaces, user name
   local.config.json       independent local Git workspaces and branch user name (version 2)
   custom-instructions\org-<org>\project-<project>\repo-<repo>\instructions.json
-                         editable before/after instructions for each workflow phase
+                         legacy phase instructions retained from older installs; ignored, not migrated
   memory\org-<org>\project-<project>\repo-<repo>.md
                          merged items and decisions, isolated by full repository identity
   # Code worktrees are separate: <worktreeRoot>\<six-character-name>
@@ -760,11 +760,12 @@ with the configuration correction, while non-push tools continue normally.
 Nothing goes into your repos except the code changes on ASDF's branches.
 
 New versioned item, live-watch, interaction and session records use
-`schemaVersion: 2`. Readers also accept legacy version 1; updates preserve each
-existing record's version, including historical requests inside session runs.
-Unsupported versions fail without overwriting the file. Personal settings stay
-at version 1, and `asdf.config.json` stays at version 2. Repository phase
-instructions keep their existing version-1 format.
+`schemaVersion: 2`. Supported legacy version-1 records remain readable; updates
+preserve each existing record's version, including historical requests inside
+session runs. Unsupported versions fail without overwriting the file. New
+personal settings use version 2; updates preserve the existing pointer's
+version. `asdf.config.json` stays at version 2. Legacy phase-instruction files
+remain untouched and are neither loaded nor migrated.
 
 `worktreeRoot` is selected during manual init and used only for new default
 worktrees. A checkout made by the repo's own procedure, or an existing branch,
