@@ -29,12 +29,13 @@ import { graphHash } from './engineTransitions.ts';
 import { DOCUMENT_SENSORS, TOOL_SENSORS } from './sensors.ts';
 import { verificationPolicy } from './verification.ts';
 import { selectedConversation, publishConversationIndex, promptPayload, retainPrompt, retainSelectedPrompt, retainSelectionEntry,
-  conversationIndexMatches, originalConversationEntry } from './engineNativeChat.ts';
+  conversationIndexMatches, originalConversationEntry, retainFormResponse, originalPromptText } from './engineNativeChat.ts';
 import { parseHostReturn, nativeTaskReturn, parseTerminalReturn as terminalReturn, nativeStartAcknowledgement } from './controllerReturn.ts';
 import { registerNativeTools, nativeRuntime, nativeTools, nativeJob, nativeNeeded, captureNativeTool,
   startNativeTool, nativeToolState, submitNativeTool } from './nativeTools.ts';
 import { nativeSchedule, nativeRefresh, captureNativeTimer } from './nativeScheduler.ts';
 import { watchTimer } from './watchTimer.ts';
+import { hookPayload, toolPayload } from './nativeHookInput.ts';
 
 type RunDirective = Extract<Directive, { kind: 'run-stage' }>;
 export interface Invocation {
@@ -655,7 +656,7 @@ export function selectControllerConversation(input: unknown) {
   return { mutation, capture: captured.proof, directive: engine('next', subject) };
 }
 export function captureSessionStart(input: unknown): { proof: FileProof } {
-  const v = record(input, ['sessionId', 'session_id', 'timestamp', 'cwd', 'source', 'initialPrompt', 'initial_prompt', 'hook_event_name'], 'documented sessionStart payload');
+  const v = hookPayload(input, ['sessionId', 'session_id', 'timestamp', 'cwd', 'source', 'initialPrompt', 'initial_prompt', 'hook_event_name'], 'documented sessionStart payload');
   const id = string(v.sessionId ?? v.session_id, 'actual native session ID');
   if (v.sessionId && v.session_id && v.sessionId !== v.session_id || !['startup', 'resume', 'new'].includes(v.source)) fail('ASDF_SESSION_MAPPING_INVALID', 'actual sessionStart identity/source required');
   const observerId = randomUUID(), path = join(contextPath(), 'host-captures', `${observerId}.json`);
@@ -679,9 +680,12 @@ export function bindControllerSession(input: unknown) {
     stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow' } as ActionTicket;
   return engine('observe', subject, { ...bind(t, 'observation', { source: fingerprint(source) }, `session-${raw.observerId}`) });
 }
-export function captureToolResult(input: unknown): { proof: FileProof } | null {
-  const v = record(input, ['sessionId', 'timestamp', 'cwd', 'toolName', 'toolArgs', 'toolResult', 'error',
-    'agentId', 'agentType', 'parentAgentId'], 'documented postToolUse payload');
+export function captureToolResult(input: unknown): { proof: FileProof; kind?: 'user-response' } | null {
+  const v = toolPayload(input);
+  if (v.toolName === 'ask_user') {
+    const captured = retainFormResponse(input);
+    return captured ? { ...captured, kind: 'user-response' } : null;
+  }
   if (v.toolName !== 'task') return captureNativeTool(input);
   let args = v.toolArgs;
   if (typeof args === 'string') {
@@ -747,14 +751,17 @@ export function respondController(input: unknown): any {
   const v = record(input, ['subject', 'questionId', 'targetHash', 'decision', 'answer', 'capture'], 'controller response'),
     subject = parseSubject(v.subject), l = location(subject), snapshot = readSnapshot(l)!;
   const capture = parseProof(v.capture), raw = JSON.parse(readFileSync(capture.path, 'utf8'));
-  if (fingerprint(capture.path).sha256 !== capture.sha256 || raw.schemaVersion !== 2 || raw.kind !== 'host-user-prompt'
-    || raw.messageIdSource !== 'observer') fail('ASDF_CONTROLLER_CAPTURE', 'use the original observed user-prompt capture');
+  if (fingerprint(capture.path).sha256 !== capture.sha256 || raw.schemaVersion !== 2
+    || !['host-user-prompt', 'host-user-form'].includes(raw.kind)
+    || raw.messageIdSource !== 'observer') fail('ASDF_CONTROLLER_CAPTURE', 'use the original observed user response capture');
+  if (raw.kind === 'host-user-form' && raw.action !== 'accept') fail('ASDF_ENGINE_HUMAN_SOURCE', 'a dismissed or unknown form result supplies no workflow decision');
+  const text = originalPromptText(raw);
   const eventPath = enginePath(l, 'evidence', 'decisions', `${raw.observerId}.event.json`);
   if (existsSync(eventPath)) {
     const event = JSON.parse(readFileSync(eventPath, 'utf8'));
     const decision = JSON.parse(readFileSync(verifyProof(l, event.source), 'utf8'));
     if (decision.questionId !== v.questionId || decision.targetHash !== v.targetHash || decision.decision !== v.decision
-      || decision.answer !== v.answer || decision.source.text !== raw.payload.prompt || decision.source.sessionId !== raw.sessionId) {
+      || decision.answer !== v.answer || decision.source.text !== text || decision.source.sessionId !== raw.sessionId) {
       fail('ASDF_CONTROLLER_REPLAY', 'this original captured message is already bound to another decision; its evidence was preserved');
     }
     return { mutation: engine('decide', subject, event), directive: engine('next', subject) };
@@ -767,7 +774,7 @@ export function respondController(input: unknown): any {
   const decision = enginePath(l, 'evidence', 'decisions', `${raw.observerId}.json`);
   immutableJson(decision, { schemaVersion: 2, kind: 'human-decision', subject, questionId: v.questionId, targetHash: v.targetHash,
     decision: v.decision, answer: v.answer, source: { kind: 'host-message', role: 'user', sessionId: raw.sessionId,
-      messageId: raw.observerId, messageIdSource: 'observer', text: raw.payload.prompt, observedAt: raw.observedAt,
+      messageId: raw.observerId, messageIdSource: 'observer', text, observedAt: raw.observedAt,
       capture: fingerprint(original) } });
   const [stageId, a] = attempt!;
   const event = { schemaVersion: 2, eventId: `decision-${raw.observerId}`, subject, expectedRevision: snapshot.revision,
@@ -831,9 +838,9 @@ export function userCaptures(sessionId: string) {
   const captures = (existsSync(root) ? readdirSync(root) : []).filter(n => /^[0-9a-f-]+\.json$/.test(n)).flatMap(name => {
     const registry = JSON.parse(readFileSync(join(root, name), 'utf8'));
     const path = registry.original.path, raw = JSON.parse(readFileSync(path, 'utf8'));
-    return ['host-user-prompt', 'native-selection-entry'].includes(raw.kind) && raw.sessionId === sessionId
+    return ['host-user-prompt', 'host-user-form', 'native-selection-entry'].includes(raw.kind) && raw.sessionId === sessionId
       ? [{ kind: raw.kind, observerId: raw.observerId, messageIdSource: 'observer', observedAt: raw.observedAt,
-        text: raw.kind === 'native-selection-entry' ? raw.entry : raw.payload.prompt, proof: fingerprint(path) }] : [];
+        text: originalPromptText(raw), ...(raw.kind === 'host-user-form' ? { action: raw.action } : {}), proof: fingerprint(path) }] : [];
   });
   const origin = originalConversationEntry(selected.location, selected.selected,
     (owner, p) => JSON.parse(readFileSync(verifyProof(owner, p), 'utf8')));

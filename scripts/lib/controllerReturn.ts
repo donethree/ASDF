@@ -3,6 +3,7 @@ import { bodyText, parseEvent, proofs, record, string, type FileProof } from './
 import { canonical } from './harness.ts';
 import { fail } from './util.ts';
 import type { Invocation, StageReturn, ReviewReturn } from './controller.ts';
+import { toolPayload } from './nativeHookInput.ts';
 
 export function nativeStartAcknowledgement(text: unknown): boolean {
   if (typeof text !== 'string') return false;
@@ -15,8 +16,7 @@ export function nativeStartAcknowledgement(text: unknown): boolean {
 }
 export function nativeTaskReturn(lane: { native?: Invocation['native']; sessionId?: string }, input: unknown,
   invocationProof: FileProof, selection: { subject: unknown; actionId: string; lane: string }) {
-  const v = record(input, ['sessionId', 'timestamp', 'cwd', 'toolName', 'toolArgs', 'toolResult',
-    'agentId', 'agentType', 'parentAgentId'], 'documented postToolUse payload');
+  const v = toolPayload(input);
   if (!lane.native || lane.native.terminal !== 'synchronous') fail('ASDF_CONTROLLER_CAPTURE', 'the selected synchronous native terminal executor is required');
   if (v.toolName !== 'task' || v.toolResult?.resultType !== 'success') fail('ASDF_CONTROLLER_CAPTURE', 'the actual returned task result is required');
   if (v.agentId || v.parentAgentId) fail('ASDF_CONTROLLER_CAPTURE', 'capture the selected parent task return, not a nested marker');

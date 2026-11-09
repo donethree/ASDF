@@ -452,6 +452,7 @@ authoring-work engine journals and immutable adopted-rule sources.
 |---|---|
 | [`controller.ts`](scripts/lib/controller.ts) | Canonical `asdf.js controller` prepare/run/respond/reconcile, actual worker/reviewer return capture, scope history, current-key fact classification, native association/handoff and local PR manual continuation. |
 | [`controllerReturn.ts`](scripts/lib/controllerReturn.ts) | Shared parsing of original stage/reviewer finals and exact synchronous native task-return binding; start acknowledgements are not terminal results. |
+| [`nativeHookInput.ts`](scripts/lib/nativeHookInput.ts) | Extensible host-envelope projection and nonblocking capture diagnostics. Engine command schemas remain strict; original capture bytes retain unconsumed metadata. |
 | [`engineNativeChat.ts`](scripts/lib/engineNativeChat.ts) | Selected-conversation/question admission, scoped original observations, exact observation replay and confirmed request-to-work association. No lifetime work/session lock or timestamp-based approval. |
 | [`providerBridge.ts`](scripts/lib/providerBridge.ts) | Preflights the actual selected bridge's discovered capabilities/arguments before start; retains original calls, scope/current-principal/wire assignment, exact create/link fields and ID-based reconciliation. No new native transport, HTTP client or hardcoded server prefix. |
 | [`nativeTools.ts`](scripts/lib/nativeTools.ts) | Public discovered-tool binding, original host capture and source-bound provider projection. One decoder interprets direct JSON and coherent MCP structured/text lanes; failed/unknown outcomes and actual operation IDs survive normalization failure. Exact effect/call lineage prevents duplicate mutations across explicit selection and permits recovery of that earlier result without changing its session or target. |
@@ -483,8 +484,8 @@ are not an immutable terminal result or another dispatch authorization.
 
 | Hook | Source and result |
 |---|---|
-| [`user-prompt.ts`](hooks/user-prompt.ts) | No-op before setup or outside selected ASDF work/conversations. Scoped original userPromptSubmitted observations record the owner's exact question boundary and observer ID; output does not alter the prompt. |
-| [`tool-result.ts`](hooks/tool-result.ts) | Documented postToolUse `task` result with the exact selected invocation/lane marker. Retains original payload/result and supplies capture-path context. |
+| [`user-prompt.ts`](hooks/user-prompt.ts) | No-op before setup or outside selected ASDF work/conversations. Scoped original userPromptSubmitted observations record the owner's exact question boundary and observer ID; capture errors warn without rejecting or altering the prompt. |
+| [`tool-result.ts`](hooks/tool-result.ts) | Retains original selected worker/provider results and form replies. Extra host metadata is preserved. Capture errors are nonblocking diagnostics, not permission decisions or lifecycle commands. |
 | [`session-start.ts`](hooks/session-start.ts) | Supplies original sessionStart payload as non-durable host context for first-entry selection. Durable capture is selected-session-only; no unrelated-message archive or native ID manufacture. |
 
 All captured decisions, host results, history envelopes and rule-authority
@@ -502,6 +503,16 @@ replay cannot become responses to later questions. Request-to-work association
 uses the confirmed request relation and its committed original selection.
 Explicit conversation handoff preserves the question and already-held
 approvals; genuine provider approval/vote admission is unchanged.
+
+The existing pre-tool hook observes selected `ask_user` invocation IDs before
+the form opens, supporting both native batched and singular envelopes. Each
+immutable invocation binds the original arguments and current question boundary.
+A repeated notification never rebinds an old form. Post-tool observations retain
+accepted, declined and cancelled replies as version-2 `host-user-form` records.
+Only accepted, successful responses with the original call/arguments and exact
+question/session/selection are admissible through the shared decision owner.
+The recorder does not interpret the answer, advance work or manufacture a
+`userPromptSubmitted` event.
 
 An applied mutation followed by failed derived refresh returns the original
 `operationApplied:true`/committed result plus actual owner status readback.
@@ -690,11 +701,16 @@ actions and reports their real results.
 
 ## Hooks
 
-[`hooks/hooks.json`](hooks/hooks.json) uses Copilot's hook format (version 1). Both hooks are TypeScript files that the hook command runs with `node` (from PowerShell on Windows, bash elsewhere), with `ASDF_PLUGIN_ROOT` set to the plugin root (`${PLUGIN_ROOT}`). Each hook loads the library with a dynamic `import()` inside a `try`, so even a broken install can't fail a session or block a tool.
+[`hooks/hooks.json`](hooks/hooks.json) registers four TypeScript hooks, run with
+`node` and `ASDF_PLUGIN_ROOT` set to the plugin root. Capture failures produce
+nonblocking diagnostics; only the guard's explicit permission checks can deny
+an action. Engine admission remains separate from observation.
 
 | Hook | Script | Timeout | Runs |
 |---|---|---|---|
 | `sessionStart` | [`hooks/session-start.ts`](hooks/session-start.ts) | 30 s | at the start of every session |
+| `userPromptSubmitted` | [`hooks/user-prompt.ts`](hooks/user-prompt.ts) | 30 s | on user messages; retains only selected ASDF observations |
+| `postToolUse` | [`hooks/tool-result.ts`](hooks/tool-result.ts) | 30 s | after tool results; retains only selected ASDF calls |
 | `preToolUse` | [`hooks/guard.ts`](hooks/guard.ts) | 15 s | before each call to a tool its matcher selects |
 
 ### sessionStart: the bootstrap
@@ -716,11 +732,13 @@ When ASDF isn't set up, the context tells the user to run `node "<resolved plugi
 
 [`hooks/guard.ts`](hooks/guard.ts) reads the tool call from stdin and asks `guardDecision` in [`scripts/lib/guard.ts`](scripts/lib/guard.ts). To block the call, it prints `{"permissionDecision":"deny","permissionDecisionReason":"ASDF guard: ..."}`. Copilot runs the hook before its permission check, so a deny stands even in runs that approve every tool.
 
-The matcher (`powershell|bash|.*repo_pull_request_write|.*start_process|.*interact_with_process`) sends it three kinds of tool call:
+The matcher (`ask_user|powershell|bash|.*repo_pull_request_write|.*start_process|.*interact_with_process`) selects:
 
 - the shell tools;
 - MCP tools that run processes, such as Desktop Commander's;
 - the ADO PR write tool.
+- form calls, solely to record their original invocation and current question
+  boundary. Failure to record a form cannot deny it.
 
 It denies:
 

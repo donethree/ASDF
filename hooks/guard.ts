@@ -20,6 +20,10 @@ try {
   const { guardDecision } = await lib('guard.ts');
   const { prop } = await lib('util.ts');
   const request = JSON.parse(await readInput());
+  if (request?.toolName === 'ask_user' || Array.isArray(request?.toolCalls) && request.toolCalls.some((call: { name?: string }) => call?.name === 'ask_user')) {
+    try { (await lib('engineNativeChat.ts')).retainFormInvocations(request); }
+    catch (error) { (await lib('nativeHookInput.ts')).captureWarning(error); }
+  }
   let prefix: string | null = null;
   let policyError: string | undefined;
   try {

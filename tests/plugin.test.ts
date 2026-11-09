@@ -60,7 +60,7 @@ describe('manifests', () => {
       assert.equal(hook.bash, `node "$ASDF_PLUGIN_ROOT/hooks/${file}"`);
       assert.equal(hook.env.ASDF_PLUGIN_ROOT, '${PLUGIN_ROOT}');
     }
-    assert.equal(hooks.preToolUse[0].matcher, 'powershell|bash|.*repo_pull_request_write|.*start_process|.*interact_with_process');
+    assert.equal(hooks.preToolUse[0].matcher, 'ask_user|powershell|bash|.*repo_pull_request_write|.*start_process|.*interact_with_process');
   });
 
   it('needs nothing but Node at runtime: no runtime PowerShell scripts or packages', () => {

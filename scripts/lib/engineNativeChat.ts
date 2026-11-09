@@ -13,6 +13,7 @@ import { failedAttemptQuestion } from './engineTransitions.ts';
 import { fail } from './util.ts';
 import { createHash } from 'node:crypto';
 import { watchTimer } from './watchTimer.ts';
+import { hookPayload, toolPayload } from './nativeHookInput.ts';
 
 export function chatLocation(subject: Subject): EngineLocation {
   return subject.kind === 'work' ? workLocation(resolveWork(subject.key)) : requestLocation(subject.id);
@@ -72,7 +73,7 @@ export function publishConversationIndex(location: EngineLocation) {
     subject: location.subject, sessionId: selected.sessionId, selectionId: selected.selectionId });
 }
 export function promptPayload(input: unknown) {
-  const v = record(input, ['sessionId', 'session_id', 'timestamp', 'cwd', 'prompt', 'hook_event_name', 'agentId', 'agentType', 'parentAgentId'], 'documented user-prompt payload');
+  const v = hookPayload(input, ['sessionId', 'session_id', 'timestamp', 'cwd', 'prompt', 'hook_event_name', 'agentId', 'agentType', 'parentAgentId'], 'documented user-prompt payload');
   const sessionId = string(v.sessionId ?? v.session_id, 'observed native session identity');
   if (v.sessionId && v.session_id && v.sessionId !== v.session_id) fail('ASDF_ENGINE_HUMAN_SOURCE', 'native session fields disagree');
   bodyText(v.prompt, 'original user prompt'); string(v.cwd, 'observed host cwd');
@@ -90,18 +91,84 @@ export function retainSelectedPrompt(input: unknown): { proof: FileProof } | nul
 }
 export function retainPrompt(location: EngineLocation, observed: ReturnType<typeof promptPayload>, snapshot?: WorkflowSnapshot) {
   if (watchTimer((observed.payload as any)?.prompt)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'a timer protocol observation is not a human selection or answer');
-  const observerId = randomUUID(), selected = snapshot?.nativeConversation;
-  const failed = Object.values(snapshot?.stages ?? {}).find(a => a.state === 'failed');
-  const question = failed?.retryQuestion
-    ?? Object.values(snapshot?.stages ?? {}).find(a => ['awaiting-input', 'awaiting-approval'].includes(a.state) && a.question)?.question;
-  const correlation = selected ? { selectionId: selected.selectionId,
-    ...(question?.nativeBoundary?.selectionId === selected.selectionId && question.nativeBoundary.sessionId === selected.sessionId
-      ? { boundaryId: question.nativeBoundary.boundaryId, questionId: question.id, targetHash: question.target.hash } : {}) } : null;
+  const observerId = randomUUID(), correlation = promptCorrelation(snapshot);
   return retainObservation(location, observerId, { schemaVersion: 2, kind: 'host-user-prompt', observerId, messageIdSource: 'observer',
     ...observed, subject: location.subject, correlation }, observed.payload);
 }
+function promptCorrelation(snapshot?: WorkflowSnapshot) {
+  const selected = snapshot?.nativeConversation;
+  const failed = Object.values(snapshot?.stages ?? {}).find(a => a.state === 'failed');
+  const question = failed?.retryQuestion
+    ?? Object.values(snapshot?.stages ?? {}).find(a => ['awaiting-input', 'awaiting-approval'].includes(a.state) && a.question)?.question;
+  return selected ? { selectionId: selected.selectionId,
+    ...(question?.nativeBoundary?.selectionId === selected.selectionId && question.nativeBoundary.sessionId === selected.sessionId
+      ? { boundaryId: question.nativeBoundary.boundaryId, questionId: question.id, targetHash: question.target.hash } : {}) } : null;
+}
+function formPath(location: EngineLocation, sessionId: string, callId: string) {
+  return enginePath(location, 'engine', 'native-forms', `${hashContent(canonical([sessionId, callId]))}.json`);
+}
+function formArguments(input: unknown) {
+  let value = input;
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); }
+    catch { fail('ASDF_ENGINE_HUMAN_SOURCE', 'original form arguments are not valid JSON'); }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'original form arguments are required');
+  return value;
+}
+export function retainFormInvocations(input: unknown) {
+  if (!getSettings()) return;
+  const v = hookPayload(input, ['sessionId', 'cwd', 'toolCallId', 'toolName', 'toolArgs', 'toolCalls',
+    'agentId', 'parentAgentId'], 'native pre-tool payload');
+  if (v.agentId || v.parentAgentId || typeof v.sessionId !== 'string') return;
+  const selected = selectedConversation(v.sessionId);
+  if (!selected) return;
+  const correlation = promptCorrelation(selected.snapshot);
+  if (!correlation?.boundaryId) return;
+  const calls = Array.isArray(v.toolCalls) ? v.toolCalls : [{ id: v.toolCallId, name: v.toolName, args: v.toolArgs }];
+  for (const call of calls) {
+    if (call?.name !== 'ask_user' || call.agentId || call.parentAgentId) continue;
+    const callId = string(call.id, 'original form call identity'), args = formArguments(call.args);
+    const path = formPath(selected.location, v.sessionId, callId);
+    withDirectoryGuard(enginePath(selected.location, 'engine', 'native-prompts.guard'), () => {
+      if (existsSync(path)) {
+        const prior = JSON.parse(readFileSync(path, 'utf8'));
+        if (prior.sessionId !== v.sessionId || prior.call.id !== callId
+          || canonical(formArguments(prior.call.args)) !== canonical(args)) {
+          fail('ASDF_ENGINE_HUMAN_SOURCE', 'a different form cannot replace the original invocation');
+        }
+        return;
+      }
+      atomicJson(path, { schemaVersion: 2, kind: 'native-form-invocation', subject: selected.location.subject,
+        sessionId: v.sessionId, cwd: v.cwd, call, correlation });
+    });
+  }
+}
+export function retainFormResponse(input: unknown): { proof: FileProof } | null {
+  const v = toolPayload(input);
+  if (!getSettings() || v.toolName !== 'ask_user' || v.agentId || v.parentAgentId
+    || typeof v.sessionId !== 'string' || typeof v.toolCallId !== 'string') return null;
+  const selected = selectedConversation(v.sessionId);
+  if (!selected) return null;
+  const path = formPath(selected.location, v.sessionId, v.toolCallId);
+  if (!existsSync(path)) return null;
+  const invocation = JSON.parse(readFileSync(path, 'utf8'));
+  if (canonical(formArguments(v.toolArgs)) !== canonical(formArguments(invocation.call.args))) {
+    fail('ASDF_ENGINE_HUMAN_SOURCE', 'the form result differs from its original invocation');
+  }
+  bodyText(v.toolResult?.textResultForLlm, 'original form result');
+  const observerId = randomUUID(), action = v.toolResult?.toolTelemetry?.properties?.elicitation_action ?? 'unknown';
+  return retainObservation(selected.location, observerId, { schemaVersion: 2, kind: 'host-user-form', observerId,
+    messageIdSource: 'observer', sessionId: v.sessionId, observedAt: new Date(v.timestamp).toISOString(),
+    subject: selected.location.subject, payload: input, action, invocation: proof(path), correlation: invocation.correlation },
+  { sessionId: v.sessionId, toolCallId: v.toolCallId });
+}
+export function originalPromptText(raw: Record<string, any>): string {
+  return bodyText(raw.kind === 'native-selection-entry' ? raw.entry
+    : raw.kind === 'host-user-form' ? raw.payload?.toolResult?.textResultForLlm : raw.payload?.prompt, 'original human response');
+}
 export function sessionStartPayload(input: unknown) {
-  const v = record(input, ['sessionId', 'session_id', 'timestamp', 'cwd', 'source', 'initialPrompt', 'initial_prompt', 'hook_event_name'], 'documented sessionStart payload');
+  const v = hookPayload(input, ['sessionId', 'session_id', 'timestamp', 'cwd', 'source', 'initialPrompt', 'initial_prompt', 'hook_event_name'], 'documented sessionStart payload');
   const sessionId = string(v.sessionId ?? v.session_id, 'observed native session identity');
   if (v.sessionId && v.session_id && v.sessionId !== v.session_id || !['startup', 'resume', 'new'].includes(v.source)) {
     fail('ASDF_ENGINE_HUMAN_SOURCE', 'actual sessionStart identity/source required');
@@ -126,8 +193,10 @@ function retainObservation(location: EngineLocation, observerId: string, raw: Re
       const prior = JSON.parse(readFileSync(replayPath, 'utf8'));
       const original = JSON.parse(readFileSync(prior.original.path, 'utf8'));
       const originalIdentity = original.kind === 'native-selection-entry'
-        ? { sessionStart: original.sessionStart, entry: original.entry } : original.payload;
-      if (proof(prior.original.path).sha256 !== prior.original.sha256 || canonical(originalIdentity) !== canonical(replayIdentity)) {
+        ? { sessionStart: original.sessionStart, entry: original.entry } : original.kind === 'host-user-form'
+          ? { sessionId: original.sessionId, toolCallId: original.payload.toolCallId } : original.payload;
+      if (proof(prior.original.path).sha256 !== prior.original.sha256 || canonical(originalIdentity) !== canonical(replayIdentity)
+        || original.kind === 'host-user-form' && canonical(original.payload) !== canonical(raw.payload)) {
         fail('ASDF_ENGINE_HUMAN_SOURCE', 'the original host observation changed; preserve it rather than replacing its boundary');
       }
       return { proof: prior.original as FileProof };
@@ -171,10 +240,22 @@ export function admitNativeConversation(location: EngineLocation, snapshot: Work
   return {};
 }
 function verifyObservedPrompt(location: EngineLocation, raw: any, read: (proof: FileProof) => any) {
-  if (watchTimer(raw.payload?.prompt ?? raw.entry)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'timer protocol cannot supply human judgement');
-  if (raw.schemaVersion !== 2 || !['host-user-prompt', 'native-selection-entry'].includes(raw.kind) || raw.messageIdSource !== 'observer'
+  if (raw.schemaVersion !== 2 || !['host-user-prompt', 'host-user-form', 'native-selection-entry'].includes(raw.kind) || raw.messageIdSource !== 'observer'
     || !raw.observerId || canonical(raw.subject) !== canonical(location.subject)) {
     fail('ASDF_ENGINE_HUMAN_SOURCE', 'use the original selected host prompt observation');
+  }
+  if (watchTimer(originalPromptText(raw))) fail('ASDF_ENGINE_HUMAN_SOURCE', 'timer protocol cannot supply human judgement');
+  if (raw.kind === 'host-user-form') {
+    const invocation = read(raw.invocation), v = toolPayload(raw.payload);
+    if (invocation.schemaVersion !== 2 || invocation.kind !== 'native-form-invocation'
+      || canonical(invocation.subject) !== canonical(location.subject) || invocation.sessionId !== raw.sessionId
+      || v.sessionId !== raw.sessionId || invocation.call.id !== v.toolCallId || invocation.call.name !== 'ask_user'
+      || v.toolName !== 'ask_user' || v.agentId || v.parentAgentId || v.toolResult?.resultType !== 'success'
+      || raw.action !== 'accept' || v.toolResult?.toolTelemetry?.properties?.elicitation_action !== 'accept'
+      || canonical(invocation.correlation) !== canonical(raw.correlation)
+      || canonical(formArguments(invocation.call.args)) !== canonical(formArguments(v.toolArgs))) {
+      fail('ASDF_ENGINE_HUMAN_SOURCE', 'only an accepted original form response can supply this decision');
+    }
   }
   const registryPath = enginePath(location, 'engine', 'native-prompts', `${string(raw.observerId, 'observer ID')}.json`);
   if (!existsSync(registryPath)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'this prompt has no actual scoped host observation');
@@ -188,17 +269,17 @@ export function admitNativeResponse(location: EngineLocation, snapshot: Workflow
   // A provenance label cannot hide a capture produced by this native path.
   const captured = source.capture ? read(source.capture) : null;
   if (!snapshot.nativeConversation && source.messageIdSource !== 'observer'
-    && !['host-user-prompt', 'native-selection-entry'].includes(captured?.kind)) return;
+    && !['host-user-prompt', 'host-user-form', 'native-selection-entry'].includes(captured?.kind)) return;
   if (!source.capture) fail('ASDF_ENGINE_HUMAN_SOURCE', 'native chat requires its original capture');
   const raw = captured;
   verifyObservedPrompt(location, raw, read);
-  if (raw.kind !== 'host-user-prompt') fail('ASDF_ENGINE_HUMAN_SOURCE', 'an initial work-selection entry is not a response to a later question');
+  if (!['host-user-prompt', 'host-user-form'].includes(raw.kind)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'an initial work-selection entry is not a response to a later question');
   const a = snapshot.stages[stageId];
   const selected = snapshot.nativeConversation, q = decision === 'retry'
     ? a?.state === 'failed' ? failedAttemptQuestion(snapshot, stageId) : null : a?.question;
   const boundary = q?.nativeBoundary, c = raw.correlation;
   if (!selected || !boundary || !c || raw.sessionId !== selected.sessionId
-    || raw.sessionId !== source.sessionId || raw.observerId !== source.messageId || raw.payload.prompt !== source.text
+    || raw.sessionId !== source.sessionId || raw.observerId !== source.messageId || originalPromptText(raw) !== source.text
     || raw.observedAt !== source.observedAt || c.selectionId !== selected.selectionId
     || boundary.selectionId !== c.selectionId || boundary.sessionId !== raw.sessionId
     || c.boundaryId !== boundary.boundaryId || c.questionId !== q!.id || c.targetHash !== q!.target.hash) {

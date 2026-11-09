@@ -1,6 +1,9 @@
 // Capture the original host payload without changing the person's message.
-import { captureUserPrompt } from '../scripts/lib/controller.ts';
-let input = '';
-for await (const chunk of process.stdin) input += chunk;
-try { captureUserPrompt(JSON.parse(input)); process.stdout.write('{}\n'); }
-catch (error) { process.stderr.write(`ASDF could not retain this user message: ${(error as Error).message}\n`); process.exitCode = 1; }
+import { captureWarning } from '../scripts/lib/nativeHookInput.ts';
+try {
+  let input = '';
+  for await (const chunk of process.stdin) input += chunk;
+  const { captureUserPrompt } = await import('../scripts/lib/controller.ts');
+  captureUserPrompt(JSON.parse(input));
+} catch (error) { captureWarning(error); }
+process.stdout.write('{}\n');

@@ -113,7 +113,9 @@ it('repair A known not-invoked recovery admits a new attempt but callback uncert
 });
 
 it('repair A JSON-string task args retain their original payload and terminal result', () => {
-  const f = fixture(), p = prepared(f), payload = taskPayload(f, p, JSON.stringify(argsFor(p)), terminal(f));
+  const f = fixture(), p = prepared(f);
+  const payload = { ...taskPayload(f, p, JSON.stringify(argsFor(p)), terminal(f)), toolCallId: 'native-task-call',
+    traceparent: 'host-trace', futureMetadata: { source: 'host' } };
   const captured = controller.captureToolResult(payload)!;
   assert.ok(captured, 'JSON-string arguments must be captured');
   const raw = JSON.parse(readFileSync(captured.proof.path, 'utf8'));

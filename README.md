@@ -533,6 +533,20 @@ report contracts instead of independently routing or patching lifecycle fields.
 
 ### Bounded controller captures
 
+The user-message and tool-result hooks are observers, not approval gates.
+They retain original host payloads, including extra metadata such as
+`traceparent` and `toolCallId`. Capture errors are nonblocking warnings in
+`asdf-hooks.log` under the temporary directory (`ASDF_HOOK_LOG` overrides it);
+they do not reject input, replace a tool result, or request a repeated answer.
+The engine still validates source, question, target and actual execution proof.
+
+For a prepared question, the existing pre-tool hook records an `ask_user`
+call's identity and question boundary without denying the form. Its result is
+retained as `host-user-form`, not a fabricated chat prompt. `controller
+user-captures` exposes that original proof and form action; `controller respond`
+accepts a genuine accepted response for the matching question. Dismissal,
+decline, unknown outcomes and stale forms never supply an approval.
+
 `controller run -Adapter <absolute-module>` executes one selected action through
 that actual adapter. Native conversational execution instead uses
 `controller prepare -File <input>` with the host's actual `native` capabilities:

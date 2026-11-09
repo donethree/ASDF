@@ -84,14 +84,18 @@ It is not a hidden CLI model launch or a permission grant.
 
 - `ask`: prepare/start, present that complete target, stop for the genuine
   answer. The owner records that question's boundary in the selected
-  conversation. The scoped user-prompt hook retains the original response
-  with an observer ID. Select its exact `host-user-prompt` proof from
+  conversation. Present forms through the host's `ask_user` tool; the existing
+  pre-tool observer binds that call before it opens. The capture hooks retain
+  original chat and form responses without rejecting host metadata. Select
+  the exact `host-user-prompt` or accepted `host-user-form` proof from
   `controller user-captures`, then `controller respond` admits it against that
   boundary. An initial entry, old observation or other conversation is not
   that answer, regardless of its timestamp. Explicit selection/handoff to
   another conversation remains possible; it does not add another design
   approval or invalidate an already committed decision. The PR gate uses
   genuine provider votes/policies, not chat correlation.
+  A dismissed or declined form leaves the question pending and returns control
+  to the person; it does not immediately reopen the form.
 - `wait`: observe only this work/session/generation. Local design waits are
   chat-only. Missing scheduling means manual continuation.
 - `reconcile`: `controller reconcile` reads owner state and captured results.
@@ -115,3 +119,7 @@ It is not a hidden CLI model launch or a permission grant.
 Before setup and in unselected conversations, prompt hooks do not archive
 messages. SessionStart context is non-durable until explicit ASDF selection.
 Existing histories and original captures remain intact.
+Capture warnings are diagnostics, not permission denials, decisions, or a
+request to repeat an answer. Preserve the actual response/result and use the
+controller's explicit capture and admission operations; a missing capture is
+not a completed worker or an approval.
