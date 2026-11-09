@@ -15,13 +15,14 @@ import { heldRename } from './native-rename.ts';
 it('filesystem reliability replaces complete prepared bytes after a native destination handle releases', { skip: process.platform !== 'win32' }, async () => {
   const root = newFolder('rename-replacement'), path = join(root, 'status.json');
   fs.writeFileSync(path, '{"revision":1}\n');
-  const result = await heldRename(root, { matches: (_, to) => to === path, hold: 'destination', mode: 'release' },
+  const result = await heldRename(root, { matches: (_, to) => to === path, hold: 'destination', mode: 'release', delayAfterDenialMs: 300 },
     () => atomicText(path, '{"revision":2,"complete":true}\n'));
   assert.equal(result.error, undefined);
   assert.equal(result.observed.oldBytes, '{"revision":1}\n');
   assert.equal(fs.readFileSync(path, 'utf8'), '{"revision":2,"complete":true}\n');
   assert.ok(result.attempts.length > 1);
   assert.deepEqual(fs.readdirSync(root).sort(), ['native-holder', 'status.json']);
+  assert.ok(result.observed.holderDelayMs >= 200, 'the independent holder must exceed the entire production wait budget');
 });
 
 it('filesystem reliability preserves a nonretryable native source-sharing error when cleanup is also denied', { skip: process.platform !== 'win32' }, async () => {

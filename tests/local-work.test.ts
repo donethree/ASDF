@@ -53,7 +53,7 @@ it('filesystem reliability bounds native publication denial and retains truthful
 
 it('filesystem reliability never replaces an external empty intake target introduced during native publication wait', { skip: process.platform !== 'win32' }, async () => {
   const { settings, context } = newContext(), root = dirname(settings), id = randomUUID(), canonical = join(context, 'local', id);
-  const result = await heldRename(root, { matches: (_, to) => to === canonical, hold: 'source', mode: 'collision' },
+  const result = await heldRename(root, { matches: (_, to) => to === canonical, hold: 'source', mode: 'collision', delayAfterDenialMs: 300 },
     () => createIntakeLocalWork({ title: 'Collision is not permission to replace' }, id));
   assert.ok(result.error);
   assert.equal(result.error.code, 'ASDF_WORK_NOT_FOUND');
@@ -61,6 +61,7 @@ it('filesystem reliability never replaces an external empty intake target introd
   assert.deepEqual(readdirSync(join(context, 'local')), [id]);
   assert.deepEqual(readdirSync(join(context, '.local-work-pending')), []);
   assert.equal(result.attempts.length, 1, 'collision must be checked before issuing another native rename');
+  assert.ok(result.observed.holderDelayMs >= 200, 'the independent holder must exceed the entire production wait budget');
 });
 
 async function api() {

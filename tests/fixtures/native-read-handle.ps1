@@ -13,7 +13,7 @@ function Wait-File([string]$path) {
 }
 try {
     [System.IO.File]::WriteAllText((Join-Path $root 'started'), 'ready')
-    Wait-File $request
+    Wait-File (Join-Path $root 'request-ready')
     $input = [System.IO.File]::ReadAllText($request) | ConvertFrom-Json
     foreach ($path in $input.paths) {
         $full = [System.IO.Path]::GetFullPath($path)
@@ -23,21 +23,28 @@ try {
         $handles += [System.IO.File]::Open($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
     }
     [System.IO.File]::WriteAllText((Join-Path $root 'ready'), 'held')
-    Wait-File $denied
+    Wait-File (Join-Path $root 'denied-ready')
     $observed = [ordered]@{ denied = ([System.IO.File]::ReadAllText($denied) | ConvertFrom-Json) }
     if ([System.IO.File]::Exists($input.destination)) {
         $observed.oldBytes = [System.IO.File]::ReadAllText($input.destination)
     }
+    $delay = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($input.delayAfterDenialMs -gt 0) { Start-Sleep -Milliseconds $input.delayAfterDenialMs }
+    $observed.holderDelayMs = $delay.Elapsed.TotalMilliseconds
     if ($input.mode -eq 'collision') {
         [System.IO.Directory]::CreateDirectory($input.destination) | Out-Null
     }
     [System.IO.File]::WriteAllText((Join-Path $root 'observed.json'), ($observed | ConvertTo-Json -Depth 8))
     if ($input.mode -eq 'hold') { Wait-File $release }
-    elseif ($input.mode -eq 'release') { Start-Sleep -Milliseconds 40 }
 } catch {
     [System.IO.File]::WriteAllText((Join-Path $root 'error.txt'), $_.Exception.ToString())
     exit 1
 } finally {
     foreach ($handle in $handles) { $handle.Dispose() }
+    $acknowledgement = [ordered]@{
+        disposedHandles = $handles.Count
+        targetExists = ([System.IO.Directory]::Exists($input.destination) -or [System.IO.File]::Exists($input.destination))
+    }
+    [System.IO.File]::WriteAllText((Join-Path $root 'closed.json'), ($acknowledgement | ConvertTo-Json))
     [System.IO.File]::WriteAllText((Join-Path $root 'closed'), 'closed')
 }
