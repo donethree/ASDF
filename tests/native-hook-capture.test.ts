@@ -37,13 +37,15 @@ function hook(name: string, input: unknown) {
   }));
   return { code: result.status, output: JSON.parse(result.stdout || '{}'), error: result.stderr };
 }
-function form(f: ReturnType<typeof fixture>, answer = 'local', action = 'accept') {
+function form(f: ReturnType<typeof fixture>, answer = 'local', action = 'accept', shape: 'single' | 'batch' = 'batch') {
   const callId = `form-${++sequence}`;
   const args = { message: 'Choose tracking for this request.', requestedSchema: { properties: {
     tracking: { type: 'string', title: 'Tracking', enum: ['local', 'ado', 'cancel'] },
   } } };
   return {
-    before: { sessionId, cwd: f.root, toolCalls: [{ id: callId, name: 'ask_user', args }] },
+    before: shape === 'single'
+      ? { sessionId, timestamp: Date.now(), cwd: f.root, toolCallId: callId, toolName: 'ask_user', toolArgs: args, traceparent: 'host-trace' }
+      : { sessionId, cwd: f.root, toolCalls: [{ id: callId, name: 'ask_user', args }] },
     after: { sessionId, timestamp: Date.now(), cwd: f.root, toolCallId: callId, toolName: 'ask_user', toolArgs: args,
       toolResult: { resultType: 'success', textResultForLlm: `User responded: ${answer}`,
         sessionLog: `Tracking: ${answer}`, toolTelemetry: { properties: { elicitation_action: action }, metrics: { elicitation_field_count: 1 } } } },
@@ -88,7 +90,7 @@ it('unrelated tool results with native call IDs are quiet no-ops, not reconcilia
 
 for (const choice of ['local', 'ado']) {
   it(`the actual ${choice} form result is retained and admitted once without a second chat answer`, () => {
-    const f = fixture(), value = form(f, choice);
+    const f = fixture(), value = form(f, choice, 'accept', choice === 'local' ? 'single' : 'batch');
     const manifest = JSON.parse(readFileSync(join(REPO, 'hooks', 'hooks.json'), 'utf8'));
     assert.ok(manifest.hooks.preToolUse.some((h: { matcher?: string }) => new RegExp(`^(?:${h.matcher ?? '.*'})$`).test('ask_user')),
       'the existing pre-tool hook must observe form invocation identity');
