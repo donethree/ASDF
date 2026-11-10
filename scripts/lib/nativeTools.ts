@@ -324,6 +324,7 @@ function resultRows(data: any): any[] {
   if (Array.isArray(body)) return body;
   if (Array.isArray(body?.items)) return body.items;
   if (Array.isArray(body?.value)) return body.value;
+  if (Array.isArray(body?.workItems)) return body.workItems;
   return [];
 }
 function resultEntity(data: any): any {

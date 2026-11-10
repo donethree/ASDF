@@ -676,3 +676,78 @@ it('repair B1 fix 1 mixed own-entity scopes cannot be normalized as one requeste
   assert.equal(proposed.code, 1, JSON.stringify(proposed));
   assert.equal(proposed.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
 });
+
+function assignmentReadFixture() {
+  const ctx = newContext();
+  newItem({ id: 42, org: scope.org, project: scope.project, kind: 'parent', type: 'User Story', title: 'Observed work' });
+  const subject = { kind: 'work' as const, key: 'ado:contoso:42' }, root = itemPath(42)!;
+  const opened = runEngine(['open', '-File', proofFixture(root, 'open-observation.json',
+    { eventId: `observation-${++sequence}`, work: subject.key }).path]);
+  assert.equal(opened.exitCode, 0, opened.output);
+  const sessionId = 'native-provider-session';
+  selectControllerConversation({ subject, observation: { sessionId, timestamp: Date.now(),
+    cwd: ctx.src, prompt: 'Continue the selected existing work.' } });
+  const binding = { ...tools.find(t => t.id === 'item')!, id: 'selected-observation', operation: 'observation',
+    reads: [{ toolName: 'arbitrary-prefix.query',
+      inputSchema: schema({ action: str, project: str, wiql: str, top: int }, ['action', 'project', 'wiql', 'top']),
+      arguments: { action: 'wiql', project: scope.project, top: 200,
+        wiql: "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = 'Storage' AND [System.AssignedTo] = @Me AND [System.Id] IN (42)" } }] };
+  assert.equal(command(root, 'tools', { subject, tools: [binding] }).code, 0);
+  const first = command(root, 'refresh', { subject });
+  assert.equal(first.code, 0, JSON.stringify(first));
+  assert.equal(first.value.call.operation, 'process-source');
+  return { ctx, root, subject, sessionId, plan: first.value.call };
+}
+const wiqlRow = (id = 42, org = 'contoso', project = projectId) => ({
+  id, url: `https://dev.azure.com/${org}/${project}/_apis/wit/workItems/${id}`,
+});
+const wiqlResult = (workItems: object[]) => ({
+  queryType: 'Flat', queryResultType: 'WorkItem', asOf: '2026-11-10T12:00:00Z',
+  columns: [{ referenceName: 'System.Id', name: 'ID', url: 'https://dev.azure.com/contoso/_apis/wit/fields/System.Id' }],
+  sortColumns: [], workItems,
+});
+for (const envelope of ['direct', 'MCP text'] as const) {
+  it(`WIQL ${envelope} assignment read retains original scope and resumes without another query`, () => {
+    const f = assignmentReadFixture(), raw = wiqlResult([wiqlRow()]);
+    const actual = envelope === 'direct' ? raw : { content: [{ type: 'text', text: JSON.stringify(raw) }], isError: false };
+    const state = captureOnly(f, f.plan, actual), bytes = readFileSync(state.capture.path);
+    const submit = { subject: f.subject, callId: f.plan.callId, capture: state.capture };
+    const unsupportedName = command(f.root, 'tool-submit', { ...submit, value: { connection, scope, result: raw } });
+    assert.equal(unsupportedName.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED', 'a returned project GUID is not proof of its name');
+    const value = { connection, scope: { ...scope, project: projectId }, result: raw };
+    const accepted = command(f.root, 'tool-submit', { ...submit, value });
+    assert.equal(accepted.code, 0, JSON.stringify(accepted));
+    assert.equal(command(f.root, 'tool-submit', { ...submit, value }).code, 0);
+    assert.equal(command(f.root, 'tool-start', { subject: f.subject, callId: f.plan.callId }).code, 1);
+    const next = command(f.root, 'refresh', { subject: f.subject });
+    assert.equal(next.code, 0, JSON.stringify(next));
+    assert.equal(next.value.call.operation, 'observation', 'consume the captured query instead of invoking it again');
+    assert.equal(next.value.call.arguments.id, 42);
+    const observation = { revision: 3, complete: true, signals: {
+      workItem: { id: 42, assignedToMe: true, stateCategory: 'InProgress' } } };
+    captured(f, next.value.call, rawWorkItem(42, wiqlRow().url), observation);
+    const refreshed = command(f.root, 'refresh', { subject: f.subject });
+    assert.equal(refreshed.code, 0, JSON.stringify(refreshed));
+    assert.equal(refreshed.value.complete, true);
+    assert.deepEqual(readFileSync(state.capture.path), bytes);
+  });
+}
+for (const [label, rows] of [
+  ['foreign organization', [wiqlRow(42, 'foreign')]],
+  ['mixed organizations', [wiqlRow(), wiqlRow(43, 'foreign')]],
+  ['mixed projects', [wiqlRow(), wiqlRow(43, 'contoso', '22222222-2222-4222-8222-222222222222')]],
+  ['empty result', []],
+  ['organization-only URLs', [{ id: 42, url: 'https://dev.azure.com/contoso/_apis/wit/workItems/42' }]],
+] as const) {
+  it(`WIQL ${label} cannot borrow scope from desired arguments or diagnostic metadata`, () => {
+    const f = assignmentReadFixture();
+    const raw = { ...wiqlResult([...rows]), diagnostics: { org: scope.org, project: projectId } };
+    const state = captureOnly(f, f.plan, raw), bytes = readFileSync(state.capture.path);
+    const submitted = command(f.root, 'tool-submit', { subject: f.subject, callId: f.plan.callId, capture: state.capture,
+      value: { connection, scope: { ...scope, project: projectId }, result: raw } });
+    assert.equal(submitted.code, 1, JSON.stringify(submitted));
+    assert.equal(submitted.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
+    assert.equal(command(f.root, 'tool-state', { subject: f.subject, callId: f.plan.callId }).value.state, 'captured');
+    assert.deepEqual(readFileSync(state.capture.path), bytes);
+  });
+}
