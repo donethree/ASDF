@@ -14,9 +14,9 @@ import { inspectDesignFeedback } from './liveContinuation.ts';
 import { admitEvent, fingerprint, inspectLocalDesignFeedback, legacyFeedback, verifyArtifact, verifyFacts, verifyProof, executeTestEvidence } from './engineEvidence.ts';
 import { commitTransition, enginePath, guarded, image, jsonBytes, preparedTransitions, projectionPath, readBytes,
   readSnapshot, readTransition, transitions, recoverPrepared, requestLocation, snapshotPath, projectionConflict, workflowConflict, workLocation, writeCompiledPlan, textImage, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
-import { emptyAttempt, graphHash, initialSnapshot, nextFromSnapshot, reduceEvent, sameValue, stagesOf } from './engineTransitions.ts';
+import { emptyAttempt, gateRecord, graphHash, initialSnapshot, nextFromSnapshot, reduceEvent, sameValue, stagesOf } from './engineTransitions.ts';
 import { integer, invalid, parseEvent, parseSelection, parseSubject, record, string, type ActionTicket, type ArtifactProof,
-  type Directive, type EngineEvent, type EnginePlan, type MutationResult, type Selection, type Subject, type WorkflowSnapshot } from './engineTypes.ts';
+  type Directive, type EngineEvent, type EnginePlan, type MutationResult, type Selection, type Subject, type WorkflowSnapshot, type DecisionTarget } from './engineTypes.ts';
 import type { CompiledStage } from './workflowTypes.ts';
 import { resolveRules } from './rules.ts';
 import { validateEvidenceIndexes, validateInputIndex } from './sensors.ts';
@@ -83,6 +83,11 @@ function baseSnapshot(location: EngineLocation): WorkflowSnapshot {
     snapshot.resumeState = ['awaiting-answers', 'awaiting-approval', 'awaiting-pbis'].includes(location.work.lifecycle.resumeStage ?? '') ? 'waiting' : 'active';
   }
   else if (location.work.lifecycle.stage === 'blocked') { snapshot.state = 'blocked'; snapshot.blocker = 'Historical blocker remains unresolved.'; }
+  // Work recorded mid-repair (pr-feedback) resumes with its PR repair worker.
+  const item = location.work.ref.kind === 'ado' ? getItem(location.work.legacyId!) : null;
+  const recorded = item?.stage ?? location.work.lifecycle.stage;
+  const resumed = ['paused', 'blocked'].includes(recorded) ? item ? item.resumeStage : location.work.lifecycle.resumeStage : recorded;
+  if (resumed === 'pr-feedback' && snapshot.stages['pr-review']?.state === 'pending') snapshot.stages['pr-review'].state = 'revising';
   if (location.work.ref.kind === 'ado') {
     const state = getItem(location.work.legacyId!);
     const effectiveStage = ['paused', 'blocked'].includes(state.stage) ? state.resumeStage : state.stage;
@@ -182,14 +187,14 @@ function load(location: EngineLocation, previewRules = false): WorkflowSnapshot 
   }
   return snapshot;
 }
-function gateImages(location: EngineLocation, snapshot: WorkflowSnapshot, event: EngineEvent, at: string): FileImage[] {
+function gateImages(location: EngineLocation, snapshot: WorkflowSnapshot, event: EngineEvent, at: string, approved?: DecisionTarget): FileImage[] {
   if (event.kind !== 'decision' || event.decision !== 'approve' || !location.work) return [];
   const stage = stagesOf(snapshot.plan).find(s => s.id === event.stageId);
   if (!stage) fail('ASDF_ENGINE_BINDING', 'approval stage is missing');
   const question = snapshot.stages[event.stageId].question!;
-  return stage.produces.filter(o => o.type === 'approval' || stage.approval === 'pr' && o.id === 'pr-review').map(o => image(enginePath(location, o.path),
+  return stage.produces.filter(o => gateRecord(stage, o)).map(o => image(enginePath(location, o.path),
     { schemaVersion: 2, kind: 'approval', subject: event.subject, stageId: event.stageId, attemptId: event.attemptId,
-      target: question.target, questionId: question.id, source: event.source, approvedAt: at }));
+      target: approved ?? question.target, questionId: question.id, source: event.source, approvedAt: at }));
 }
 function projectedLifecycle(snapshot: WorkflowSnapshot, context: WorkContext): string {
   if (snapshot.state === 'completed') return 'done';
@@ -373,7 +378,7 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     admitted.feedback = view;
   }
   const effectiveEvent = admitted.event;
-  const gates = gateImages(location, current, effectiveEvent, admitted.approvalAt ?? at);
+  const gates = gateImages(location, current, effectiveEvent, admitted.approvalAt ?? at, admitted.approvedTarget);
   if (effectiveEvent.kind === 'effect-result' && admitted.pr) {
     const stage = stagesOf(current.plan).find(s => s.id === effectiveEvent.stageId)!;
     for (const output of stage.produces) gates.push(image(enginePath(location, output.path), {

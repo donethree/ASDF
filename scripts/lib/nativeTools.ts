@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { atomicJson, withDirectoryGuard } from './localState.ts';
+import { atomicJson, atomicText, withDirectoryGuard } from './localState.ts';
 import { chatLocation, selectedConversation } from './engineNativeChat.ts';
 import { enginePath, readSnapshot, readTransition } from './engineStore.ts';
 import { fingerprint, verifyProof } from './engineEvidence.ts';
@@ -17,6 +17,7 @@ import type { McpCapability, McpRuntime, McpCall } from './providerBridge.ts';
 import { validateNativeScheduleCall } from './nativeScheduler.ts';
 import { adoUrl } from './setupInputs.ts';
 import { schedulerProjection, schedulerIds } from './nativeScheduleResult.ts';
+import { readSavedOutput, savedOutputSource } from './nativeOutput.ts';
 
 export type NativeOperation = McpCapability['operation'] | 'observation' | 'read-pr' | 'process-source'
   | 'schedule-list' | 'schedule-create' | 'schedule-stop';
@@ -30,12 +31,39 @@ interface NativeCall {
   arguments: Record<string, unknown>; tool: NativeTool; state: 'prepared' | 'invoked' | 'captured' | 'normalized';
   effect?: NonNullable<ActionTicket['effect']>;
   capture?: FileProof; normalized?: FileProof; observedAt?: string; returnedId?: number | null;
+  attempt?: number; retired?: { reason: string; at: string }; output?: FileProof; outputSource?: string;
 }
+// Reads change nothing outside ASDF. An unfinished read never holds up other
+// calls, and a failed, lost or unreadable read is simply read again.
+const READS: readonly string[] = ['process', 'page', 'items', 'current-user', 'read-effect', 'pr-target', 'observation', 'read-pr', 'process-source'];
+// A failed read that settles whether a mutation happened stays for the
+// conductor's uncertain projection instead of being repeated.
+const REPEATABLE: readonly string[] = READS.filter(operation => operation !== 'read-effect');
+// A mutation's result, and the read that settles whether a mutation happened,
+// still need positive scope in the original result. Other reads only must not
+// contradict the selected scope.
+const SCOPE_PROVEN: readonly string[] = ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr', 'read-effect'];
 function root(subject: Subject) { return enginePath(chatLocation(subject), 'engine', 'native-tools'); }
 function registry(subject: Subject) { return join(root(subject), 'tools.json'); }
 function callPath(subject: Subject, callId: string) {
   if (!/^[0-9a-f]{64}$/.test(callId)) fail('ASDF_NATIVE_BINDING', 'use the exact prepared call ID');
   return join(root(subject), 'calls', `${callId}.json`);
+}
+// Copy the host's saved large result beside the original capture, once. The
+// capture itself is never rewritten.
+function retainOutput(call: NativeCall, payload: any): Pick<NativeCall, 'output' | 'outputSource'> | null {
+  if (call.output) return { output: call.output, outputSource: call.outputSource };
+  const source = savedOutputSource(payload?.toolResult?.textResultForLlm);
+  if (!source) return null;
+  const text = readSavedOutput(source).toString('utf8'), path = callPath(call.subject, call.callId).replace(/\.json$/, '.output.txt');
+  if (!existsSync(path)) atomicText(path, text);
+  else if (readFileSync(path, 'utf8') !== text) fail('ASDF_NATIVE_REPLAY', 'another saved result cannot replace the retained one');
+  return { output: fingerprint(path), outputSource: source };
+}
+function resultPayload(call: NativeCall, payload: any) {
+  if (!call.output) return payload;
+  const text = readFileSync(verifyProof(chatLocation(call.subject), call.output), 'utf8');
+  return { ...payload, toolResult: { ...payload?.toolResult, textResultForLlm: text } };
 }
 function activeIndex(sessionId: string) {
   return join(contextPath(), 'host-captures', 'native-tools', `${hashContent(sessionId)}.json`);
@@ -192,14 +220,23 @@ export function nativeJob(subject: Subject, jobId: string) {
 }
 export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNullable<ActionTicket['effect']>): McpRuntime {
   const tools = nativeTools(subject);
-  async function one(tool: NativeTool, args: Record<string, unknown>, operation = tool.operation, mutation = effect) {
+  async function one(tool: NativeTool, args: Record<string, unknown>, operation = tool.operation, mutation = effect): Promise<McpCall> {
     validateNativeArguments(tool.inputSchema, args);
-    const c = selected(subject), callId = hashContent(canonical({ subject, selectionId: c.selectionId, jobId, tool, args, operation }));
+    const c = selected(subject), identity = { subject, selectionId: c.selectionId, jobId, tool, args, operation };
     const prior = mutation && operation === mutation.operation ? invokedEffectCall(subject, mutation) : null;
+    let attempt = 0, callId = hashContent(canonical(identity)), retried: string | undefined;
+    // A retired read stays as history; the next attempt gets its own call ID.
+    while (!prior && existsSync(callPath(subject, callId))) {
+      const old = readCall(subject, callId);
+      if (!old.retired) break;
+      retried = old.retired.reason; attempt += 1;
+      callId = hashContent(canonical({ ...identity, attempt }));
+    }
     const path = callPath(subject, prior?.callId ?? callId);
-    const call: NativeCall = prior ?? (existsSync(path) ? readCall(subject, callId) : { schemaVersion: 2, kind: 'native-tool-call',
+    let call: NativeCall = prior ?? (existsSync(path) ? readCall(subject, callId) : { schemaVersion: 2, kind: 'native-tool-call',
       callId, subject, sessionId: c.sessionId, selectionId: c.selectionId, jobId, operation,
-      toolName: tool.toolName, arguments: args, tool, state: 'prepared', ...(mutation ? { effect: mutation } : {}) });
+      toolName: tool.toolName, arguments: args, tool, state: 'prepared', ...(mutation ? { effect: mutation } : {}),
+      ...(attempt ? { attempt } : {}) });
     current(call, true);
     if (prior && (canonical(prior.tool) !== canonical(tool) || canonical(prior.arguments) !== canonical(args))) {
       fail('ASDF_NATIVE_BINDING', 'preserve the original mutation binding; controller reconcile uses an exact readonly lookup, not another create');
@@ -210,30 +247,50 @@ export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNulla
       if (existsSync(index)) {
         const prior = JSON.parse(readFileSync(index, 'utf8'));
         const pending = readCall(prior.subject, prior.callId);
-        outstanding = (prior.calls ?? [{ subject: prior.subject, callId: prior.callId }]).filter((row: any) => {
-          const old = readCall(row.subject, row.callId);
-          return old.state !== 'normalized' && !retiredSessionRead(old, subject, c.selectionId)
-            && !capturedInventory(old, subject, operation);
-        });
-        if (pending.state !== 'normalized' && !retiredSessionRead(pending, subject, c.selectionId)
+        const rows = (prior.calls ?? [{ subject: prior.subject, callId: prior.callId }]).map((row: any) => ({ row, old: readCall(row.subject, row.callId) }))
+          .filter(({ old }: { old: NativeCall }) => old.state !== 'normalized' && !old.retired
+            && !retiredSessionRead(old, subject, c.selectionId) && !capturedInventory(old, subject, operation));
+        if (pending.state !== 'normalized' && !pending.retired && !READS.includes(pending.operation)
+          && !retiredSessionRead(pending, subject, c.selectionId)
           && !capturedInventory(pending, subject, operation)
           && !(pending.effect && mutation?.effectId === pending.effect.effectId
           && jobId.startsWith('reconcile:')) && !(operation === 'schedule-list'
           && ['schedule-create', 'schedule-stop'].includes(pending.operation)
-          && canonical(pending.subject) === canonical(subject))) fail('ASDF_NATIVE_PENDING', 'one exact host outcome is unresolved; capture/normalize/reconcile it before another call');
+          && canonical(pending.subject) === canonical(subject))) fail('ASDF_NATIVE_PENDING', 'one exact host write outcome is unresolved; capture/normalize/reconcile it before another call');
+        // Unfinished writes count against the session limit; the oldest
+        // unfinished reads are let go instead, since reading again is harmless.
+        const reads = rows.filter(({ old }: { old: NativeCall }) => READS.includes(old.operation)), excess = rows.length - 15;
+        if (excess > reads.length) fail('ASDF_NATIVE_PENDING', 'reconcile the selected session unresolved calls before preparing another; unrelated tool results are never scanned');
+        const dropped = new Set(reads.slice(0, Math.max(0, excess)));
+        outstanding = rows.filter((r: unknown) => !dropped.has(r)).map(({ row }: { row: { subject: Subject; callId: string } }) => row);
       }
-      if (outstanding.length >= 16) fail('ASDF_NATIVE_PENDING', 'reconcile the selected session unresolved calls before preparing another; unrelated tool results are never scanned');
       atomicJson(path, call);
       atomicJson(index, { schemaVersion: 2, kind: 'native-pending-index', subject, callId, sessionId: c.sessionId,
         calls: [...outstanding, { subject, callId }] });
     }
-    if (!call.normalized) throw new NativeToolNeeded(call);
+    if (!call.normalized && REPEATABLE.includes(call.operation)) {
+      const settled = settleRead(call);
+      if (typeof settled === 'string') {
+        atomicJson(callPath(subject, call.callId), { ...readCall(subject, call.callId), retired: { reason: settled, at: new Date().toISOString() } });
+        return one(tool, args, operation, mutation);
+      }
+      call = settled;
+    }
+    if (!call.normalized) {
+      const needed = new NativeToolNeeded(call);
+      if (retried && call.state === 'prepared') needed.issue = retried;
+      throw needed;
+    }
     const raw = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.capture!), 'utf8'));
     const normalized = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.normalized), 'utf8'));
     if (canonical(normalized.capture) !== canonical(call.capture)) fail('ASDF_NATIVE_BINDING', 'normalization lost its original source');
     const returned: McpCall = { ...normalized.value, observedAt: call.observedAt!,
-      original: { route: 'postToolUse', payload: raw.payload, capture: call.capture } };
+      original: { route: 'postToolUse', payload: raw.payload, capture: call.capture, ...(call.output ? { output: call.output } : {}) } };
     return returned;
+  }
+  function capturedData(proof: FileProof) {
+    const raw = JSON.parse(readFileSync(verifyProof(chatLocation(subject), proof), 'utf8'));
+    return decodeNativeResult(resultPayload(readCall(subject, raw.callId), raw.payload)).data;
   }
   return {
     discover: async () => tools.filter(t => !t.operation.startsWith('schedule-') && !['observation', 'read-pr', 'process-source'].includes(t.operation)) as McpCapability[],
@@ -251,11 +308,47 @@ export function nativeRuntime(subject: Subject, jobId: string, effect?: NonNulla
         auxiliary.push((r.original as any).capture);
       }
       const result = await one(tool, args);
+      // Supporting reads need no scope proof of their own, but one that names
+      // another organization or project than the main read is not used.
+      for (const proof of auxiliary) {
+        const data = capturedData(proof);
+        if (sourceOrgs(data).some(org => org !== result.connection?.org) || projectConflict(sourceScope(data), result.scope?.project)) {
+          fail('ASDF_PROVIDER_SCOPE', 'a supporting read returned another organization or project than the selected one; nothing was inferred from it');
+        }
+      }
       if (auxiliary.length) (result.original as any).sources = auxiliary;
       return result;
     },
     normalize: (_capability, call) => call.result,
   };
+}
+// A captured read either completes (supporting reads need no projection), waits
+// for the conductor's projection, or is unusable: the returned reason retires
+// it so the same read is invoked again under a new call ID.
+function settleRead(call: NativeCall): NativeCall | string {
+  if (call.state === 'prepared') return call;
+  if (call.state === 'invoked') return 'The host result for this read was not captured, so it is read again.';
+  const raw = JSON.parse(readFileSync(verifyProof(chatLocation(call.subject), call.capture!), 'utf8'));
+  let kept = call;
+  try {
+    const output = retainOutput(call, raw.payload);
+    if (output && !call.output) atomicJson(callPath(call.subject, call.callId), kept = { ...call, ...output });
+  } catch (error) {
+    if (error instanceof AsdfError && error.code === 'ASDF_NATIVE_OUTPUT_UNAVAILABLE') return error.message;
+    throw error;
+  }
+  const decoded = decodeNativeResult(resultPayload(kept, raw.payload));
+  if (decoded.outcome !== 'success') return `The read did not succeed${decoded.issue ? ` (${decoded.issue})` : ''}, so it is read again.`;
+  return kept.operation === 'process-source' ? completeSupportingRead(kept) : kept;
+}
+// A supporting read's original capture is the evidence its main read cites.
+function completeSupportingRead(call: NativeCall): NativeCall {
+  const path = callPath(call.subject, call.callId).replace(/\.json$/, '.normalized.json');
+  if (!existsSync(path)) atomicJson(path, { schemaVersion: 2, kind: 'native-tool-normalization', subject: call.subject,
+    callId: call.callId, capture: call.capture, value: { supporting: true } });
+  const done: NativeCall = { ...call, state: 'normalized', normalized: fingerprint(path) };
+  atomicJson(callPath(call.subject, call.callId), done);
+  return done;
 }
 export function nativeToolState(input: unknown) {
   const v = record(input, ['subject', 'callId'], 'native call selection'), subject = parseSubject(v.subject);
@@ -295,7 +388,9 @@ export function decodeNativeResult(payload: any): NativeResult {
   let issue: string | null = null;
   if (payload?.error !== undefined) outcome = 'failed';
   if (typeof data === 'string') {
-    try { data = JSON.parse(data); } catch { issue = 'The original result has no structured JSON projection.'; }
+    if (savedOutputSource(data)) {
+      issue = 'The host saved this large result to a file that ASDF has not retained; its preview is not the result.'; data = undefined;
+    } else try { data = JSON.parse(data); } catch { issue = 'The original result has no structured JSON projection.'; }
   }
   if (data && typeof data === 'object' && !Array.isArray(data)
     && (Object.hasOwn(data, 'structuredContent') || Array.isArray(data.content))) {
@@ -484,7 +579,7 @@ export function consumeNativeHostCall(subject: Subject, id: string) {
   const call = readCall(subject, id); current(call);
   if (!call.capture || !call.operation.startsWith('schedule-')) fail('ASDF_NATIVE_BINDING', 'use the actual original scheduler call capture');
   const raw = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.capture), 'utf8'));
-  const decoded = decodeNativeResult(raw.payload);
+  const decoded = decodeNativeResult(resultPayload(call, raw.payload));
   if (call.normalized) {
     const prior = JSON.parse(readFileSync(verifyProof(chatLocation(subject), call.normalized), 'utf8'));
     if (canonical(prior.capture) !== canonical(call.capture)) fail('ASDF_NATIVE_BINDING', 'scheduler normalization lost its original capture');
@@ -507,21 +602,32 @@ export function consumeNativeHostCall(subject: Subject, id: string) {
 }
 export function submitNativeTool(input: unknown) {
   const v = record(input, ['subject', 'callId', 'capture', 'value'], 'typed native normalization'), subject = parseSubject(v.subject);
-  const call = readCall(subject, v.callId); current(call, true);
+  let call = readCall(subject, v.callId); current(call, true);
   const capture = parseProof(v.capture), l = chatLocation(subject);
   if (!call.capture || canonical(call.capture) !== canonical(capture)) fail('ASDF_NATIVE_BINDING', 'submit the original capture of this exact pending call');
   const raw = JSON.parse(readFileSync(verifyProof(l, capture), 'utf8'));
-  const value = record(v.value, ['connection', 'scope', 'result'], 'actual scoped native result'), decoded = decodeNativeResult(raw.payload), data = decoded.data;
+  const output = retainOutput(call, raw.payload);
+  if (output && !call.output) atomicJson(callPath(subject, call.callId), call = { ...call, ...output });
+  if (call.operation === 'process-source') {
+    const settled = settleRead(call);
+    if (typeof settled === 'string') fail('ASDF_NATIVE_READ_REPEAT', `${settled} Repeat the operation; it prepares the read again.`);
+    return { status: 'normalized', callId: call.callId, source: settled.normalized, original: capture };
+  }
+  const value = record(v.value, ['connection', 'scope', 'result'], 'actual scoped native result'), decoded = decodeNativeResult(resultPayload(call, raw.payload)), data = decoded.data;
   if (call.operation.startsWith('schedule-')) {
     if (value.connection !== undefined || value.scope !== undefined) fail('ASDF_LIVE_INVALID', 'session scheduler projections do not claim provider scope');
     schedulerProjection(call, decoded, value.result);
   } else {
     validateProjection(call, decoded, value);
-    const actualScope = sourceScope(data);
-    if (value.connection?.id !== call.tool.connectionId || !sourceOrgs(data).includes(value.connection?.org)
-    || sourceOrgs(data).some(org => org !== value.connection?.org)
-    || value.scope?.org !== value.connection.org || !verifiedProject(actualScope, value.scope?.project)
-    || value.scope.scope?.kind === 'team' && !actualScope.teams.includes(value.scope.scope.team)) {
+    const actualScope = sourceScope(data), orgs = sourceOrgs(data), org = value.connection?.org;
+    const team = value.scope?.scope?.kind === 'team' ? value.scope.scope.team : undefined;
+    if (value.connection?.id !== call.tool.connectionId || typeof org !== 'string' || value.scope?.org !== org
+      || orgs.some(found => found !== org) || projectConflict(actualScope, value.scope?.project)
+      || team !== undefined && actualScope.teams.length > 0 && !actualScope.teams.includes(team)) {
+      fail('ASDF_PROVIDER_SCOPE_UNVERIFIED', 'the result belongs to another transport, organization, project or team than the one selected; nothing was inferred from it');
+    }
+    if (SCOPE_PROVEN.includes(call.operation) && (!orgs.includes(org) || !verifiedProject(actualScope, value.scope?.project)
+      || team !== undefined && !actualScope.teams.includes(team))) {
       fail('ASDF_PROVIDER_SCOPE_UNVERIFIED', 'positive organization/project/team evidence must come from the original result, not tool registration or desired arguments');
     }
   }
@@ -543,11 +649,15 @@ export function captureNativeTool(input: unknown): { proof: FileProof } | null {
   const candidates = (pending.calls ?? [{ subject: pending.subject, callId: pending.callId }])
     .filter((row: any) => canonical(row.subject) === canonical(selected!.location.subject))
     .map((row: any) => readCall(row.subject, row.callId))
-    .filter((call: NativeCall) => call.selectionId === selected!.selected.selectionId
+    .filter((call: NativeCall) => !call.retired && call.selectionId === selected!.selected.selectionId
       && v.toolName === call.toolName && canonical(args) === canonical(call.arguments));
   if (!candidates.length) return null;
-  if (candidates.length !== 1) fail('ASDF_NATIVE_BINDING', 'several outstanding calls have identical wire arguments; reconcile their original outcomes without guessing call identity');
-  const call = candidates[0] as NativeCall;
+  // Several jobs may read with identical arguments; the result belongs to the
+  // one actually invoked.
+  const invoked = candidates.filter((call: NativeCall) => call.state === 'invoked');
+  const chosen = invoked.length ? invoked : candidates;
+  if (chosen.length !== 1) fail('ASDF_NATIVE_BINDING', 'several outstanding calls have identical wire arguments; reconcile their original outcomes without guessing call identity');
+  const call = chosen[0] as NativeCall;
   current(call);
   const path = callPath(call.subject, call.callId).replace('.json', '.capture.json');
   return withDirectoryGuard(`${path}.guard`, () => {
@@ -560,10 +670,15 @@ export function captureNativeTool(input: unknown): { proof: FileProof } | null {
       return { proof: fingerprint(path) };
     }
     atomicJson(path, body);
-    const proof = fingerprint(path), data = nativeResultData(v) as any;
+    const proof = fingerprint(path);
+    // The host may delete its temp file later; keep the whole result now. A
+    // failure here is settled when the call is next used, never at capture.
+    let output: ReturnType<typeof retainOutput> = null;
+    try { output = retainOutput(fresh, v); } catch (error) { if (!(error instanceof AsdfError)) throw error; }
+    const kept: NativeCall = { ...fresh, ...(output ?? {}) }, data = nativeResultData(resultPayload(kept, v)) as any;
     const ids = identityIds(call, data), returnedId = ids.length === 1 ? ids[0] : null;
     const observedAt = new Date(v.timestamp).toISOString();
-    atomicJson(callPath(call.subject, call.callId), { ...fresh, state: 'captured', capture: proof, observedAt, returnedId });
+    atomicJson(callPath(call.subject, call.callId), { ...kept, state: 'captured', capture: proof, observedAt, returnedId });
     if (call.effect && ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr'].includes(call.operation)) {
       retainNativeEffectIdentity(call, proof, returnedId, observedAt, data);
     }

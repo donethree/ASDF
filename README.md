@@ -248,13 +248,21 @@ tool-start/capture/tool-submit path; no Node adapter is required. It retains
 original results, observes scope and maps literal fields to the discovered
 schema. Missing discovered capabilities remain explicit; local work is available.
 Direct structured results and coherent MCP structured/text-content envelopes
-are supported. Actual IDs survive before normalization; unsupported IDs,
+are supported. When the host saves a large result to a temp file instead of
+returning it, ASDF copies that whole file beside the original capture as the
+result arrives; the notice and its preview are never used as the result.
+Reads change nothing outside ASDF, so an unfinished read never holds up another
+call, a supporting read (a binding's `reads`) completes without a projection,
+and a failed, lost or no-longer-available read is simply invoked again under a
+new call ID. Actual IDs survive before normalization; unsupported IDs,
 assignee identities and relation URLs are refused before the projection is
 frozen, so a corrected source-bound submission remains possible. Failed or
 ambiguous originals never become success or proof that a write did not happen.
 Scope comes from the item's own self URLs and structured organization/project
-facts, not Hyperlinks, remote relations or attachments. Project names and IDs
-remain distinct evidence; a GUID URL alone cannot establish a project name.
+facts, not Hyperlinks, remote relations or attachments. A read needs only to not
+contradict the selected organization/project/team; a write's result and the
+read that settles an uncertain write still need positive scope in the original
+result, where a GUID URL alone cannot establish a project name.
 
 Re-run the same command to edit setup. All valid configuration updates are
 allowed, including context, checkout, organization and branch-user changes,
@@ -957,9 +965,27 @@ Verification uses actual repository commands, not a worker `testsPassed` flag.
 The library's `executeTestEvidence(work,ticket,scope,taskNumber,base)` runs
 bounded real commands, without fictitious completed implementation tasks.
 An explicit `.asdf-verification.json` takes precedence over package.json and
-supports non-Node repositories. Otherwise every applicable
+supports non-Node repositories; the repository's own file wins over one kept in
+the work's ASDF folder. Otherwise every applicable
 build/test/lint/typecheck package script runs for final scope. No tools are
 installed and no user environment or tool configuration is rewritten.
+
+PR review, merge and close-out require the verification and self-review stages
+only when those stages are in the work's plan. Work adopted with an open PR
+carries only its remaining stages; what ran before adoption is not demanded
+again, and the PR's own builds, policies and votes gate it. A commit made after
+verification or adoption (a PR repair) needs a fresh final run of the current
+HEAD before merge: the controller runs the repository checks itself when merge,
+delivery or close-out starts, never a redesign or another self-review. PR votes
+observed on a repaired head approve that head; changed reviewed artifacts still
+need their own revision.
+
+A `change` answer at PR review, or PR feedback observed while the PR waits (a
+human thread whose last comment is not ASDF's, a failed build or a merge
+conflict), sends the PR to the PR review stage's repair worker
+(`receiving-code-review`), never back to delivery. Work recorded as
+`pr-feedback` before the engine existed starts with that repair. When the
+worker reports, the gate waits again for the PR's own votes on the new head.
 
 `test-execution` records include the actual runId, bindings, scope, current
 head/base/root/branch, taskNumber, source-bound policy and individual command/
@@ -1043,7 +1069,10 @@ the journal is an explicit authority conflict, not another engine state owner.
 ### Actual configured verification
 
 Put the repository's existing commands in `.asdf-verification.json` when it
-does not use npm, or when its verification policy differs from package scripts:
+does not use npm, or when its verification policy differs from package scripts.
+Keep the file in the repository to share it with the team, or in the work's
+ASDF folder (its artifact folder under the ASDF context) to keep ASDF files out
+of the repository; a repository file wins when both exist:
 
 ```json
 {
@@ -1078,6 +1107,9 @@ grace (at most 2147498647 ms); it does not use the same JavaScript timer.
 Invalid, nonfinite, fractional or unrepresentable budgets fail rather than
 being clamped. Package-script fallback retains a 600000 ms default per check;
 that default is not an explicit-policy maximum.
+Large output never fails a check: each stream keeps its first 128 KiB and last
+384 KiB with a note of how much was omitted, and the command's own exit code
+decides the outcome.
 `inputs` may declare additional repository-relative input files. Optional
 `knownFailure` names the exact recorded baseline failure: its nonzero exit
 and matching baseline/current logs remain failures, never relabeled passes.

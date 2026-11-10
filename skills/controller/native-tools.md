@@ -41,8 +41,18 @@ Run `controller intake`, `run`, `reconcile`, `refresh`, `pr-target` or
    `controller tool-state` returns its `capture`, actual `returnedId` and state.
    Object and JSON-string tool arguments are supported. Worker/unrelated
    outputs cannot occupy this call. Observer call IDs are not native IDs.
-4. `normalization-needed`: submit the source-bound projection with
-   `controller tool-submit`:
+   When the host saves a large result to a temp file ("Output too large to
+   read at once ... Saved to: <path>"), the hook copies that whole file beside
+   the capture (`output`, `outputSource` in tool-state). Never project from
+   the notice or its preview.
+4. Repeat the original bounded operation. A supporting read (a binding's
+   `reads`, operation `process-source`) completes on its own: its capture is
+   the evidence, with no projection. A read whose result failed, was never
+   captured, or whose saved file is no longer available is retired and comes
+   back as `tool-needed` with a new call ID and an `issue`; invoke it again, or
+   tell the person if the same issue keeps returning.
+5. `normalization-needed`: submit the source-bound projection with
+   `controller tool-submit`, then repeat the operation:
 
 ```ts
 {
@@ -51,17 +61,22 @@ Run `controller intake`, `run`, `reconcile`, `refresh`, `pr-target` or
 }
 ```
 
-5. Repeat the original bounded operation to consume the capture, not the
-   host tool. `awaiting-tool-result` means the invocation may have happened:
-   retain/reconcile its original outcome, never invoke it again.
+6. `awaiting-tool-result` applies to writes: the invocation may have happened,
+   so retain/reconcile its original outcome and never invoke it again. An
+   unfinished read never blocks another call; an unresolved write does.
 
 Projection is the conductor's interpretation of the actual result, not a
 worker-authored provider/human/test/review receipt. ASDF constructs those
-envelopes and admits them through the existing owners. Positive scope must
-occur in the raw result (actual org/project URL or fields; team when selected).
-Metadata alone cannot establish it. Original and normalized sources remain
-linked. An uncertain write's ID survives immediately before normalization.
-Foreign scope remains foreign; no lookup of an equal numeric ID here settles it.
+envelopes and admits them through the existing owners. A read's result must
+not contradict the selected organization/project/team (its own self URLs and
+structured fields), and the connection must be the call's transport; a read
+without its own scope evidence is accepted. A write's result, and the
+`read-effect` that settles an uncertain write, still need positive scope in
+the raw result; metadata alone cannot establish it. A supporting read that
+names another organization or project than its main read is not used.
+Original and normalized sources remain linked. An uncertain write's ID
+survives immediately before normalization. Foreign scope remains foreign; no
+lookup of an equal numeric ID here settles it.
 
 ## Provider projections
 

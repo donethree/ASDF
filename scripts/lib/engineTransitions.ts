@@ -54,6 +54,16 @@ export function initialSnapshot(subject: Subject, plan: EnginePlan): WorkflowSna
     observationIds: {}, observationEvents: {}, authority: null, execution: null, feedbackMarkers: {}, pr: null, children: null, repositoryBinding: null, hostCaptures: {}, pauseReason: null, blocker: null, error: null, pendingRecovery: null, pendingFeedback: null,
     observedChanges: [], updatedAt: null };
 }
+// A gate's approval record is written by the engine when the gate is approved,
+// never by its worker; the PR gate declares its record as a review output.
+export function gateRecord(stage: CompiledStage, output: { id: string; type: string }): boolean {
+  return output.type === 'approval' || stage.approval === 'pr' && output.id === 'pr-review';
+}
+// The PR's own votes and policies are enforced where the gate is approved (a
+// provider observation) and where it merges, never on the worker repairing it.
+export function gateCheck(stage: CompiledStage, check: { id: string }): boolean {
+  return stage.approval === 'pr' && check.id === 'pr-policy';
+}
 export function targetFor(stage: CompiledStage, snapshot: WorkflowSnapshot, context: WorkContext | null) {
   const activeIds = new Set(stagesOf(snapshot.plan).flatMap(s => s.produces.map(o => o.id)));
   if (snapshot.plan.mode === 'profile') for (const input of snapshot.plan.compiled.externalInputs) activeIds.add(input.id);
@@ -187,7 +197,10 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
     const missing = stage.consumes.filter(x => x.requirement !== 'optional' && !snapshot.artifacts[x.id]);
     if (missing.length) return { kind: 'error', subject, revision, code: 'ASDF_ENGINE_INPUT_REQUIRED',
       message: `${stage.id} needs current artifacts: ${missing.map(x => x.id).join(', ')}` };
-    const target = stage.approval === 'design' || stage.approval === 'pr' ? targetFor(stage, snapshot, context) : null;
+    // A requested PR change or observed PR feedback sends the PR to this gate's
+    // own repair worker; the PR's own votes approve it again afterwards.
+    const repair = stage.approval === 'pr' && a.state === 'revising';
+    const target = !repair && (stage.approval === 'design' || stage.approval === 'pr') ? targetFor(stage, snapshot, context) : null;
     const kind = target ? 'ask' : 'run-stage';
     const ticket = ticketFor(snapshot, stage.id, kind, inputs, target);
     if (kind === 'ask') return { kind, subject, revision, directiveId: ticket.directiveId, stageId: stage.id, ticket,
@@ -202,14 +215,14 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
         reconciliation: { operation: 'read-exact-pr-target', repository: context.delivery.repository, prId: context.delivery.prId, sourceHead: snapshot.execution?.head ?? null } };
     }
     return { kind, subject, revision, directiveId: ticket.directiveId, stageId: stage.id, ticket, inputs,
-      worker: stage.worker, bindings: stage.bindings, checks: stage.sensors,
+      worker: stage.worker, bindings: stage.bindings, checks: stage.sensors.filter(c => !gateCheck(stage, c)),
       context, answers: a.answers, completedTasks: snapshot.plan.mode === 'legacy' ? snapshot.plan.completedTasks : [],
       ...(snapshot.rules ? { rules: rulesForStage(snapshot.rules, stage.id) } : {}),
       advisories: Object.entries(snapshot.stages).flatMap(([stageId, attempt]) => (attempt.checkResults ?? []).flatMap((r, index) =>
         ['fail', 'could-not-run'].includes(r.outcome) && stagesOf(snapshot.plan).find(s => s.id === stageId)?.sensors.some(s => s.id === r.checkId && s.mode === 'advisory')
           ? [{ stageId, checkId: r.checkId, outcome: r.outcome, reason: r.reason, findings: r.findings, proof: attempt.checks![index] }] : [])),
       policy: snapshot.plan.mode === 'profile' ? snapshot.plan.compiled.policy : null,
-      outputs: stage.produces.map(o => ({ ...o, relativePath: o.path, path: join(context!.artifactRoot, o.path) })),
+      outputs: stage.produces.filter(o => !gateRecord(stage, o)).map(o => ({ ...o, relativePath: o.path, path: join(context!.artifactRoot, o.path) })),
       operation: ticket.effect?.operation ?? 'execute-stage', response: { operation: 'report', arguments: ['-File', '<outcome.json>'], kinds: ticket.effect ? ['effect-result'] : ['stage-result'] } };
   }
   // Only a committed close-out can establish completion.
@@ -232,6 +245,8 @@ function admittedBinding(snapshot: WorkflowSnapshot, event: EngineEvent): StageA
 export interface AdmittedEvent {
   event: EngineEvent; at: string; outputs?: ArtifactProof[]; sourceIdentity?: string; sourceHash?: string;
   answer?: string; approvalAt?: string; plan?: EnginePlan; resolvedWork?: string;
+  approvedTarget?: import('./engineTypes.ts').DecisionTarget;
+  prRepair?: boolean;
   intake?: import('./backlogIntake.ts').IntakeState;
   revisedArtifacts?: Record<string, ArtifactProof>;
   revisedIndexes?: Record<string, FileProof>;
@@ -423,6 +438,9 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     snapshot.observationEvents[admitted.sourceIdentity] = event.eventId;
     if (admitted.hostCapture) snapshot.hostCaptures[admitted.hostCapture.runId] = admitted.hostCapture.source;
     if (admitted.pr) snapshot.pr = admitted.pr;
+    if (admitted.prRepair && snapshot.stages['pr-review']?.state === 'awaiting-approval') {
+      snapshot.stages['pr-review'].state = 'revising'; snapshot.state = 'active';
+    }
     if (admitted.pr?.status === 'completed') {
       // Actual provider completion settles the known delivery, not a fabricated
       // human vote or permission to replay its merge operation.
@@ -541,7 +559,7 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
           const stage = stagesOf(snapshot.plan).find(s => s.id === event.stageId);
           if (!stage || stage.approval === 'none') fail('ASDF_ENGINE_APPROVAL_REQUIRED', 'this stage has no human approval gate');
           a.state = 'completed'; snapshot.state = 'active';
-          snapshot.approvals[event.stageId] = { target: a.question.target, questionId: a.question.id, source: event.source, at: admitted.approvalAt ?? at };
+          snapshot.approvals[event.stageId] = { target: admitted.approvedTarget ?? a.question.target, questionId: a.question.id, source: event.source, at: admitted.approvalAt ?? at };
           for (const output of admitted.outputs ?? []) snapshot.artifacts[output.id] = output;
           if (snapshot.plan.executionMode === 'container' && event.stageId === 'breakdown') snapshot.state = snapshot.children?.completed ? 'active' : 'waiting';
         } else if (event.decision === 'answer') {
@@ -552,8 +570,13 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         }
         else if (event.decision === 'change') {
           a.state = 'revising'; snapshot.state = 'active'; delete snapshot.approvals[event.stageId];
-          const producer = stagesOf(snapshot.plan).find(s => s.produces.some(o => a.question!.target.artifacts.some(x => x.path === snapshot.artifacts[o.id]?.path)));
-          if (producer) snapshot.stages[producer.id].state = 'revising';
+          if (stagesOf(snapshot.plan).find(s => s.id === event.stageId)?.approval === 'pr') {
+            // The open PR is repaired in place, never by reopening its delivery.
+            if (admitted.answer) a.answers.push({ questionId: a.question.id, answer: admitted.answer, source: event.source, at: admitted.approvalAt ?? at });
+          } else {
+            const producer = stagesOf(snapshot.plan).find(s => s.produces.some(o => a.question!.target.artifacts.some(x => x.path === snapshot.artifacts[o.id]?.path)));
+            if (producer) snapshot.stages[producer.id].state = 'revising';
+          }
         }
       }
     } else if (event.kind === 'stage-result') {
@@ -583,8 +606,9 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         if (stage.id === 'close-out') snapshot.state = 'completed';
       } else if (event.outcome === 'ready-for-approval') {
         if (stage.approval === 'none') fail('ASDF_ENGINE_TRANSITION', 'this technical stage has no approval gate');
-        const target = { hash: hashContent(canonical({ subject: snapshot.subject, gate: stage.approval, artifacts: a.outputs })),
-          artifacts: a.outputs.map(({ path, sha256 }) => ({ path, sha256 })) };
+        const target = stage.approval === 'pr' ? targetFor(stage, snapshot, context)
+          : { hash: hashContent(canonical({ subject: snapshot.subject, gate: stage.approval, artifacts: a.outputs })),
+            artifacts: a.outputs.map(({ path, sha256 }) => ({ path, sha256 })) };
         a.question = { id: event.actionId, prompt: 'Decide on the complete current target.', choices: ['approve', 'change'], target };
         a.state = 'awaiting-approval'; snapshot.state = 'waiting';
       } else if (event.outcome === 'input-required') {

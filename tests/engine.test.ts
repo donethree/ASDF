@@ -882,13 +882,14 @@ it('local ADO-repository PR delivery uses prepared effects, real votes/policies 
     policies: [{ id: 'actual-policy-id', status: 'approved', required: true }], threads: [],
     source: { kind: 'provider-snapshot', revision: 7, observedAt: '2026-11-07T08:09:00Z', complete: true },
   });
-  git('-C', f.repo, 'commit', '--allow-empty', '-m', 'Owned fixture advances after the PR question');
+  git('-C', f.repo, 'commit', '--allow-empty', '-m', 'Another head the checkout is not at');
   const changedHead = git('-C', f.repo, 'rev-parse', 'HEAD');
+  git('-C', f.repo, 'reset', '--hard', sourceHead);
   const stale = file(f.work.artifactRoot, 'evidence/changed-head-votes.json', {
     ...JSON.parse(readFileSync(proof.path, 'utf8')), head: changedHead,
   });
   assert.equal(cli(f.root, 'decide', event(s, 'decision', { decision: 'approve', source: stale })).code, 1,
-    'current votes for another HEAD cannot approve the previously recorded question target');
+    'votes for a HEAD the checkout is not at cannot approve');
   const observation = file(f.work.artifactRoot, 'evidence/changed-head-observation.json', {
     schemaVersion: 2, kind: 'provider-observation', subject: gate.ticket.subject, provider: 'ado',
     target: { repository, prId: 901 }, revision: 8, observedAt: '2026-11-07T08:10:00Z', complete: true,
@@ -898,8 +899,7 @@ it('local ADO-repository PR delivery uses prepared effects, real votes/policies 
       build: 'succeeded', threads: [], mergeConflicts: false, mergeCommit: null } },
   });
   assert.equal(cli(f.root, 'observe', event(s, 'observation', { source: observation })).code, 1,
-    'a provider observation cannot approve a question for a different HEAD either');
-  git('-C', f.repo, 'reset', '--hard', sourceHead);
+    'nor can a provider observation of another HEAD');
   assert.equal(cli(f.root, 'decide', event(s, 'decision', { decision: 'approve', source: proof })).code, 0);
   const merge = next(f);
   assert.equal(merge.operation, 'merge-pr');

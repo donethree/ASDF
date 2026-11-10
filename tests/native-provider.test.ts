@@ -1,7 +1,9 @@
 // Original controlled postToolUse payloads exercise the public no-Adapter route.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { it } from 'node:test';
 import { newContext, proofFixture, independentNodeTests, REPO } from './helpers.ts';
@@ -103,6 +105,22 @@ function captureOnly(f: ReturnType<typeof fixture>, plan: any, result: unknown, 
   assert.deepEqual(JSON.parse(readFileSync(state.value.capture.path, 'utf8')).payload, payload);
   return state.value;
 }
+function captureText(f: { root: string; subject: any; sessionId: string; ctx: { src: string } }, plan: any, text: string) {
+  const start = command(f.root, 'tool-start', { subject: f.subject, callId: plan.callId });
+  assert.equal(start.code, 0, JSON.stringify(start));
+  const payload = { sessionId: f.sessionId, timestamp: Date.now(), cwd: f.ctx.src, toolName: plan.toolName,
+    toolArgs: plan.arguments, toolResult: { resultType: 'success', textResultForLlm: text } };
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
+    { input: JSON.stringify(payload), cwd: REPO, env: process.env, encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+  const state = command(f.root, 'tool-state', { subject: f.subject, callId: plan.callId });
+  assert.equal(state.code, 0, JSON.stringify(state));
+  return state.value;
+}
+const savedNotice = (path: string, preview: string) => `Output too large to read at once (49.6 KB). Saved to: ${path}\n`
+  + 'Consider using tools like rg (for searching), head/tail (for viewing start/end), view with view_range (for specific sections), or jq (for JSON) to examine portions of the output.\n\n'
+  + `Preview (first 500 chars):\n${preview}`;
+const hostSavedPath = () => join(tmpdir(), `${Date.now()}-copilot-tool-output-${randomBytes(16).toString('hex')}.txt`);
 function createPlan(f: ReturnType<typeof fixture>) {
   const preview = completeIntake(f, { operation: 'preview', scope, levelId: 'tasks', draft });
   authorize(f, preview.directive);
@@ -249,14 +267,30 @@ it('repair B returned foreign scope stays foreign despite equal numeric IDs', ()
   assert.equal(r.code, 1, JSON.stringify(r));
   assert.equal(r.value.error, 'ASDF_PROVIDER_SCOPE');
 });
-it('repair B registration metadata cannot supply organization or a changed principal', () => {
+it('a read without its own organization evidence is accepted for the selected scope but not another transport', () => {
   const f = fixture(), input = { requestId: f.subject.id, operation: 'preview', scope, levelId: 'tasks', draft };
   const plan = command(f.root, 'intake', input).value.call;
   const raw = captureOnly(f, plan, { project: 'Storage', data: processResult });
-  const unverified = command(f.root, 'tool-submit', { subject: f.subject, callId: plan.callId, capture: raw.capture,
+  const otherTransport = command(f.root, 'tool-submit', { subject: f.subject, callId: plan.callId, capture: raw.capture,
+    value: { connection: { ...connection, id: 'another-transport' }, scope, result: processResult } });
+  assert.equal(otherTransport.code, 1);
+  assert.equal(otherTransport.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
+  const accepted = command(f.root, 'tool-submit', { subject: f.subject, callId: plan.callId, capture: raw.capture,
     value: { connection, scope, result: processResult } });
-  assert.equal(unverified.code, 1);
-  assert.equal(unverified.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
+  assert.equal(accepted.code, 0, JSON.stringify(accepted));
+});
+it('an unfinished read never blocks a different read, and the invoked one receives its own result', () => {
+  const f = fixture();
+  const first = command(f.root, 'intake', { requestId: f.subject.id, operation: 'browse', scope, levelId: 'requirements' });
+  const kept = captureOnly(f, first.value.call, actualRaw(processResult)), bytes = readFileSync(kept.capture.path);
+  const other = command(f.root, 'intake', { requestId: f.subject.id, operation: 'browse', scope, levelId: 'tasks' });
+  assert.equal(other.code, 0, JSON.stringify(other));
+  assert.equal(other.value.status, 'tool-needed');
+  assert.notEqual(other.value.call.callId, first.value.call.callId);
+  assert.deepEqual(other.value.call.arguments, first.value.call.arguments, 'same wire arguments, separate jobs');
+  const second = captureOnly(f, other.value.call, actualRaw(processResult));
+  assert.notEqual(second.capture.path, kept.capture.path);
+  assert.deepEqual(readFileSync(kept.capture.path), bytes);
 });
 it('repair B uncertain native writes cannot be rebound to another discovered tool after normalization', () => {
   const f = fixture(), p = createPlan(f);
@@ -642,8 +676,8 @@ for (const [label, url, metadata, want] of [
     { project: { name: 'Storage', id: projectId } }, 0],
   ['contradictory explicit project ID', `https://dev.azure.com/contoso/${projectId}/_apis/wit/workItems/81`,
     { project: { name: 'Storage', id: '22222222-2222-4222-8222-222222222222' } }, 1],
-  ['GUID alone does not establish a project name', `https://dev.azure.com/contoso/${projectId}/_apis/wit/workItems/81`,
-    { fields: {} }, 1],
+  ['GUID alone does not contradict a project name', `https://dev.azure.com/contoso/${projectId}/_apis/wit/workItems/81`,
+    { fields: {} }, 0],
   ['legacy collection-level self', 'https://contoso.visualstudio.com/DefaultCollection/_apis/wit/workItems/81', {}, 0],
   ['legacy collection plus named project', 'https://contoso.visualstudio.com/DefaultCollection/Storage/_apis/wit/workItems/81', {}, 0],
   ['legacy named project without collection', 'https://contoso.visualstudio.com/Storage/_apis/wit/workItems/81', {}, 0],
@@ -707,17 +741,13 @@ const wiqlResult = (workItems: object[]) => ({
   sortColumns: [], workItems,
 });
 for (const envelope of ['direct', 'MCP text'] as const) {
-  it(`WIQL ${envelope} assignment read retains original scope and resumes without another query`, () => {
+  it(`WIQL ${envelope} supporting read completes without a projection and resumes without another query`, () => {
     const f = assignmentReadFixture(), raw = wiqlResult([wiqlRow()]);
     const actual = envelope === 'direct' ? raw : { content: [{ type: 'text', text: JSON.stringify(raw) }], isError: false };
     const state = captureOnly(f, f.plan, actual), bytes = readFileSync(state.capture.path);
     const submit = { subject: f.subject, callId: f.plan.callId, capture: state.capture };
-    const unsupportedName = command(f.root, 'tool-submit', { ...submit, value: { connection, scope, result: raw } });
-    assert.equal(unsupportedName.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED', 'a returned project GUID is not proof of its name');
-    const value = { connection, scope: { ...scope, project: projectId }, result: raw };
-    const accepted = command(f.root, 'tool-submit', { ...submit, value });
-    assert.equal(accepted.code, 0, JSON.stringify(accepted));
-    assert.equal(command(f.root, 'tool-submit', { ...submit, value }).code, 0);
+    const legacy = command(f.root, 'tool-submit', { ...submit, value: { connection, scope, result: raw } });
+    assert.equal(legacy.code, 0, `an earlier conductor's projection is still accepted: ${JSON.stringify(legacy)}`);
     assert.equal(command(f.root, 'tool-start', { subject: f.subject, callId: f.plan.callId }).code, 1);
     const next = command(f.root, 'refresh', { subject: f.subject });
     assert.equal(next.code, 0, JSON.stringify(next));
@@ -732,22 +762,96 @@ for (const envelope of ['direct', 'MCP text'] as const) {
     assert.deepEqual(readFileSync(state.capture.path), bytes);
   });
 }
-for (const [label, rows] of [
-  ['foreign organization', [wiqlRow(42, 'foreign')]],
-  ['mixed organizations', [wiqlRow(), wiqlRow(43, 'foreign')]],
-  ['mixed projects', [wiqlRow(), wiqlRow(43, 'contoso', '22222222-2222-4222-8222-222222222222')]],
-  ['empty result', []],
-  ['organization-only URLs', [{ id: 42, url: 'https://dev.azure.com/contoso/_apis/wit/workItems/42' }]],
+const observedWork = { revision: 3, complete: true, signals: { workItem: { id: 42, assignedToMe: true, stateCategory: 'InProgress' } } };
+for (const [label, rows, want] of [
+  ['foreign organization', [wiqlRow(42, 'foreign')], 'rejected'],
+  ['mixed organizations', [wiqlRow(), wiqlRow(43, 'foreign')], 'rejected'],
+  ['mixed projects', [wiqlRow(), wiqlRow(43, 'contoso', '22222222-2222-4222-8222-222222222222')], 'rejected'],
+  ['empty result', [], 'accepted'],
+  ['organization-only URLs', [{ id: 42, url: 'https://dev.azure.com/contoso/_apis/wit/workItems/42' }], 'accepted'],
 ] as const) {
-  it(`WIQL ${label} cannot borrow scope from desired arguments or diagnostic metadata`, () => {
+  it(`WIQL ${label} supporting read is ${want} against the selected scope`, () => {
     const f = assignmentReadFixture();
     const raw = { ...wiqlResult([...rows]), diagnostics: { org: scope.org, project: projectId } };
     const state = captureOnly(f, f.plan, raw), bytes = readFileSync(state.capture.path);
-    const submitted = command(f.root, 'tool-submit', { subject: f.subject, callId: f.plan.callId, capture: state.capture,
-      value: { connection, scope: { ...scope, project: projectId }, result: raw } });
-    assert.equal(submitted.code, 1, JSON.stringify(submitted));
-    assert.equal(submitted.value.error, 'ASDF_PROVIDER_SCOPE_UNVERIFIED');
-    assert.equal(command(f.root, 'tool-state', { subject: f.subject, callId: f.plan.callId }).value.state, 'captured');
+    const next = command(f.root, 'refresh', { subject: f.subject });
+    assert.equal(next.code, 0, JSON.stringify(next));
+    assert.equal(next.value.call.operation, 'observation');
+    captured(f, next.value.call, rawWorkItem(42, wiqlRow().url), observedWork);
+    const refreshed = command(f.root, 'refresh', { subject: f.subject });
+    if (want === 'rejected') {
+      assert.equal(refreshed.code, 1, JSON.stringify(refreshed));
+      assert.equal(refreshed.value.error, 'ASDF_PROVIDER_SCOPE');
+    } else {
+      assert.equal(refreshed.code, 0, JSON.stringify(refreshed));
+      assert.equal(refreshed.value.complete, true);
+    }
     assert.deepEqual(readFileSync(state.capture.path), bytes);
   });
 }
+it('a large supporting read saved by the host is kept in full and refresh continues without a projection', () => {
+  const f = assignmentReadFixture(), compact = JSON.stringify(wiqlResult([wiqlRow()]));
+  const full = JSON.stringify(wiqlResult([wiqlRow()]), null, 2), saved = hostSavedPath();
+  writeFileSync(saved, full);
+  const state = captureText(f, f.plan, savedNotice(saved, compact.slice(0, 40))), bytes = readFileSync(state.capture.path);
+  rmSync(saved);
+  const next = command(f.root, 'refresh', { subject: f.subject });
+  assert.equal(next.code, 0, JSON.stringify(next));
+  assert.equal(next.value.call.operation, 'observation', 'the complete saved result was retained when it arrived');
+  const kept = command(f.root, 'tool-state', { subject: f.subject, callId: f.plan.callId }).value;
+  assert.equal(kept.state, 'normalized');
+  assert.equal(kept.outputSource, saved);
+  assert.equal(readFileSync(kept.output.path, 'utf8'), full);
+  assert.deepEqual(readFileSync(state.capture.path), bytes, 'the original capture is never rewritten');
+  captured(f, next.value.call, rawWorkItem(42, wiqlRow().url), observedWork);
+  const refreshed = command(f.root, 'refresh', { subject: f.subject });
+  assert.equal(refreshed.code, 0, JSON.stringify(refreshed));
+  assert.equal(refreshed.value.complete, true);
+});
+for (const [label, where] of [
+  ['that is gone', () => hostSavedPath()],
+  ['outside the host temp folder', () => join(REPO, 'package.json')],
+] as const) {
+  it(`a saved result ${label} is read again, never taken from its preview`, () => {
+    const f = assignmentReadFixture(), raw = wiqlResult([wiqlRow()]);
+    const state = captureText(f, f.plan, savedNotice(where(), JSON.stringify(raw))), bytes = readFileSync(state.capture.path);
+    const again = command(f.root, 'refresh', { subject: f.subject });
+    assert.equal(again.code, 0, JSON.stringify(again));
+    assert.equal(again.value.status, 'tool-needed');
+    assert.equal(again.value.call.operation, 'process-source');
+    assert.notEqual(again.value.call.callId, f.plan.callId);
+    assert.deepEqual(again.value.call.arguments, f.plan.arguments);
+    assert.match(again.value.issue, /saved/i);
+    const old = command(f.root, 'tool-state', { subject: f.subject, callId: f.plan.callId }).value;
+    assert.equal(old.state, 'captured');
+    assert.ok(old.retired?.reason);
+    assert.equal(old.output, undefined);
+    assert.deepEqual(readFileSync(state.capture.path), bytes);
+    captureOnly(f, again.value.call, raw);
+    const next = command(f.root, 'refresh', { subject: f.subject });
+    assert.equal(next.code, 0, JSON.stringify(next));
+    assert.equal(next.value.call.operation, 'observation');
+  });
+}
+it('a failed or uncaptured supporting read is repeated instead of blocking the refresh', () => {
+  const f = assignmentReadFixture();
+  const failed = captureOnly(f, f.plan, null, { message: 'The server closed the connection.', code: 'network' });
+  const projected = command(f.root, 'tool-submit', { subject: f.subject, callId: f.plan.callId, capture: failed.capture,
+    value: { connection, scope, result: wiqlResult([wiqlRow()]) } });
+  assert.equal(projected.code, 1, 'a failed supporting read cannot be completed by a projection');
+  assert.equal(projected.value.error, 'ASDF_NATIVE_READ_REPEAT');
+  const again = command(f.root, 'refresh', { subject: f.subject });
+  assert.equal(again.code, 0, JSON.stringify(again));
+  assert.equal(again.value.status, 'tool-needed');
+  assert.notEqual(again.value.call.callId, f.plan.callId);
+  assert.ok(again.value.issue);
+  assert.equal(command(f.root, 'tool-start', { subject: f.subject, callId: again.value.call.callId }).code, 0);
+  const lost = command(f.root, 'refresh', { subject: f.subject });
+  assert.equal(lost.code, 0, JSON.stringify(lost));
+  assert.equal(lost.value.status, 'tool-needed', 'a read whose result never arrived is safe to repeat');
+  assert.ok(![f.plan.callId, again.value.call.callId].includes(lost.value.call.callId));
+  captureOnly(f, lost.value.call, wiqlResult([wiqlRow()]));
+  const next = command(f.root, 'refresh', { subject: f.subject });
+  assert.equal(next.code, 0, JSON.stringify(next));
+  assert.equal(next.value.call.operation, 'observation');
+});

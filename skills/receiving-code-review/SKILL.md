@@ -16,6 +16,14 @@ Push only the recorded authorized branch, never a
 branch inferred from launcher cwd. Local delivery alone authorizes no push.
 Retain actual comment/thread/build IDs; stale or incomplete reads are unknown.
 
-Return actual changed outputs and repair evidence. Scope/design changes use
-the controller's engine revision route. This worker does not supply a PR vote,
-merge, reopen a lifecycle or decide its next station.
+At PR review this is the gate's own repair worker. ASDF selects it after the
+person asks for a change (their directions are in the directive's `answers`)
+or after the PR shows a new human thread, a failed build or a merge conflict.
+Fix or reply to each, push, then return `outcome: "ready-for-approval"` with
+no outputs. ASDF then waits for the PR's own votes and policies on the new
+head and re-runs the repository checks itself before merge. If the same
+problem fails twice, return `failed` with its actual reason and source.
+
+Elsewhere, return actual changed outputs and repair evidence. Scope/design
+changes use the controller's engine revision route. This worker does not
+supply a PR vote, merge, reopen a lifecycle or decide its next station.

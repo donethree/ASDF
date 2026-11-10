@@ -1,7 +1,9 @@
 // Upstream checks use real fixture commands; PR effects use public native capture.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { it } from 'node:test';
 import { newContext, git, proofFixture, REPO, independentNodeTests } from './helpers.ts';
@@ -106,6 +108,40 @@ function captured(f: Awaited<ReturnType<typeof fixture>>, p: any, original: unkn
   assert.equal(submitted.code, 0, JSON.stringify(submitted));
 }
 const raw = (result: any) => ({ ...result, url: 'https://dev.azure.com/contoso/Storage/_apis/git/repositories/repo-guid', project: 'Storage' });
+function capturedText(f: any, p: any, text: string) {
+  assert.equal(cli(f.root, 'tool-start', { subject: f.subject, callId: p.callId }).code, 0);
+  const payload = { sessionId: 'native-pr-session', timestamp: Date.now(), cwd: f.ctx.workspace, toolName: p.toolName,
+    toolArgs: p.arguments, toolResult: { resultType: 'success', textResultForLlm: text } };
+  const hook = independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'hooks', 'tool-result.ts')],
+    { cwd: REPO, env: process.env, input: JSON.stringify(payload), encoding: 'utf8' }));
+  assert.equal(hook.status, 0, hook.stderr);
+}
+it('a large target-branch read saved by the host still binds the actual PR target from the complete result', () => {
+  const local = localPRFixture();
+  independentNodeTests(() => runBaseline(local.work, '', 'node --version'));
+  prepareLocalPRWait(local.work, local.threadId, local.key);
+  const subject = { kind: 'work' as const, key: local.key };
+  selectControllerConversation({ subject, observation: { sessionId: 'native-pr-session', timestamp: Date.now(),
+    cwd: local.ctx.workspace, prompt: 'Bind the actual PR target branch.' } });
+  const f = { ...local, subject, head: git('-C', local.ctx.workspace, 'rev-parse', 'HEAD') } as any;
+  assert.equal(cli(f.root, 'tools', { subject, tools: tools.filter(t => t.operation === 'pr-target') }).code, 0);
+  const input = { subject, targetRefName: 'refs/heads/main' };
+  let r = cli(f.root, 'pr-target', input);
+  assert.equal(r.value.call.operation, 'process-source');
+  const saved = join(tmpdir(), `${Date.now()}-copilot-tool-output-${randomBytes(16).toString('hex')}.txt`);
+  writeFileSync(saved, JSON.stringify(raw({ name: 'refs/heads/main', commit: { commitId: f.head } }), null, 2));
+  capturedText(f, r.value.call, `Output too large to read at once (51.2 KB). Saved to: ${saved}\n`
+    + 'Consider using tools like rg (for searching) to examine portions of the output.\n\nPreview (first 500 chars):\n{"name":"refs/he');
+  r = cli(f.root, 'pr-target', input);
+  assert.equal(r.code, 0, JSON.stringify(r));
+  assert.equal(r.value.call.operation, 'pr-target', 'the supporting read needs no projection');
+  const target = { repository: repo, repositoryId: 'repo-guid', sourceRefName: 'refs/heads/user/jdoe/local',
+    sourceHead: f.head, targetRefName: 'refs/heads/main', targetHead: f.head };
+  captured(f, r.value.call, raw({ name: target.sourceRefName, commit: { commitId: f.head } }), target);
+  const bound = cli(f.root, 'pr-target', input);
+  assert.equal(bound.code, 0, JSON.stringify(bound));
+  assert.equal(bound.value.binding.targetRefName, 'refs/heads/main');
+});
 it('repair B native PR binds actual source and target before creation, reconciles exact ID and never treats autocomplete as merged', async () => {
   const f = await fixture();
   const missing = cli(f.root, 'run', { subject: f.subject });

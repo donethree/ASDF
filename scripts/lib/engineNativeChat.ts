@@ -144,6 +144,15 @@ export function retainFormInvocations(input: unknown) {
     });
   }
 }
+// The host's postToolUse payload carries no elicitation telemetry; it frames an
+// answered form with its own fixed "User responded:" text, and a cancel or
+// decline with other fixed text. Explicit telemetry wins when a host sends it.
+export function formAction(toolResult: any): string {
+  const told = toolResult?.toolTelemetry?.properties?.elicitation_action;
+  if (typeof told === 'string') return told;
+  return toolResult?.resultType === 'success' && typeof toolResult.textResultForLlm === 'string'
+    && toolResult.textResultForLlm.startsWith('User responded:') ? 'accept' : 'unknown';
+}
 export function retainFormResponse(input: unknown): { proof: FileProof } | null {
   const v = toolPayload(input);
   if (!getSettings() || v.toolName !== 'ask_user' || v.agentId || v.parentAgentId
@@ -157,7 +166,7 @@ export function retainFormResponse(input: unknown): { proof: FileProof } | null 
     fail('ASDF_ENGINE_HUMAN_SOURCE', 'the form result differs from its original invocation');
   }
   bodyText(v.toolResult?.textResultForLlm, 'original form result');
-  const observerId = randomUUID(), action = v.toolResult?.toolTelemetry?.properties?.elicitation_action ?? 'unknown';
+  const observerId = randomUUID(), action = formAction(v.toolResult);
   return retainObservation(selected.location, observerId, { schemaVersion: 2, kind: 'host-user-form', observerId,
     messageIdSource: 'observer', sessionId: v.sessionId, observedAt: new Date(v.timestamp).toISOString(),
     subject: selected.location.subject, payload: input, action, invocation: proof(path), correlation: invocation.correlation },
@@ -251,7 +260,7 @@ function verifyObservedPrompt(location: EngineLocation, raw: any, read: (proof: 
       || canonical(invocation.subject) !== canonical(location.subject) || invocation.sessionId !== raw.sessionId
       || v.sessionId !== raw.sessionId || invocation.call.id !== v.toolCallId || invocation.call.name !== 'ask_user'
       || v.toolName !== 'ask_user' || v.agentId || v.parentAgentId || v.toolResult?.resultType !== 'success'
-      || raw.action !== 'accept' || v.toolResult?.toolTelemetry?.properties?.elicitation_action !== 'accept'
+      || formAction(v.toolResult) !== 'accept'
       || canonical(invocation.correlation) !== canonical(raw.correlation)
       || canonical(formArguments(invocation.call.args)) !== canonical(formArguments(v.toolArgs))) {
       fail('ASDF_ENGINE_HUMAN_SOURCE', 'only an accepted original form response can supply this decision');

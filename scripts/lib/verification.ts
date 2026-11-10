@@ -27,8 +27,13 @@ export function commandText(command: CheckCommand): string {
   return 'shell' in command ? command.shell : [command.executable, ...command.args].map(x => JSON.stringify(x)).join(' ');
 }
 export function verificationPolicy(context: WorkExecutionContext, absent?: Set<string>): VerificationPolicy {
-  const work = resolveWork(context.workKey), configured = workCodePath(work, '.asdf-verification.json').path;
-  if (stat(configured)) {
+  const work = resolveWork(context.workKey), repository = workCodePath(work, '.asdf-verification.json').path;
+  // The repository's own policy wins; one kept in the work's ASDF folder serves
+  // repositories that should not carry an ASDF file.
+  const own = workArtifactPath(work, '.asdf-verification.json');
+  const configured = stat(repository) ? repository : stat(own) ? own : null;
+  if (!stat(repository)) absent?.add(repository);
+  if (configured) {
     let raw: unknown;
     try { raw = JSON.parse(readFileSync(configured, 'utf8')); } catch { fail('ASDF_ENGINE_CHECK_POLICY', 'configured verification policy is not JSON'); }
     const v = record(raw, ['schemaVersion', 'kind', 'checks'], 'verification policy');
@@ -62,10 +67,10 @@ export function verificationPolicy(context: WorkExecutionContext, absent?: Set<s
     if (!ids.has('test')) fail('ASDF_ENGINE_CHECK_POLICY', 'configured policy must include the actual final test command');
     return { source: proofOf(configured), commands: v.checks.filter((c: ConfiguredCheck) => c.command).map((c: ConfiguredCheck) => commandText(c.command!)), checks: v.checks };
   }
-  absent?.add(configured);
+  absent?.add(own);
   const path = workCodePath(work, 'package.json').path;
   let v: any;
-  try { v = JSON.parse(readFileSync(path, 'utf8')); } catch { fail('ASDF_ENGINE_CHECK_POLICY', 'configure .asdf-verification.json or an actual package.json test policy; no tools were installed'); }
+  try { v = JSON.parse(readFileSync(path, 'utf8')); } catch { fail('ASDF_ENGINE_CHECK_POLICY', `add the repository's test commands as .asdf-verification.json in the repository or in this work's ASDF folder (${own}), or a package.json test script; no tools were installed`); }
   if (!v.scripts || typeof v.scripts.test !== 'string' || !v.scripts.test.trim()) fail('ASDF_ENGINE_CHECK_POLICY', 'repository final-test policy is missing');
   const names = ['build', 'test', 'lint', 'typecheck'].filter(k => typeof v.scripts[k] === 'string' && v.scripts[k].trim());
   return { source: proofOf(path), commands: names.map(k => k === 'test' ? 'npm test' : `npm run ${k}`) };
@@ -120,8 +125,9 @@ export function executeVerification(work: WorkContext, ticket: ActionTicket, sco
   let policy: VerificationPolicy;
   try { policy = verificationPolicy(context); }
   catch (error) {
-    const configured = workCodePath(work, '.asdf-verification.json').path, fallback = workCodePath(work, 'package.json').path;
-    const policySource = stat(configured)?.isFile() ? proofOf(configured) : stat(fallback)?.isFile() ? proofOf(fallback) : null;
+    const configured = workCodePath(work, '.asdf-verification.json').path, own = workArtifactPath(work, '.asdf-verification.json');
+    const fallback = workCodePath(work, 'package.json').path;
+    const policySource = [configured, own, fallback].map(path => stat(path)?.isFile() ? proofOf(path) : null).find(Boolean) ?? null;
     const log = workArtifactPath(work, 'evidence', `verification-${runId}-unavailable.log`), reason = (error as Error).message;
     atomicText(log, `COMMAND=NOT_RUN\nEXIT=UNAVAILABLE\nHEAD=${context.head}\nOUTCOME=could-not-run\n${reason}\n`);
     const path = workArtifactPath(work, 'evidence', `verification-${runId}-unavailable.json`);
@@ -138,14 +144,14 @@ export function executeVerification(work: WorkContext, ticket: ActionTicket, sco
     }
     const command = commandText(check.command!);
     const r = spawnSync(process.execPath, [RUNNER, JSON.stringify({ command: check.command, cwd: shellWorkingDirectory(context.codeRoot), timeoutMs: check.timeoutMs })],
-      { encoding: 'utf8', windowsHide: true, timeout: check.timeoutMs! + SUPERVISOR_CLEANUP_GRACE_MS, maxBuffer: 3 * 1024 * 1024 });
+      { encoding: 'utf8', windowsHide: true, timeout: check.timeoutMs! + SUPERVISOR_CLEANUP_GRACE_MS, maxBuffer: 16 * 1024 * 1024 });
     let captured: any;
     try {
-      captured = record(JSON.parse(r.stdout), ['exitCode', 'signal', 'output', 'error', 'timedOut', 'overflow', 'launchError'], 'process result');
+      captured = record(JSON.parse(r.stdout), ['exitCode', 'signal', 'output', 'error', 'timedOut', 'overflow', 'truncated', 'launchError'], 'process result');
     } catch { captured = { exitCode: null, output: r.stdout ?? '', error: r.stderr ?? '', launchError: r.error?.message ?? 'supervisor did not deliver a result' }; }
     let outcome: CheckOutcome = 'pass', reason = 'Command completed successfully.';
     if (captured.launchError || captured.timedOut || captured.overflow || captured.exitCode === null || r.error || r.status !== 0) {
-      outcome = 'could-not-run'; reason = captured.timedOut ? 'Command timed out.' : captured.overflow ? 'Command output exceeded 1 MiB.' : captured.launchError ?? 'Command result was unavailable.';
+      outcome = 'could-not-run'; reason = captured.timedOut ? 'Command timed out.' : captured.overflow ? 'Command output exceeded its limit.' : captured.launchError ?? 'Command result was unavailable.';
     } else if (captured.exitCode !== 0) { outcome = 'fail'; reason = `Command exited ${captured.exitCode}.`; }
     else if (check.result === 'json') {
       try {

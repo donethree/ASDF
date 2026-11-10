@@ -5,11 +5,11 @@ import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync } from 
 import { isAbsolute, join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { runEngine, loadWorkflow } from './engine.ts';
-import { fingerprint, verifyProof, verifyArtifact, designReviewContext, admitTestReceipt } from './engineEvidence.ts';
+import { fingerprint, verifyProof, verifyArtifact, designReviewContext, admitTestReceipt, freshRunRequired } from './engineEvidence.ts';
 import { requestLocation, workLocation, readSnapshot, readTransition, enginePath } from './engineStore.ts';
 import { atomicJson, atomicText, withDirectoryGuard } from './localState.ts';
 import { contextPath } from './settings.ts';
-import { workExecutionContext } from './execution.ts';
+import { requireBaseline, workExecutionContext } from './execution.ts';
 import { resolveWork } from './work.ts';
 import { adoptIntake, executeLocalIntake, intakeRoots } from './backlogIntake.ts';
 import { canonical, hashContent } from './harness.ts';
@@ -29,7 +29,7 @@ import { graphHash } from './engineTransitions.ts';
 import { DOCUMENT_SENSORS, TOOL_SENSORS } from './sensors.ts';
 import { verificationPolicy } from './verification.ts';
 import { selectedConversation, publishConversationIndex, promptPayload, retainPrompt, retainSelectedPrompt, retainSelectionEntry,
-  conversationIndexMatches, originalConversationEntry, retainFormResponse, originalPromptText } from './engineNativeChat.ts';
+  conversationIndexMatches, originalConversationEntry, retainFormResponse, originalPromptText, formAction } from './engineNativeChat.ts';
 import { parseHostReturn, nativeTaskReturn, parseTerminalReturn as terminalReturn, nativeStartAcknowledgement } from './controllerReturn.ts';
 import { registerNativeTools, nativeRuntime, nativeTools, nativeJob, nativeNeeded, captureNativeTool,
   startNativeTool, nativeToolState, submitNativeTool } from './nativeTools.ts';
@@ -251,14 +251,30 @@ function promoteRequestConversation(subject: Subject) {
   publishConversationIndex(work);
   presentQuestion(workSubject, engine('next', workSubject));
 }
+// A repair made after verification is re-tested before delivery continues, by
+// the same verification owner as any other final run.
+function freshDeliveryRun(subject: Subject, d: Extract<Directive, { kind: 'run-stage' }>): boolean {
+  if (!d.context || !['delivery', 'merge', 'close-out'].includes(d.stageId)) return false;
+  const work = resolveWork(d.context.key);
+  if (!work.repository?.checkout) return false;
+  const { location: l, snapshot: s } = loadWorkflow(work);
+  if (!freshRunRequired(l, s)) return false;
+  const base = String(requireBaseline(workExecutionContext(work)).head);
+  engine('verify', subject, { schemaVersion: 2, work: work.key, ticket: d.ticket, scope: 'final', taskNumber: 1, base });
+  return true;
+}
 export function prepareController(subject: Subject, base?: string, host?: ControllerHost, native?: NativeCapabilities): any {
-  const d: Directive = engine('next', subject);
+  let d: Directive = engine('next', subject);
   if (d.kind === 'wait' && d.question) {
     presentQuestion(subject, d);
     return { status: 'question', directive: engine('next', subject) };
   }
   if (d.kind !== 'run-stage' && d.kind !== 'ask') return { status: d.kind, directive: d };
   if (d.kind === 'run-stage') preflight(d, host, native);
+  if (d.kind === 'run-stage' && freshDeliveryRun(subject, d)) {
+    d = engine('next', subject);
+    if (d.kind !== 'run-stage') return { status: d.kind, directive: d };
+  }
   // Load before start so unreadable context never leaves an unobserved worker.
   const context = d.kind === 'run-stage' ? loadContext(d) : [];
   const review = d.kind === 'run-stage' && !d.ticket.effect && d.stageId === 'implementation' ? reviewSelection(native) : undefined;
@@ -754,7 +770,7 @@ export function respondController(input: unknown): any {
   if (fingerprint(capture.path).sha256 !== capture.sha256 || raw.schemaVersion !== 2
     || !['host-user-prompt', 'host-user-form'].includes(raw.kind)
     || raw.messageIdSource !== 'observer') fail('ASDF_CONTROLLER_CAPTURE', 'use the original observed user response capture');
-  if (raw.kind === 'host-user-form' && raw.action !== 'accept') fail('ASDF_ENGINE_HUMAN_SOURCE', 'a dismissed or unknown form result supplies no workflow decision');
+  if (raw.kind === 'host-user-form' && formAction(raw.payload?.toolResult) !== 'accept') fail('ASDF_ENGINE_HUMAN_SOURCE', 'a dismissed or unknown form result supplies no workflow decision');
   const text = originalPromptText(raw);
   const eventPath = enginePath(l, 'evidence', 'decisions', `${raw.observerId}.event.json`);
   if (existsSync(eventPath)) {
@@ -1040,7 +1056,8 @@ Adapter modules export default ControllerHost. run performs exactly one engine-s
 No Adapter is needed for native provider/scheduler calls: register the actually discovered schemas,
 follow tool-needed with tool-start, invoke those exact host arguments, retain the original postToolUse
 capture, then tool-submit the actual typed provider projection and continue the same operation.
-tool-state exposes original captures and returned IDs. An invoked missing result is uncertain, not retryable.
+tool-state exposes original captures and returned IDs. An invoked write missing its result is uncertain, not retryable;
+a failed or lost read is simply prepared again. Supporting reads need no tool-submit.
 PR run preflights fresh actual source/target reads; autocomplete is not proof of merge.
 schedule uses actual complete inventories and IDs; missing capabilities mean manual continuation.
 Workers still use native prepare with actual agents, skills,

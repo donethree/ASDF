@@ -22,11 +22,12 @@ import { dirname } from 'node:path';
 import { admitExecutionRecord } from './engineExecution.ts';
 import { admitTaskEffect } from './engineTaskEffects.ts';
 import { getTransition, isMarkedComment, readyIfWaiting, governing as observedGoverning } from './signalRules.ts';
-import { fail, git } from './util.ts';
+import { AsdfError, fail, git } from './util.ts';
+import { capturedResultText } from './nativeOutput.ts';
 import { bodyText, digest, parseProof, parseTarget, proofs, record, string, type ActionTicket, type ArtifactProof, type EngineEvent,
-  type FileProof, type WorkflowSnapshot, type MutationResult } from './engineTypes.ts';
+  type FileProof, type WorkflowSnapshot, type MutationResult, type DecisionTarget } from './engineTypes.ts';
 import { parseDisplayPatch, parseCapturedUser } from './engineTypes.ts';
-import { graphHash, nextFromSnapshot, sameValue, stagesOf, targetFor, type AdmittedEvent } from './engineTransitions.ts';
+import { gateCheck, gateRecord, graphHash, nextFromSnapshot, sameValue, stagesOf, targetFor, type AdmittedEvent } from './engineTransitions.ts';
 import { enginePath, type EngineLocation } from './engineStore.ts';
 import { verificationPolicy, policyChecks, verificationSources, executeVerification, type VerificationPolicy, type VerificationSources } from './verification.ts';
 import { DOCUMENT_SENSORS, TOOL_SENSORS, evaluateSensors, sensorDefinitionHash, validateEvidenceIndexes, validateInputIndex, decisionRegister, type SensorContext, type SensorInputs, type SensorResult } from './sensors.ts';
@@ -328,12 +329,22 @@ function votesAndPolicies(value: Record<string, any>): boolean {
   }
   return approved && !denied;
 }
-function verifyPRTarget(work: WorkContext, snapshot: WorkflowSnapshot, context: WorkExecutionContext): void {
+function prTarget(work: WorkContext, snapshot: WorkflowSnapshot, context: WorkExecutionContext) {
   const stage = stagesOf(snapshot.plan).find(s => s.id === 'pr-review');
-  const question = snapshot.stages['pr-review']?.question;
-  if (!stage || !question || !sameValue(question.target, targetFor(stage, { ...snapshot, execution: context }, work))) {
-    fail('ASDF_ENGINE_EVIDENCE_STALE', 'the recorded PR question differs from the current content/HEAD target; reconcile that revision before approval');
+  if (!stage) fail('ASDF_ENGINE_EVIDENCE_STALE', 'this workflow has no PR review gate');
+  return targetFor(stage, { ...snapshot, execution: context }, work);
+}
+// The one owner of which PR target real votes approve. Votes and policies are
+// read from the PR's current head, so a head that moved (a repair) is approved
+// there and merge then owes it a fresh test run. Changed reviewed artifacts
+// still need their own revision.
+function approvedPRTarget(work: WorkContext, snapshot: WorkflowSnapshot, context: WorkExecutionContext): DecisionTarget | undefined {
+  const question = snapshot.stages['pr-review']?.question, current = prTarget(work, snapshot, context);
+  if (question && sameValue(question.target, current)) return undefined;
+  if (!question || !sameValue(question.target.artifacts, current.artifacts)) {
+    fail('ASDF_ENGINE_EVIDENCE_STALE', 'the recorded PR question differs from the current reviewed content; reconcile that revision before approval');
   }
+  return current;
 }
 export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot, event: EngineEvent, at: string): AdmittedEvent {
   const admitted: AdmittedEvent = { event, at };
@@ -447,9 +458,10 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       } else verifyExecution(work, event.stageId !== 'checkout');
       verifyFacts(location, snapshot);
       if (event.stageId !== 'checkout') governing(work, snapshot, location);
-      if (['delivery', 'close-out', 'merge', 'pr-review'].includes(event.stageId)) {
-        verifyCompletedEvidence(location, snapshot, 'verification'); verifyCompletedEvidence(location, snapshot, 'self-review');
-      }
+      // A PR repair is what changes the code; its fresh test run is owed before
+      // merge, not before the repair starts.
+      if (['delivery', 'close-out', 'merge', 'pr-review'].includes(event.stageId)
+        && !(event.stageId === 'pr-review' && ticket.kind === 'run-stage')) verifyDeliveredChange(location, snapshot);
     }
     if (event.kind === 'start' && event.stageId === 'planning') governing(work, snapshot, location);
     if (event.kind === 'start') {
@@ -538,7 +550,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
     }
     for (const p of event.evidence) verifyProof(location, p);
     if (event.failure) verifyProof(location, event.failure.source);
-    const expected = stage.produces.filter(o => o.type !== 'approval');
+    const expected = stage.produces.filter(o => !gateRecord(stage, o));
     admitted.outputs = event.outputs.map(p => {
       const path = verifyProof(location, p), o = expected.find(o => workArtifactPath(work, o.path) === path);
       if (!o) fail('ASDF_ENGINE_OUTPUT', 'result contains an undeclared output path');
@@ -572,7 +584,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       admitted.checks = checksRun;
       admitted.checkResults = checksRun.map(p => (proofValue(location, p) as any).source).map(s => (proofValue(location, s.capture) as any).result as SensorResult);
       for (const proof of checksRun) verifyProof(location, proof);
-      const checks = stage.sensors.filter(s => s.mode === 'blocking');
+      const checks = stage.sensors.filter(s => s.mode === 'blocking' && !gateCheck(stage, s));
       for (const check of checks) {
         if (check.id === 'identity') continue;
         if (check.id === 'checkout-baseline') { verifyExecution(work); continue; }
@@ -583,7 +595,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
         const scope = check.id === 'task-review' ? 'task' : check.id === 'whole-change-review' ? 'self' : check.id === 'independent-design-review' ? 'design' : null;
         if (scope) {
           if (scope === 'self' && stage.id === 'delivery') {
-            verifyCompletedEvidence(location, snapshot, 'self-review');
+            verifyDeliveredChange(location, snapshot, 'self-review');
             continue;
           }
           if (scope === 'task') {
@@ -611,7 +623,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
             const tests = event.evidence.find(p => (proofValue(location, p) as any)?.kind === 'test-execution');
             if (!tests) fail('ASDF_ENGINE_TEST_REQUIRED', 'actual final-suite evidence is missing');
             testReceipt(location, tests, ticket, 'final');
-          } else verifyCompletedEvidence(location, snapshot, 'verification');
+          } else verifyDeliveredChange(location, snapshot, 'verification');
         } else if (check.id === 'pr-policy') fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'supply current real provider votes, policies and PR identity through observe');
         else {
           if (![...DOCUMENT_SENSORS, ...TOOL_SENSORS].includes(check.id)) fail('ASDF_ENGINE_EVIDENCE_UNAVAILABLE', `required deterministic sensor ${check.id} has no configured executor; no pass was inferred`);
@@ -623,7 +635,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
         }
       }
       if (stage.id === 'delivery' || stage.id === 'close-out') {
-        verifyCompletedEvidence(location, snapshot, 'verification'); verifyCompletedEvidence(location, snapshot, 'self-review');
+        verifyDeliveredChange(location, snapshot);
         verifyExecution(work); governing(work, snapshot, location);
       }
     }
@@ -733,7 +745,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       if (!votesAndPolicies(v)) fail('ASDF_ENGINE_PR_NOT_READY', 'actual required votes and policies are not ready');
       const execution = verifyExecution(work!);
       if (execution.head !== v.head) fail('ASDF_ENGINE_EVIDENCE_STALE', 'PR approval is not for current checkout HEAD');
-      verifyPRTarget(work!, snapshot, execution);
+      admitted.approvedTarget = approvedPRTarget(work!, snapshot, execution);
       for (const p of question.target.artifacts) verifyArtifact(location, snapshot, p);
       admitted.approvalAt = observed.observedAt;
       return admitted;
@@ -779,10 +791,13 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       if (original.schemaVersion !== 2 || original.kind !== 'native-pr-target-source' || !sameValue(original.subject, snapshot.subject)
         || original.connection?.id !== b.connectionId || original.connection?.org !== work.delivery.repository.org
         || original.scope?.project !== work.delivery.repository.project) fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'PR target binding lost its actual scoped source');
-      const captures = [original.call.capture, ...(original.call.sources ?? [])].map((p: unknown) => proofValue(location, parseProof(p)) as any);
-      const values = captures.flatMap(c => {
+      const captures = [original.call.capture, ...(original.call.sources ?? [])].map((p: unknown) => {
+        const proof = parseProof(p);
+        return { path: verifyProof(location, proof), value: proofValue(location, proof) as any };
+      });
+      const values = captures.flatMap(({ path, value: c }) => {
         if (c.schemaVersion !== 2 || c.kind !== 'native-tool-capture' || !sameValue(c.subject, snapshot.subject)) fail('ASDF_ENGINE_PR_PROOF_REQUIRED', 'actual selected tool captures are required');
-        let data = c.payload?.toolResult?.textResultForLlm;
+        let data: any = capturedResultText(path, c.payload);
         try { data = JSON.parse(data); } catch { /* non-JSON native source cannot establish structured target fields */ }
         const strings = (v: any): string[] => typeof v === 'string' ? [v] : Array.isArray(v) ? v.flatMap(strings)
           : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : [];
@@ -874,8 +889,9 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       signals.pr = { status: p.status, approved: ready, build: p.build, threads, mergeConflicts: p.mergeConflicts };
       const gate = snapshot.stages['pr-review'];
       if (ready && gate?.state === 'awaiting-approval') {
-        verifyPRTarget(work, snapshot, context);
-        for (const proof of gate.question!.target.artifacts) verifyArtifact(location, snapshot, proof);
+        const current = prTarget(work, snapshot, context);
+        admitted.approvedTarget = approvedPRTarget(work, snapshot, context);
+        for (const proof of current.artifacts) verifyArtifact(location, snapshot, proof);
         admitted.event = { ...event, kind: 'decision', decision: 'approve', stageId: 'pr-review', attemptId: gate.attemptId!, actionId: gate.actionId!, source: event.source };
         admitted.approvalAt = v.observedAt;
       }
@@ -883,7 +899,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
         admitted.pr = { id: p.id, repository: p.repository, sourceHead: p.head, status: 'completed', mergeCommit: p.mergeCommit, source: event.source };
         const effect = Object.values(snapshot.effects).find(e => e.operation === 'merge-pr' && ['prepared', 'uncertain'].includes(e.status));
         if (effect) {
-          verifyCompletedEvidence(location, snapshot, 'verification'); verifyCompletedEvidence(location, snapshot, 'self-review');
+          verifyDeliveredChange(location, snapshot);
           admitted.event = { ...event, kind: 'effect-result', stageId: effect.stageId, attemptId: effect.attemptId, actionId: effect.actionId,
             effectId: effect.effectId, outcome: 'confirmed', returnedId: p.id, source: event.source };
         } else if (snapshot.plan.mode === 'legacy') {
@@ -906,6 +922,11 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       }
     }
     const t = getTransition(effectiveState, signals, at);
+    // PR feedback (a human thread, a failed build or a merge conflict) sends the
+    // waiting PR gate to its repair worker, as the pr-feedback stage always did.
+    // A lifecycle already recorded as pr-feedback still owes that repair.
+    if (signals.pr?.status === 'active' && !signals.pr.approved && snapshot.stages['pr-review']?.state === 'awaiting-approval'
+      && (t.stage === 'pr-feedback' || !t.stage && state.stage === 'pr-feedback')) admitted.prRepair = true;
     admitted.designRevising = t.stage === 'answers-received' && t.patch?.hld?.closedAt === null;
     admitted.legacySignals = { reason: t.reason, ...readyIfWaiting(effectiveState, t, signals) };
     if (v.signals.pbis !== undefined) {
@@ -973,7 +994,7 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       const r = record(v.result, ['provider', 'repository', 'id', 'sourceHead', 'status', 'mergeCommit',
         'sourceRefName', 'targetRefName', 'targetHead'], 'PR effect result');
       const context = verifyExecution(work);
-      verifyCompletedEvidence(location, snapshot, 'verification'); verifyCompletedEvidence(location, snapshot, 'self-review');
+      verifyDeliveredChange(location, snapshot);
       if (r.provider !== 'ado' || !sameValue(r.repository, work.delivery.repository) || r.id !== event.returnedId
         || !Number.isSafeInteger(r.id) || r.id <= 0 || r.sourceHead !== context.head
         || r.sourceHead !== e.inputs.head || e.operation === 'create-pr' && (r.status !== 'active' || r.mergeCommit !== null)
@@ -1096,6 +1117,78 @@ function verifyCloseoutEffects(location: EngineLocation, snapshot: WorkflowSnaps
     }
     verifyProof(location, result.source);
   }
+}
+const REPAIR_RUN = 'This change has commits made after it was verified or adopted (a repair); run the repository checks on the current HEAD (engine verify, scope final) before it continues.';
+// The one owner of "the change being delivered was verified and reviewed".
+// Stages that ran before this work was adopted are absent from its plan and are
+// not demanded. Commits after that point (a PR repair) need a fresh final test
+// run of the current HEAD; they never need redesign or another self-review.
+export function verifyDeliveredChange(location: EngineLocation, snapshot: WorkflowSnapshot, only?: 'verification' | 'self-review'): void {
+  const planned = new Set(stagesOf(snapshot.plan).map(s => s.id)), head = verifyExecution(location.work!).head;
+  const fresh = freshFinalRun(location, snapshot, head);
+  if (only !== 'self-review' && !fresh) {
+    if (planned.has('verification')) {
+      try { verifyCompletedEvidence(location, snapshot, 'verification'); }
+      catch (error) {
+        if (error instanceof AsdfError && error.code === 'ASDF_ENGINE_EVIDENCE_STALE') fail('ASDF_ENGINE_TEST_REQUIRED', REPAIR_RUN);
+        throw error;
+      }
+    } else {
+      const adopted = adoptedHead(location);
+      if (adopted && adopted !== head) fail('ASDF_ENGINE_TEST_REQUIRED', REPAIR_RUN);
+    }
+  }
+  if (only !== 'verification' && planned.has('self-review')) {
+    if (!fresh) verifyCompletedEvidence(location, snapshot, 'self-review');
+    else if (snapshot.stages['self-review']?.state !== 'completed') fail('ASDF_ENGINE_EVIDENCE_REQUIRED', 'completed self-review evidence is required');
+  }
+}
+// Whether delivery needs a new final run of the current HEAD before it starts.
+export function freshRunRequired(location: EngineLocation, snapshot: WorkflowSnapshot): boolean {
+  const head = verifyExecution(location.work!, false).head, run = latestDeliveryRun(location, snapshot, head);
+  if (run) return run.value.outcome === 'could-not-run';
+  if (stagesOf(snapshot.plan).some(s => s.id === 'verification')) {
+    const a = snapshot.stages.verification;
+    const test = a?.state === 'completed' ? a.evidence.map(p => proofValue(location, p) as any).find(v => v?.kind === 'test-execution') : null;
+    return !!test && test.head !== head;
+  }
+  const adopted = adoptedHead(location);
+  return !!adopted && adopted !== head;
+}
+// The latest final run of this HEAD recorded by a delivery-side stage. The
+// verification stage's own run is checked through that completed stage.
+function latestDeliveryRun(location: EngineLocation, snapshot: WorkflowSnapshot, head: string) {
+  const planned = new Set(stagesOf(snapshot.plan).map(s => s.id));
+  for (const t of [...transitions(location)].reverse()) {
+    const e = t.event as EngineEvent;
+    if (t.status !== 'committed' || e.kind !== 'check-execution' || e.stageId === 'verification' || !planned.has(e.stageId)) continue;
+    const value = proofValue(location, e.source) as any;
+    if (value?.scope === 'final' && value.head === head) return { proof: e.source, value };
+  }
+  return null;
+}
+function freshFinalRun(location: EngineLocation, snapshot: WorkflowSnapshot, head: string): FileProof | null {
+  const run = latestDeliveryRun(location, snapshot, head);
+  if (!run) return null;
+  const v = run.value;
+  for (const input of v.inputs ?? []) {
+    if (!sameValue(snapshot.artifacts[input.id], input)) fail('ASDF_ENGINE_INPUT_STALE', 'the fresh test run used inputs that have since changed');
+  }
+  testReceipt(location, run.proof, { schemaVersion: 2, eventId: 'revalidation', subject: snapshot.subject,
+    expectedRevision: snapshot.revision, graphHash: graphHash(snapshot.plan), directiveId: v.actionId, actionId: v.actionId,
+    stageId: v.stageId, attemptId: v.attemptId, kind: 'run-stage', inputs: v.inputs, target: null, effect: null }, 'final');
+  return run.proof;
+}
+// HEAD when the engine first started a stage of this workflow: for adopted
+// legacy work, the change as it arrived.
+function adoptedHead(location: EngineLocation): string | null {
+  for (const t of transitions(location)) {
+    if (t.status !== 'committed' || (t.event as EngineEvent).kind !== 'start') continue;
+    const image = t.images.find(i => i.path.endsWith('workflow.json'));
+    const head = image ? (JSON.parse(image.after) as WorkflowSnapshot).execution?.head : null;
+    if (head) return head;
+  }
+  return null;
 }
 export function verifyCompletedEvidence(location: EngineLocation, snapshot: WorkflowSnapshot, stageId: string): void {
   const a = snapshot.stages[stageId];

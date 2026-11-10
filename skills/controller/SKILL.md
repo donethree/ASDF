@@ -93,7 +93,10 @@ It is not a hidden CLI model launch or a permission grant.
   that answer, regardless of its timestamp. Explicit selection/handoff to
   another conversation remains possible; it does not add another design
   approval or invalidate an already committed decision. The PR gate uses
-  genuine provider votes/policies, not chat correlation.
+  genuine provider votes/policies, not chat correlation. A `change` answer or
+  new PR feedback dispatches the PR repair worker; a repair pushed to
+  the PR is approved by votes observed on its new head; before merge the
+  controller re-runs the repository checks on that head itself.
   A dismissed or declined form leaves the question pending and returns control
   to the person; it does not immediately reopen the form.
 - `wait`: observe only this work/session/generation. Local design waits are

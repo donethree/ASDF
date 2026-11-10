@@ -37,6 +37,13 @@ function hook(name: string, input: unknown) {
   }));
   return { code: result.status, output: JSON.parse(result.stdout || '{}'), error: result.stderr };
 }
+// The host's postToolUse payload carries only this text; elicitation telemetry
+// stays in the host's own session log.
+const HOST_FORM_TEXT: Record<string, (answer: string) => string> = {
+  accept: answer => `User responded: ${answer}`,
+  cancel: () => 'User cancelled the request.',
+  decline: () => 'The user is not available to respond and will review your work later. Work autonomously and make good decisions.',
+};
 function form(f: ReturnType<typeof fixture>, answer = 'local', action = 'accept', shape: 'single' | 'batch' = 'batch') {
   const callId = `form-${++sequence}`;
   const args = { message: 'Choose tracking for this request.', requestedSchema: { properties: {
@@ -47,8 +54,7 @@ function form(f: ReturnType<typeof fixture>, answer = 'local', action = 'accept'
       ? { sessionId, timestamp: Date.now(), cwd: f.root, toolCallId: callId, toolName: 'ask_user', toolArgs: args, traceparent: 'host-trace' }
       : { sessionId, cwd: f.root, toolCalls: [{ id: callId, name: 'ask_user', args }] },
     after: { sessionId, timestamp: Date.now(), cwd: f.root, toolCallId: callId, toolName: 'ask_user', toolArgs: args,
-      toolResult: { resultType: 'success', textResultForLlm: `User responded: ${answer}`,
-        sessionLog: `Tracking: ${answer}`, toolTelemetry: { properties: { elicitation_action: action }, metrics: { elicitation_field_count: 1 } } } },
+      toolResult: { resultType: 'success', textResultForLlm: HOST_FORM_TEXT[action](answer) }, traceparent: 'host-trace' },
   };
 }
 function capture(f: ReturnType<typeof fixture>, value: ReturnType<typeof form>) {
@@ -98,6 +104,7 @@ for (const choice of ['local', 'ado']) {
     const raw = JSON.parse(readFileSync(captured.proof.path, 'utf8'));
     assert.equal(raw.schemaVersion, 2);
     assert.equal(raw.payload.prompt, undefined, 'a form is not a fabricated userPromptSubmitted payload');
+    assert.equal(raw.action, 'accept');
     const decision = { subject: f.subject, questionId: f.questionId, targetHash: f.targetHash,
       decision: choice, answer: choice, capture: captured.proof };
     const first = controller.respondController(decision);

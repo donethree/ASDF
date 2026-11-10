@@ -12,6 +12,42 @@ import { workLocation } from '../scripts/lib/engineStore.ts';
 import { git } from './helpers.ts';
 import { runBaseline } from '../scripts/lib/sdd.ts';
 
+it('large check output keeps its beginning and end, and the real exit code decides the outcome', async () => {
+  const f = await fixture();
+  const loud = (code: number) => ({ executable: process.execPath, args: ['-e',
+    `process.stdout.write('FIRST-LINE\\n'+'x'.repeat(3*1024*1024)+'\\nLAST-LINE\\n',()=>process.exit(${code}))`] });
+  for (const [code, expected] of [[0, 'pass'], [7, 'fail']] as const) {
+    file(f.repo, '.asdf-verification.json', { schemaVersion: 2, kind: 'verification-policy', checks: [
+      { id: 'test', command: loud(code), timeoutMs: 60000, result: 'exit-code' },
+    ] });
+    const proof = independentNodeTests(() => executeTestEvidence(f.work, f.ticket, 'final', 1, f.base));
+    const receipt = JSON.parse(readFileSync(proof.path, 'utf8'));
+    assert.equal(receipt.runs[0].outcome, expected, JSON.stringify(receipt.runs[0].reason));
+    assert.equal(receipt.runs[0].exitCode, code);
+    assert.equal(receipt.runs[0].process.truncated, true);
+    const log = readFileSync(receipt.runs[0].log.path, 'utf8');
+    assert.match(log, /FIRST-LINE/);
+    assert.match(log, /LAST-LINE/);
+    assert.match(log, /bytes of output omitted/);
+    assert.ok(log.length < 2 * 1024 * 1024);
+    if (expected === 'pass') admitTestReceipt(workLocation(f.work), proof, f.ticket, 'final');
+  }
+});
+it('a policy in the work folder runs when the repository has none, and a repository policy still wins', async () => {
+  const f = await fixture();
+  rmSync(join(f.repo, 'package.json'));
+  const own = file(f.work.artifactRoot, '.asdf-verification.json', { schemaVersion: 2, kind: 'verification-policy', checks: [
+    { id: 'test', command: { executable: process.execPath, args: ['--check', 'app.js'] }, timeoutMs: 10000, result: 'exit-code' },
+  ] });
+  assert.equal(checkPolicy(workExecutionContext(f.work)).source.path, own.path);
+  const proof = independentNodeTests(() => executeTestEvidence(f.work, f.ticket, 'final', 1, f.base));
+  assert.equal(JSON.parse(readFileSync(proof.path, 'utf8')).outcome, 'pass');
+  admitTestReceipt(workLocation(f.work), proof, f.ticket, 'final');
+  const team = file(f.repo, '.asdf-verification.json', { schemaVersion: 2, kind: 'verification-policy', checks: [
+    { id: 'test', command: { executable: process.execPath, args: ['--check', 'app.js'] }, timeoutMs: 20000, result: 'exit-code' },
+  ] });
+  assert.equal(checkPolicy(workExecutionContext(f.work)).source.path, team.path);
+});
 it('configured non-Node policy actually executes all applicable checks and pins command config/log/range', async () => {
   const f = await fixture();
   rmSync(join(f.repo, 'package.json'));
