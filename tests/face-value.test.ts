@@ -1,7 +1,7 @@
 // Face-value controller: worker replies and the person's answers are taken as given.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { it } from 'node:test';
 import * as controller from '../scripts/lib/controller.ts';
@@ -90,6 +90,21 @@ it('a task moved to the background is finished by its read_agent reply', () => {
 it('a reply with braces in its prose still yields the final result object', () => {
   const r = parseTerminalReturn(stage, 'Updated {region} cache keys and {"note":"x"} logs.\n{"outcome":"complete","outputs":[]}') as any;
   assert.equal(r.outcome, 'complete');
+});
+
+it('reopening implementation records the ledger\'s done tasks and the work still reads', () => {
+  const f = fixture();
+  writeFileSync(join(f.work.artifactRoot, 'plan.md'), '# Plan\n### Task 1: First\n### Task 2: Second\n');
+  mkdirSync(join(f.work.artifactRoot, 'sdd'), { recursive: true });
+  writeFileSync(join(f.work.artifactRoot, 'sdd', 'ledger.md'), '- 2026-11-11T19:09:43Z Task 1: complete (commits a..b, review clean)\n');
+  const input = proofFixture(f.root, 'reopen.json', { stageId: 'implementation', reason: 'Task 2 remains.' });
+  const engine = (...args: string[]) => independentNodeTests(() => spawnSync(process.execPath, [join(REPO, 'asdf.js'), 'engine', ...args],
+    { cwd: REPO, env: process.env, encoding: 'utf8' }));
+  const reopened = engine('reopen', '-Work', f.work.key, '-File', input.path);
+  assert.equal(reopened.status, 0, reopened.stdout);
+  const next = engine('next', '-Work', f.work.key);
+  assert.equal(next.status, 0, next.stdout);
+  assert.deepEqual(JSON.parse(next.stdout).completedTasks, [1]);
 });
 
 it('a session without an instruction executor or the named agent still prepares the stage', () => {
