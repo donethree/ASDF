@@ -4,7 +4,7 @@
 // an external action it did not start, recording another PR's merge, creating
 // a work item a second time, or moving a checkout that is already recorded.
 import { readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, relative } from 'node:path';
 import { canonical, hashContent } from './harness.ts';
 import { stat } from './localState.ts';
 import { resolveWork, resolveWorkRepository, workArtifactPath, type WorkContext } from './work.ts';
@@ -30,6 +30,7 @@ import { validateEvidenceIndexes, type SensorContext, type SensorInputs, type Se
 import { admitRuleOperation, admitRulesRefresh, resolveRules } from './rules.ts';
 import { admitNativeConversation } from './engineNativeChat.ts';
 import { parseHostReturn } from './controllerReturn.ts';
+import { planTaskNumbers } from './sdd.ts';
 import type { Invocation } from './controller.ts';
 import { admitIntakePreview, captureSensorResults, fingerprint, verifyArtifact, verifyProof } from './engineEvidence.ts';
 
@@ -88,9 +89,32 @@ function advise(location: EngineLocation, snapshot: WorkflowSnapshot, work: Work
   } catch { admitted.checks = []; admitted.checkResults = []; }
 }
 
+// Implementation may run one plan task at a time. While the plan has tasks not
+// yet reported done (by this result, earlier results or the task ledger), a
+// complete result records progress and the stage runs again. A result that adds
+// no newly done task is taken as final, so the stage never loops.
+function doneTasks(work: WorkContext, snapshot: WorkflowSnapshot, reported: number[]): number[] {
+  let ledger = '';
+  try { ledger = readFileSync(workArtifactPath(work, 'sdd', 'ledger.md'), 'utf8'); } catch { /* no ledger yet */ }
+  return [...new Set([...(snapshot.completedTasks ?? []), ...(snapshot.plan.mode === 'legacy' ? snapshot.plan.completedTasks : []), ...reported,
+    ...[...ledger.matchAll(/^(?:- \S+ )?Task (\d+): complete\b/gm)].map(m => Number(m[1]))])].sort((x, y) => x - y);
+}
+function taskProgress(work: WorkContext, snapshot: WorkflowSnapshot, event: Extract<EngineEvent, { kind: 'stage-result' }>) {
+  if (event.stageId !== 'implementation' || event.outcome !== 'complete') return undefined;
+  let planned: number[];
+  try { planned = planTaskNumbers(work, relative(work.artifactRoot, snapshot.artifacts.plan?.path ?? workArtifactPath(work, 'plan.md'))); }
+  catch { return undefined; }
+  const before = new Set(snapshot.completedTasks ?? []), completed = doneTasks(work, snapshot, event.tasks ?? []);
+  return { completed, remaining: completed.some(n => !before.has(n)) ? planned.filter(n => !completed.includes(n)) : [] };
+}
 export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot, event: EngineEvent, at: string): AdmittedEvent {
   const admitted: AdmittedEvent = { event, at }, work = location.work;
   if (['plan-revision', 'artifact-revision', 'resume', 'feedback-reconcile', 'pause'].includes(event.kind)) return admitted;
+  if (event.kind === 'reopen') {
+    // Reopened implementation is told which plan tasks are already done.
+    if (work && event.stageId === 'implementation') admitted.taskProgress = { completed: doneTasks(work, snapshot, []), remaining: [] };
+    return admitted;
+  }
   if (event.kind === 'native-conversation' || event.kind === 'native-question') {
     return { ...admitted, ...admitNativeConversation(location, snapshot, event, p => readJson(location, p), (owner, p) => readJson(owner, p)) };
   }
@@ -168,6 +192,8 @@ export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot,
       return stat(path) ? [{ ...fingerprint(path), id: o.id, type: o.type }] : [];
     });
     if (['complete', 'ready-for-approval'].includes(event.outcome) && stage.sensors.length) advise(location, snapshot, work, event, admitted);
+    const progress = taskProgress(work, snapshot, event);
+    if (progress) admitted.taskProgress = progress;
     return admitted;
   }
   if (event.kind === 'blocker-result') {

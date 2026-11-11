@@ -104,6 +104,11 @@ It is not a hidden CLI model launch or a permission grant.
   redone. Never regenerate or overwrite the person's edits.
 - `blocked` with neither `retry` nor `adopt`: present the blocker. When the
   person says it is resolved, run `engine resume -Work <key>`.
+- Reopen: when the person asks to redo a finished stage (for example
+  implementation that ended with plan tasks left), run `engine reopen -Work <key>
+  -File <{stageId,reason}>`. Its work and history are kept and the stages after
+  it run again; it refuses only when a later stage already changed Azure DevOps
+  or git.
 - `paused`, `blocked`, `done`, `error`: report the actual state and stop.
   Reviewed local delivery retains its branch; it is not a merge.
 

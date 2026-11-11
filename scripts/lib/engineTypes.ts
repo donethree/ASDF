@@ -74,6 +74,8 @@ export interface WorkflowSnapshot {
   nativeConversation?: { sessionId: string; selectionId: string; source: FileProof };
   prTarget?: { connectionId: string; repositoryId: string; sourceRefName: string; sourceHead: string;
     targetRefName: string; targetHead: string; source: FileProof };
+  // Plan tasks implementation has reported done; implementation runs again while any remain.
+  completedTasks?: number[];
 }
 export interface ActionTicket {
   schemaVersion: 2; eventId: string; subject: Subject; expectedRevision: number; graphHash: string;
@@ -123,7 +125,7 @@ export type EngineEvent =
   | (EventBinding & { kind: 'design-operation'; operation: 'receive' | 'record' | 'consume' | 'driver' | 'publish' | 'question' | 'close' | 'adopt'; source: FileProof })
   | (EventBinding & { kind: 'start'; ticket: ActionTicket })
   | (EventBinding & { kind: 'stage-result'; outcome: 'complete' | 'ready-for-approval' | 'input-required' | 'failed' | 'skip';
-      outputs: FileProof[]; evidence: FileProof[]; sensorInputs?: { indexes: FileProof[] }; question?: Question; failure?: { kind: 'infrastructure' | 'check' | 'business'; reason: string; source: FileProof }; reason?: string })
+      outputs: FileProof[]; evidence: FileProof[]; sensorInputs?: { indexes: FileProof[] }; question?: Question; failure?: { kind: 'infrastructure' | 'check' | 'business'; reason: string; source: FileProof }; reason?: string; tasks?: number[] })
   | (EventBinding & { kind: 'decision'; decision: 'approve' | 'change' | 'answer' | 'retry' | 'cancel' | 'local' | 'ado' | 'create' | 'select'; answer?: string; source: FileProof })
   | (EventBinding & { kind: 'effect-result'; effectId: string; outcome: 'confirmed' | 'uncertain' | 'not-applied'; returnedId: string | number | null; source: FileProof })
   | (EventBinding & { kind: 'observation'; source: FileProof })
@@ -140,6 +142,7 @@ export type EngineEvent =
   | (EventBinding & { kind: 'artifact-revision'; artifacts: FileProof[] })
   | (EventBinding & { kind: 'pause'; reason: string; source: FileProof })
   | (EventBinding & { kind: 'resume' })
+  | (EventBinding & { kind: 'reopen'; reason: string })
   | (EventBinding & { kind: 'feedback-reconcile'; receipt: FileProof });
 export interface MutationResult {
   operationApplied: true; revision: number; transitionId: string;
@@ -245,9 +248,9 @@ export function parseEvent(value: unknown): EngineEvent {
     'execution-record': ['operation', 'source'],
     'blocker-result': ['source'],
     'task-effect': ['source'],
-    start: ['ticket'], 'stage-result': ['outcome', 'outputs', 'evidence', 'sensorInputs', 'question', 'failure', 'reason'],
+    start: ['ticket'], 'stage-result': ['outcome', 'outputs', 'evidence', 'sensorInputs', 'question', 'failure', 'reason', 'tasks'],
     decision: ['decision', 'answer', 'source'], 'effect-result': ['effectId', 'outcome', 'returnedId', 'source'],
-    observation: ['source'], 'repository-bind': ['workspacePath', 'source'], 'workspace-binding': ['workspacePath', 'source'], 'plan-revision': ['selection'], 'artifact-revision': ['artifacts'], pause: ['reason', 'source'], resume: [],
+    observation: ['source'], 'repository-bind': ['workspacePath', 'source'], 'workspace-binding': ['workspacePath', 'source'], 'plan-revision': ['selection'], 'artifact-revision': ['artifacts'], pause: ['reason', 'source'], resume: [], reopen: ['reason'],
     'feedback-reconcile': ['receipt'],
   };
   if (!Object.hasOwn(extra, value.kind)) invalid('unknown engine event kind');
@@ -276,6 +279,7 @@ export function parseEvent(value: unknown): EngineEvent {
       string(f.reason, 'failure reason'); parseProof(f.source);
     }
     if (v.reason !== undefined) string(v.reason, 'reason');
+    if (v.tasks !== undefined && (!Array.isArray(v.tasks) || v.tasks.some((n: unknown) => !Number.isSafeInteger(n) || Number(n) < 1))) invalid('tasks are plan task numbers');
     if ((v.outcome === 'failed') !== (v.failure !== undefined) || (v.outcome === 'input-required') !== (v.question !== undefined)) invalid('incompatible result fields');
   } else if (v.kind === 'rules-refresh' || v.kind === 'check-execution' || v.kind === 'sensor-decision' || v.kind === 'input-index' || v.kind === 'intake-preview') parseProof(v.source);
   else if (v.kind === 'rule-operation') {
@@ -324,5 +328,6 @@ export function parseEvent(value: unknown): EngineEvent {
   }
   else if (v.kind === 'workspace-binding') { string(v.workspacePath, 'configured workspace path'); parseProof(v.source); }
   else if (v.kind === 'feedback-reconcile') parseProof(v.receipt);
+  else if (v.kind === 'reopen') string(v.reason, 'reopen reason');
   return v as EngineEvent;
 }

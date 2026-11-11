@@ -559,16 +559,19 @@ export const ENGINE_HELP = `ASDF deterministic engine
   start -File <emitted-ticket.json>
   report|decide|observe -File <event.json>
   pause -Work <key> -File <pause.json>
+  reopen -Work <key> -File <{stageId,reason}>
   compile -File <selection.json>
   verify -File <verification.json>
 Queries never write or dispatch. Engine resume resumes paused or blocked workflow, not a conversation.
 Adopt takes recorded documents as you edited them, reopens the approvals or questions that covered them and redoes only the stages after them.
+Reopen sends a stage back to run again at the person's request, keeping its work and history; stages after it run again too, unless one already changed Azure DevOps or git.
+Implementation reports its finished plan task numbers (tasks); while plan tasks remain, a complete result records progress and implementation runs again.
 Open: {eventId,work,selection?:{profile,options}} OR {eventId,request:{title,tracking?:null|"local"|"ado",workspacePath?,selection?,adoTarget?}}.
 adoTarget: {org,project,kind:"parent"|"task"|"feature",type,parentId:number|null,assignee,areaPath,iterationPath}.
 Compile: {eventId,work?,request?,expectedRevision?,selection?:{profile,options}}. No expectedRevision means derived cache only; an explicit revision adopts the plan through the owner.
 Exactly feature|bugfix|refactor|express. Options: delivery,variant?,facts?,externalInputs?,harness?,workSelection?,capabilities?. definitionRoot is not public.
 Every event: {schemaVersion:2,eventId,subject:{kind:"work",key}|{kind:"request",id},expectedRevision,graphHash,stageId,attemptId,actionId,kind,...}.
-Report stage-result: {outcome:"complete"|"ready-for-approval"|"input-required"|"failed"|"skip",outputs:[{path,sha256}],evidence:[{path,sha256}],sensorInputs?:{indexes:[{path,sha256}]},question?:{id,prompt,choices,target:{hash,artifacts},answerSchema?:{kind:"text"}},failure?:{kind:"infrastructure"|"check"|"business",reason,source:{path,sha256}},reason?}.
+Report stage-result: {outcome:"complete"|"ready-for-approval"|"input-required"|"failed"|"skip",outputs:[{path,sha256}],evidence:[{path,sha256}],sensorInputs?:{indexes:[{path,sha256}]},question?:{id,prompt,choices,target:{hash,artifacts},answerSchema?:{kind:"text"}},failure?:{kind:"infrastructure"|"check"|"business",reason,source:{path,sha256}},reason?,tasks?:[number]}.
 Report effect-result: {effectId,outcome:"confirmed"|"uncertain"|"not-applied",returnedId:string|number|null,source:{path,sha256}}.
 Report terminal-return-failure: {lane:"worker"|"review-design-0"|"review-self-0"|"review-task-N",source:{path,sha256}}. Only the original definitely final malformed controller capture can fail its exact running attempt; start acknowledgements and uncertain throws cannot.
 Decide decision: {decision:"approve"|"change"|"answer"|"retry"|"cancel"|"local"|"ado"|"create"|"select",source:{path,sha256}}.
@@ -581,7 +584,7 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
   try {
     if (!args.length || args.length === 1 && ['--help', 'help'].includes(args[0])) return { exitCode: 0, output: ENGINE_HELP };
     const operation = args[0];
-    if (!['open', 'next', 'start', 'report', 'decide', 'observe', 'pause', 'resume', 'adopt', 'recover', 'compile', 'status', 'verify'].includes(operation)) invalid(`unknown engine operation ${operation}`);
+    if (!['open', 'next', 'start', 'report', 'decide', 'observe', 'pause', 'resume', 'reopen', 'adopt', 'recover', 'compile', 'status', 'verify'].includes(operation)) invalid(`unknown engine operation ${operation}`);
     const p: Record<string, string> = {};
     for (let i = 1; i < args.length; i += 2) {
       const flag = args[i].replace(/^-/, '').toLowerCase();
@@ -589,7 +592,7 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
       p[flag] = args[i + 1];
     }
     const query = ['next', 'status', 'resume', 'adopt', 'recover'].includes(operation);
-    const pause = operation === 'pause';
+    const pause = operation === 'pause' || operation === 'reopen';
     if (query ? p.file !== undefined || (p.work === undefined) === (p.request === undefined)
       : pause ? !p.work || !p.file || p.request !== undefined
       : !p.file || p.work !== undefined || p.request !== undefined) invalid('incompatible operation arguments; see engine --help');
@@ -638,6 +641,11 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
       const input = record(readInput(p.file), ['schemaVersion', 'eventId', 'expectedRevision', 'reason', 'source'], 'pause request');
       const snapshot = load(location!);
       value = applyEngineEvent(location!.work, { ...binding(snapshot, 'pause', input.eventId), ...input } as EngineEvent);
+    } else if (operation === 'reopen') {
+      const input = record(readInput(p.file), ['stageId', 'reason'], 'reopen request');
+      const snapshot = load(location!), stageId = string(input.stageId, 'stage to reopen');
+      const eventId = `reopen-${hashContent(canonical({ subject: snapshot.subject, revision: snapshot.revision, stageId }))}`;
+      value = applyEngineEvent(location!.work, { ...binding(snapshot, 'reopen', eventId, stageId), reason: string(input.reason, 'reason') } as EngineEvent);
     } else if (operation === 'compile') {
       const v = record(readInput(p.file), ['eventId', 'work', 'request', 'expectedRevision', 'selection'], 'compile');
       string(v.eventId, 'compile event ID');

@@ -65,3 +65,31 @@ it('starts only the emitted exact ticket and preserves a paused running attempt'
     at: '2026-11-07T08:01:00Z' });
   assert.equal(paused.state, 'paused'); assert.equal(paused.stages.intake.state, 'running');
 });
+it('a complete result with plan tasks left records them and runs the stage again', () => {
+  const s = snapshot('running');
+  const more = reduceEvent(work, s, { event: event(s, 'stage-result', { outcome: 'complete', outputs: [], evidence: [], tasks: [2] }),
+    at: '2026-11-07T08:00:00Z', taskProgress: { completed: [1, 2], remaining: [3] } });
+  assert.equal(more.stages.intake.state, 'pending'); assert.deepEqual(more.completedTasks, [1, 2]);
+  const d = nextAction(work, plan, more);
+  assert.equal(d.kind, 'run-stage'); if (d.kind !== 'run-stage') assert.fail('action required');
+  assert.equal(d.stageId, 'intake'); assert.deepEqual(d.completedTasks, [1, 2]);
+  const last = reduceEvent(work, s, { event: event(s, 'stage-result', { outcome: 'complete', outputs: [], evidence: [], tasks: [3] }),
+    at: '2026-11-07T08:00:00Z', taskProgress: { completed: [1, 2, 3], remaining: [] } });
+  assert.equal(last.stages.intake.state, 'completed');
+});
+it('reopen sends a finished stage and the stages after it back, keeping their history', () => {
+  const s = snapshot('completed');
+  Object.assign(s.stages.investigation, { state: 'completed', number: 1, attemptId: 'later', actionId: 'later' });
+  const r = reduceEvent(work, s, { event: event(s, 'reopen', { reason: 'Tasks remain.' }), at: '2026-11-07T08:00:00Z', taskProgress: { completed: [1], remaining: [] } });
+  assert.equal(r.stages.intake.state, 'pending'); assert.equal(r.stages.intake.history.length, 1);
+  assert.equal(r.stages.investigation.state, 'pending'); assert.equal(r.stages.investigation.history.length, 1);
+  assert.deepEqual(r.completedTasks, [1]);
+  const d = nextAction(work, plan, r);
+  assert.equal(d.kind === 'run-stage' && d.stageId, 'intake');
+});
+it('reopen leaves work alone when a later stage already changed Azure DevOps or git', () => {
+  const s = snapshot('completed');
+  Object.assign(s.stages.investigation, { state: 'completed', number: 1, attemptId: 'later', actionId: 'later' });
+  s.effects.pr = { stageId: 'investigation', status: 'confirmed' } as any;
+  assert.throws(() => reduceEvent(work, s, { event: event(s, 'reopen', { reason: 'Redo.' }), at: '2026-11-07T08:00:00Z' }), { code: 'ASDF_ENGINE_REOPEN' });
+});

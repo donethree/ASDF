@@ -799,6 +799,7 @@ No engine command calls ADO or dispatches a host worker.
 | `next`, `status`, `resume`, `recover` | Exactly `-Work <key>` or `-Request <uuid>` |
 | `start`, `report`, `decide`, `observe` | `-File <payload.json>` |
 | `pause` | `-Work <key> -File <pause.json>` |
+| `reopen` | `-Work <key> -File <{stageId,reason}>`; sends a stage back to run again at the person's request |
 | `compile` | `-File <selection.json>` |
 | `verify` | `-File <verification.json>`; actually runs configured repository checks |
 
@@ -878,6 +879,15 @@ told.
 - **Stage results** are taken as reported. The declared outputs that exist are
   recorded; a missing input or an unknown applicability does not stop a stage.
   Any stage except a gate can be skipped with a reason.
+- **Implementation tasks.** Implementation reports the plan task numbers it
+  finished (`tasks`). While the plan's Task N sections include tasks not yet
+  done (by this report, earlier reports or the task ledger), a complete result
+  records progress and implementation runs again for the rest; a report that
+  finishes no new task is taken as final.
+- **Reopen.** `engine reopen` sends a stage back to run again when the person
+  asks, keeping its work and history; the stages that depend on it run again
+  after it. A stage whose dependents already changed Azure DevOps or git stays
+  as it is, so nothing is repeated.
 - **Decisions** are taken as given. A decision record is
   `{schemaVersion:2,kind:"human-decision",subject,questionId,targetHash,decision,
   answer,source}`; the engine does not interpret approval words in the

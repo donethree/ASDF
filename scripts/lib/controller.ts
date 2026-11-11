@@ -401,7 +401,7 @@ export async function completeController(invocation: Invocation, worker: FilePro
   const event = bind(t, 'stage-result', { outcome: result.outcome, outputs: result.outputs, evidence: result.evidence,
     sensorInputs: { indexes: result.indexes }, ...(result.question ? { question: result.question } : {}),
     ...(result.failure ? { failure: { ...result.failure, source: result.failure.source ?? worker } } : {}),
-    ...(result.reason ? { reason: result.reason } : {}) }, `report-${worker.sha256.slice(0, 16)}`);
+    ...(result.reason ? { reason: result.reason } : {}), ...(result.tasks?.length ? { tasks: result.tasks } : {}) }, `report-${worker.sha256.slice(0, 16)}`);
   // Persist the event before submission so a reconcile after a crash replays it
   // instead of rerunning the worker.
   latestJson(pathFor(t.subject, t.actionId, 'report.json'), event);

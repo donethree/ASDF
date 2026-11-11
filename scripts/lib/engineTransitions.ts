@@ -227,7 +227,7 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
     }
     return { kind, subject, revision, directiveId: ticket.directiveId, stageId: stage.id, ticket, inputs,
       worker: stage.worker, bindings: stage.bindings, checks: stage.sensors.filter(c => !gateCheck(stage, c)),
-      context, answers: a.answers, completedTasks: snapshot.plan.mode === 'legacy' ? snapshot.plan.completedTasks : [],
+      context, answers: a.answers, completedTasks: [...new Set([...(snapshot.plan.mode === 'legacy' ? snapshot.plan.completedTasks : []), ...(snapshot.completedTasks ?? [])])].sort((x, y) => x - y),
       ...(snapshot.rules ? { rules: rulesForStage(snapshot.rules, stage.id) } : {}),
       advisories: Object.entries(snapshot.stages).flatMap(([stageId, attempt]) => (attempt.checkResults ?? []).flatMap((r, index) =>
         ['fail', 'could-not-run'].includes(r.outcome) && attempt.checks?.[index]
@@ -290,6 +290,7 @@ export interface AdmittedEvent {
   nativeBoundary?: NonNullable<import('./engineTypes.ts').Question['nativeBoundary']>;
   terminalFailure?: { reason: string; captures: FileProof[] };
   prTarget?: WorkflowSnapshot['prTarget'];
+  taskProgress?: { completed: number[]; remaining: number[] };
 }
 function reviseDesign(snapshot: WorkflowSnapshot): void {
   const design = stagesOf(snapshot.plan).find(s => s.id === 'hld-synthesis') ?? stagesOf(snapshot.plan).find(s => s.id === 'breakdown');
@@ -376,6 +377,31 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     if (snapshot.state !== 'paused' && snapshot.state !== 'blocked') fail('ASDF_ENGINE_TRANSITION', 'only paused or blocked work can resume');
     if (snapshot.state === 'blocked') snapshot.blocker = null;
     snapshot.state = snapshot.resumeState ?? 'active'; snapshot.resumeState = null; snapshot.pauseReason = null;
+  } else if (event.kind === 'reopen') {
+    // The person sends a stage back to run again. Its history and the work it
+    // produced are kept; stages that depend on it run again after it, unless one
+    // of them already changed Azure DevOps or git, which reopening would repeat.
+    const stages = stagesOf(snapshot.plan), stage = stages.find(s => s.id === event.stageId);
+    if (!stage) fail('ASDF_ENGINE_BINDING', 'name a stage of this work to reopen');
+    if (stage.approval !== 'none') fail('ASDF_ENGINE_REOPEN', `${stage.id} is a decision point; answer it with change instead of reopening it`);
+    if (['running', 'awaiting-input'].includes(snapshot.stages[stage.id]?.state)) fail('ASDF_ENGINE_REOPEN', `${stage.id} is still in progress; let it finish or retry it`);
+    const affected = new Set([stage.id]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const s of stages) if (!affected.has(s.id) && s.dependsOn.some(d => affected.has(d))) { affected.add(s.id); grew = true; }
+    }
+    const written = [...new Set(Object.values(snapshot.effects).filter(e => affected.has(e.stageId) && e.status !== 'not-applied').map(e => e.stageId))];
+    if (written.length) fail('ASDF_ENGINE_REOPEN', `${written.join(', ')} already changed Azure DevOps or git; reopening ${stage.id} would repeat that, so it stays as it is`);
+    for (const id of affected) {
+      const prior = snapshot.stages[id];
+      if (!prior || prior.state === 'pending') continue;
+      snapshot.stages[id] = { ...emptyAttempt(), number: prior.number,
+        history: [...prior.history, ...(prior.attemptId ? [{ attemptId: prior.attemptId, state: prior.state, evidence: prior.evidence }] : [])] };
+      delete snapshot.approvals[id];
+    }
+    if (admitted.taskProgress) snapshot.completedTasks = admitted.taskProgress.completed;
+    if (snapshot.state !== 'paused') snapshot.state = 'active';
+    snapshot.error = null; snapshot.blocker = null;
   } else if (event.kind === 'plan-revision' || event.kind === 'artifact-revision') {
     if (!admitted.plan) fail('ASDF_ENGINE_ADMISSION', 'compiled plan is required');
     // Adopting the person's edits never waits on a worker or a question: the
@@ -639,7 +665,11 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
           delete snapshot.approvals[downstream.id];
         }
       }
-      if (event.outcome === 'complete') {
+      if (admitted.taskProgress) snapshot.completedTasks = admitted.taskProgress.completed;
+      if (event.outcome === 'complete' && admitted.taskProgress?.remaining.length) {
+        // Planned tasks remain: the stage runs again for them.
+        a.state = 'pending'; snapshot.state = 'active';
+      } else if (event.outcome === 'complete') {
         if (stage.approval !== 'none') fail('ASDF_ENGINE_APPROVAL_REQUIRED', 'technical results cannot supply a human gate decision');
         a.state = 'completed'; snapshot.state = 'active';
         if (stage.id === 'close-out') snapshot.state = 'completed';

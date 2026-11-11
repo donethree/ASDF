@@ -18,8 +18,10 @@ existing revision path before further affected edits.
 
 Use the existing checkout/baseline, focused tests and per-task review loop.
 Preserve known baseline failures as actual failures, not invented passes.
-Commit only the selected work when authorized. Report distinct task numbers in
-`implementation.json`, current code/test targets and coverage indexes.
+Commit only the selected work when authorized. Report the plan task numbers you
+finished as `tasks` in your reply and in `implementation.json`, with current
+code/test targets and coverage indexes. You may finish one task per run: while
+plan tasks remain, the engine runs implementation again with `completedTasks`.
 Each task's tests and scoped review happen inside this stage; the controller
 reports your final reply to the engine as given and runs no extra lanes.
 
