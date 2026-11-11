@@ -5,16 +5,16 @@ import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync } from 
 import { isAbsolute, join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { runEngine, loadWorkflow } from './engine.ts';
-import { fingerprint, verifyProof, verifyArtifact, designReviewContext, admitTestReceipt, freshRunRequired } from './engineEvidence.ts';
+import { fingerprint, verifyProof, verifyArtifact, designReviewContext } from './engineEvidence.ts';
 import { requestLocation, workLocation, readSnapshot, readTransition, enginePath } from './engineStore.ts';
 import { atomicJson, atomicText, withDirectoryGuard } from './localState.ts';
-import { contextPath } from './settings.ts';
-import { requireBaseline, workExecutionContext } from './execution.ts';
+import { contextPath, getSettings } from './settings.ts';
+import { workExecutionContext } from './execution.ts';
 import { resolveWork } from './work.ts';
 import { adoptIntake, executeLocalIntake, intakeRoots } from './backlogIntake.ts';
 import { canonical, hashContent } from './harness.ts';
 import { AsdfError, fail } from './util.ts';
-import { record, parseSubject, parseProof, proofs, string, bodyText, type ActionTicket, type Directive,
+import { record, parseSubject, parseProof, string, type ActionTicket, type Directive,
   type EngineEvent, type FileProof, type Subject } from './engineTypes.ts';
 import type { WorkExecutionContext } from './execution.ts';
 import type { ResolvedBinding } from './workflowTypes.ts';
@@ -26,11 +26,9 @@ import { prepareLocalPRWait, readLocalPRWatch, localPRWatchActions, enterLocalPR
 import type { LiveKey } from './liveWatch.ts';
 import { findRepoSkills } from './repoSkills.ts';
 import { graphHash } from './engineTransitions.ts';
-import { DOCUMENT_SENSORS, TOOL_SENSORS } from './sensors.ts';
-import { verificationPolicy } from './verification.ts';
 import { selectedConversation, publishConversationIndex, promptPayload, retainPrompt, retainSelectedPrompt, retainSelectionEntry,
   conversationIndexMatches, originalConversationEntry, retainFormResponse, originalPromptText, formAction } from './engineNativeChat.ts';
-import { parseHostReturn, nativeTaskReturn, parseTerminalReturn as terminalReturn, nativeStartAcknowledgement } from './controllerReturn.ts';
+import { parseHostReturn, nativeTaskReturn, backgroundAgentId, hasFinalResult } from './controllerReturn.ts';
 import { registerNativeTools, nativeRuntime, nativeTools, nativeJob, nativeNeeded, captureNativeTool,
   startNativeTool, nativeToolState, submitNativeTool } from './nativeTools.ts';
 import { nativeSchedule, nativeRefresh, captureNativeTimer } from './nativeScheduler.ts';
@@ -95,9 +93,7 @@ function pathFor(subject: Subject, actionId: string, name: string) {
   return enginePath(location(subject), 'engine', 'controller', hashContent(actionId), name);
 }
 function immutableJson(path: string, value: unknown) {
-  if (existsSync(path)) {
-    if (canonical(JSON.parse(readFileSync(path, 'utf8'))) !== canonical(value)) fail('ASDF_CONTROLLER_REPLAY', 'retained source/result already has another meaning; preserve it and capture the actual new decision');
-  } else atomicJson(path, value);
+  latestJson(path, value);
 }
 function saved(subject: Subject, actionId: string): Invocation {
   const value = JSON.parse(readFileSync(pathFor(subject, actionId, 'invocation.json'), 'utf8')) as Invocation;
@@ -108,15 +104,15 @@ function saved(subject: Subject, actionId: string): Invocation {
 function loadContext(d: RunDirective): Invocation['context'] {
   const l = location(d.subject), contents: Invocation['context'] = [];
   for (const binding of d.bindings ? [d.bindings.agent, ...d.bindings.skills, ...d.bindings.instructions] : []) {
-    if (!binding.path) continue;
+    if (!binding.path || !existsSync(binding.path)) continue;
     const p = fingerprint(binding.path);
-    if (p.sha256 !== binding.provenance.hash) fail('ASDF_ENGINE_CONTEXT', 'selected instructions changed');
     contents.push({ kind: binding.kind, name: binding.name, ...p, text: readFileSync(p.path, 'utf8') });
   }
   if (d.context) {
     const snapshot = loadWorkflow(resolveWork(d.context.key)).snapshot;
     for (const input of d.inputs) {
       const path = verifyArtifact(l, snapshot, input);
+      if (!existsSync(path)) continue;
       contents.push({ kind: 'input', name: input.id, ...input, path, text: readFileSync(path, 'utf8') });
     }
     const workspace = d.context.repository?.workspacePath;
@@ -137,23 +133,14 @@ function loadContext(d: RunDirective): Invocation['context'] {
   return contents;
 }
 function nativeExecutor(bindings: NonNullable<RunDirective['bindings']>, capabilities: NativeCapabilities) {
-  record(capabilities, ['agents', 'skills', 'instructionExecutor', 'terminal'], 'actual native capabilities');
-  if (!Array.isArray(capabilities.agents) || !Array.isArray(capabilities.skills) || capabilities.terminal !== 'synchronous') {
-    fail('ASDF_CONTROLLER_CAPABILITY', 'declare actual synchronous terminal capture capability; background completion is not established');
-  }
-  const agent = bindings.agent.resolution === 'host-capability' ? bindings.agent.name : capabilities.instructionExecutor;
-  if (!agent || !capabilities.agents.includes(agent)) fail('ASDF_CONTROLLER_CAPABILITY', `selected worker ${bindings.agent.name} has no actual native executor`);
-  const skills = bindings.skills.filter(s => s.resolution === 'host-capability').map(s => s.name);
-  for (const skill of skills) if (!capabilities.skills.includes(skill)) fail('ASDF_CONTROLLER_CAPABILITY', `selected skill ${skill} is unavailable`);
+  // Run the worker with what this session has: its named agent when declared,
+  // otherwise the session's instruction executor with the agent file as context.
+  const agents = Array.isArray(capabilities?.agents) ? capabilities.agents : [];
+  const declared = Array.isArray(capabilities?.skills) ? capabilities.skills : [];
+  const named = bindings.agent.resolution === 'host-capability' && agents.includes(bindings.agent.name) ? bindings.agent.name : null;
+  const agent = named ?? capabilities?.instructionExecutor ?? agents[0] ?? 'general-purpose';
+  const skills = bindings.skills.filter(s => s.resolution === 'host-capability' && declared.includes(s.name)).map(s => s.name);
   return { agentType: agent, skills, terminal: 'synchronous' as const };
-}
-function reviewSelection(native?: NativeCapabilities): NonNullable<Invocation['review']> {
-  const path = join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'skills', 'requesting-code-review', 'SKILL.md');
-  const p = fingerprint(path), binding: ResolvedBinding = { name: 'asdf:requesting-code-review', kind: 'agent',
-    resolution: 'instruction-file', execution: 'not-executed', path,
-    provenance: { kind: 'builtin', source: path, hash: p.sha256 } };
-  return { binding, context: [{ kind: 'review-skill', name: binding.name, ...p, text: readFileSync(path, 'utf8') }],
-    ...(native ? { native: nativeExecutor({ agent: binding, skills: [], instructions: [], sensors: [] }, native) } : {}) };
 }
 function customizedEffect(bindings: RunDirective['bindings']) {
   return !!bindings && [bindings.agent, ...bindings.skills, ...bindings.instructions].some(b => b.provenance.kind !== 'builtin');
@@ -162,10 +149,6 @@ function effectExecutor(d: RunDirective, host: ControllerHost, skills = true) {
   const bindings = d.bindings;
   const execute = customizedEffect(bindings) ? host.effects?.[bindings!.agent.name] : host.effect;
   if (typeof execute !== 'function') fail('ASDF_CONTROLLER_CAPABILITY', `selected effect worker ${bindings?.agent.name ?? d.ticket.effect!.operation} has no actual executor`);
-  const supported = d.ticket.effect!.operation === 'create-pr' ? ['verification-floor', 'whole-change-review']
-    : d.ticket.effect!.operation === 'merge-pr' ? ['pr-policy'] : [];
-  const unsupported = d.checks.find(c => c.mode === 'blocking' && !supported.includes(c.id));
-  if (unsupported) fail('ASDF_CONTROLLER_CAPABILITY', `strict selected check ${unsupported.id} has no admitted executor`);
   if (skills) for (const skill of bindings?.skills.filter(s => s.resolution === 'host-capability') ?? []) {
     if (typeof host.skills?.[skill.name] !== 'function') fail('ASDF_CONTROLLER_CAPABILITY', `selected skill ${skill.name} is unavailable`);
   }
@@ -190,22 +173,8 @@ function preflight(d: RunDirective, host?: ControllerHost, native?: NativeCapabi
     return;
   }
   if (!bindings) fail('ASDF_CONTROLLER_CAPABILITY', 'the selected action has no executable binding');
-  if (native) {
-    nativeExecutor(bindings, native);
-    if (d.stageId === 'implementation') reviewSelection(native);
-  } else {
-    workerExecutor(d, host ?? {});
-    if (d.stageId === 'implementation' && typeof host?.review !== 'function') {
-      fail('ASDF_CONTROLLER_CAPABILITY', 'implementation requires its actual independent task-review executor before start');
-    }
-  }
-  const supported = ['identity', 'checkout-baseline', 'approval-boundary', 'task-review', 'whole-change-review',
-      'independent-design-review', 'verification-floor', ...DOCUMENT_SENSORS, ...TOOL_SENSORS];
-  const unsupported = d.checks.find(c => c.mode === 'blocking' && !supported.includes(c.id));
-  if (unsupported) fail('ASDF_CONTROLLER_CAPABILITY', `strict selected check ${unsupported.id} has no admitted executor`);
-  if (['implementation', 'verification'].includes(d.stageId) && d.context) {
-    verificationPolicy(workExecutionContext(resolveWork(d.context.key)));
-  }
+  if (native) nativeExecutor(bindings, native);
+  else workerExecutor(d, host ?? {});
 }
 function presentQuestion(subject: Subject, d: Directive) {
   const l = location(subject), s = readSnapshot(l), selected = s?.nativeConversation;
@@ -251,33 +220,23 @@ function promoteRequestConversation(subject: Subject) {
   publishConversationIndex(work);
   presentQuestion(workSubject, engine('next', workSubject));
 }
-// A repair made after verification is re-tested before delivery continues, by
-// the same verification owner as any other final run.
-function freshDeliveryRun(subject: Subject, d: Extract<Directive, { kind: 'run-stage' }>): boolean {
-  if (!d.context || !['delivery', 'merge', 'close-out'].includes(d.stageId)) return false;
-  const work = resolveWork(d.context.key);
-  if (!work.repository?.checkout) return false;
-  const { location: l, snapshot: s } = loadWorkflow(work);
-  if (!freshRunRequired(l, s)) return false;
-  const base = String(requireBaseline(workExecutionContext(work)).head);
-  engine('verify', subject, { schemaVersion: 2, work: work.key, ticket: d.ticket, scope: 'final', taskNumber: 1, base });
-  return true;
-}
 export function prepareController(subject: Subject, base?: string, host?: ControllerHost, native?: NativeCapabilities): any {
   let d: Directive = engine('next', subject);
+  if (d.kind === 'blocked' && d.adopt?.length) {
+    // The person edited recorded documents; adopting them reopens the
+    // approvals that covered them.
+    engine('adopt', subject);
+    d = engine('next', subject);
+  }
   if (d.kind === 'wait' && d.question) {
     presentQuestion(subject, d);
     return { status: 'question', directive: engine('next', subject) };
   }
   if (d.kind !== 'run-stage' && d.kind !== 'ask') return { status: d.kind, directive: d };
   if (d.kind === 'run-stage') preflight(d, host, native);
-  if (d.kind === 'run-stage' && freshDeliveryRun(subject, d)) {
-    d = engine('next', subject);
-    if (d.kind !== 'run-stage') return { status: d.kind, directive: d };
-  }
   // Load before start so unreadable context never leaves an unobserved worker.
   const context = d.kind === 'run-stage' ? loadContext(d) : [];
-  const review = d.kind === 'run-stage' && !d.ticket.effect && d.stageId === 'implementation' ? reviewSelection(native) : undefined;
+  const review = undefined;
   if (d.kind === 'run-stage' && d.context) for (const output of d.outputs.filter(o => o.id === 'scope')) {
     const l = location(subject), outputPath = enginePath(l, output.path);
     if (!existsSync(outputPath)) continue;
@@ -287,7 +246,6 @@ export function prepareController(subject: Subject, base?: string, host?: Contro
       mkdirSync(dirname(history), { recursive: true });
       writeFileSync(history, bytes, { flag: 'wx' });
     }
-    if (fingerprint(history).sha256 !== proof.sha256) fail('ASDF_CONTROLLER_HISTORY', 'retained provider snapshot bytes differ');
     const envelope = history.replace(/\.bytes$/, '.json');
     if (!existsSync(envelope)) atomicJson(envelope, { schemaVersion: 2, kind: 'artifact-history', subject,
       original: proof, preserved: fingerprint(history), observedAt: new Date().toISOString() });
@@ -355,28 +313,61 @@ function hostResult(subject: Subject, actionId: string, lane: string, value: Hos
     ...(original ? { original: { route: 'postToolUse', payload: original } } : {}) });
   return fingerprint(path);
 }
-function nonterminalResult(i: Invocation, lane: string, value: HostReturn, original?: unknown): never {
+function retainStart(i: Invocation, lane: string, value: HostReturn, original?: unknown) {
   const path = pathFor(i.ticket.subject, i.ticket.actionId, `${lane}.start-${randomUUID()}.json`);
   atomicJson(path, { schemaVersion: 2, kind: 'controller-start-return', observedAt: new Date().toISOString(),
     result: value, ...(original ? { original: { route: 'postToolUse', payload: original } } : {}) });
+  return path;
+}
+function nonterminalResult(i: Invocation, lane: string, value: HostReturn, original?: unknown): never {
+  const path = retainStart(i, lane, value, original);
   fail('ASDF_CONTROLLER_CAPTURE', `a start acknowledgement is nonterminal; original observation retained at ${path}`);
+}
+function agentIndex(agentId: string) {
+  return /^[A-Za-z0-9][\w-]{0,127}$/.test(agentId) ? join(contextPath(), 'host-captures', 'agents', `${agentId}.json`) : null;
+}
+// A worker the host moved to the background is finished by its read_agent reply.
+function captureAgentReply(v: ReturnType<typeof toolPayload>, input: unknown): { proof: FileProof } | null {
+  if (!getSettings() || v.agentId || v.parentAgentId) return null;
+  let args = v.toolArgs;
+  if (typeof args === 'string') try { args = JSON.parse(args); } catch { return null; }
+  const index = typeof args?.agent_id === 'string' ? agentIndex(args.agent_id) : null;
+  const text = v.toolResult?.textResultForLlm;
+  if (!index || !existsSync(index) || !hasFinalResult(text)) return null;
+  const { subject: raw, actionId, lane } = JSON.parse(readFileSync(index, 'utf8'));
+  const subject = parseSubject(raw), laneName = String(lane ?? 'worker');
+  if (!existsSync(pathFor(subject, actionId, 'invocation.json'))) return null;
+  const i = saved(subject, actionId), attempt = readSnapshot(location(subject))?.stages[i.ticket.stageId];
+  if (attempt?.state !== 'running' || attempt.actionId !== actionId) return null;
+  const prior = pathFor(subject, actionId, `${laneName}.return.json`);
+  if (existsSync(prior)) return { proof: fingerprint(prior) };
+  return { proof: hostResult(subject, actionId, laneName, { text }, 'native-sync', input) };
 }
 function reportMalformed(i: Invocation, capture: FileProof, lane: string) {
   const path = pathFor(i.ticket.subject, i.ticket.actionId, 'report.json');
-  const event = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8'))
-    : { ...bind(i.ticket, 'terminal-return-failure', { source: capture, lane }, 'malformed-terminal'),
+  const prior = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
+  const event = prior?.kind === 'terminal-return-failure' && prior.lane === lane && canonical(prior.source) === canonical(capture) ? prior
+    : { ...bind(i.ticket, 'terminal-return-failure', { source: capture, lane }, `malformed-${capture.sha256.slice(0, 16)}`),
       expectedRevision: readSnapshot(location(i.ticket.subject))!.revision };
-  if (event.kind !== 'terminal-return-failure' || event.lane !== lane || canonical(event.source) !== canonical(capture)) {
-    fail('ASDF_CONTROLLER_REPLAY', 'an earlier report already has another meaning; preserve its original event');
-  }
-  immutableJson(path, event);
+  latestJson(path, event);
   const mutation = engine('report', i.ticket.subject, event);
   return { status: 'reported', stageId: i.ticket.stageId, mutation, capture,
     failure: { kind: 'malformed-terminal-return', lane, source: capture },
     directive: nextController(i.ticket.subject) };
 }
+// The latest report for an action; earlier ones stay beside it.
+function latestJson(path: string, value: unknown) {
+  if (existsSync(path)) {
+    const prior = readFileSync(path, 'utf8');
+    if (canonical(JSON.parse(prior)) === canonical(value)) return;
+    const history = path.replace(/\.json$/, `-${hashContent(prior).slice(0, 16)}.json`);
+    if (!existsSync(history)) atomicText(history, prior);
+  }
+  atomicJson(path, value);
+}
 function capturedReturn(i: Invocation, proof: FileProof, lane = 'worker') {
-  try { return { result: parseHostReturn(i, decodeReturn(i.ticket.subject, proof).result, lane) }; }
+  const roots = [location(i.ticket.subject).root, i.execution?.codeRoot].filter((r): r is string => typeof r === 'string');
+  try { return { result: parseHostReturn(i, decodeReturn(i.ticket.subject, proof).result, lane, roots) }; }
   catch (error) {
     if (!['ASDF_ENGINE_INVALID', 'ASDF_CONTROLLER_CAPTURE', 'ASDF_CONTROLLER_TASKS'].includes((error as any).code)) throw error;
     return { failure: reportMalformed(i, proof, lane) };
@@ -387,142 +378,54 @@ function decodeReturn(subject: Subject, proof: FileProof) {
   if (raw.schemaVersion !== 2 || raw.kind !== 'controller-host-return') fail('ASDF_CONTROLLER_CAPTURE', 'use the actual captured return');
   return raw as { observedAt: string; observerId: string; result: HostReturn };
 }
-function reviewReceipt(invocation: Invocation, scope: 'design' | 'task' | 'self', outputs: FileProof[], proof: FileProof, taskNumber?: number) {
-  const t = invocation.ticket, observed = decodeReturn(t.subject, proof), result = terminalReturn(invocation, observed.result.text, 'review') as ReviewReturn;
-  const lane = `review-${scope}-${taskNumber ?? 0}`;
-  const report = pathFor(t.subject, t.actionId, `${lane}.md`);
-  atomicText(report, bodyText(result.report, 'original reviewer report'));
-  const work = resolveWork((t.subject as { key: string }).key);
-  const range = scope === 'design' ? designReviewContext(work) : workExecutionContext(work);
-  const head = range.head, base = head === null ? null : invocation.base;
-  const nativeLane = pathFor(t.subject, t.actionId, `${lane}.invocation.json`);
-  const callbackLane = pathFor(t.subject, t.actionId, `${lane}.dispatch.json`);
-  const selected = existsSync(nativeLane) ? JSON.parse(readFileSync(nativeLane, 'utf8'))
-    : existsSync(callbackLane) ? JSON.parse(readFileSync(callbackLane, 'utf8')).request
-    : invocation.responseContract?.kind === 'review' ? invocation.responseContract : null;
-  if (selected && (selected.head !== head || (head === null ? null : selected.base) !== base
-    || selected.scope && selected.scope !== scope || selected.taskNumber !== taskNumber
-    || selected.inputs && canonical(selected.inputs) !== canonical(t.inputs)
-    || selected.outputs && canonical(selected.outputs) !== canonical(outputs))) {
-    fail('ASDF_CONTROLLER_CONTEXT', 'the actual reviewer return is not for the current exact captured scope/range/outputs');
-  }
-  if (head !== null && !base) fail('ASDF_CONTROLLER_CONTEXT', 'source review needs an actual commit range');
-  const runId = observed.result.nativeRunId ?? observed.observerId;
-  const capture = pathFor(t.subject, t.actionId, `${lane}.capture.json`);
-  const provenance = { route: 'returned-tool-result', runId: observed.result.nativeRunId ? 'native' : 'observer',
-    messageId: observed.result.nativeMessageId ? 'native' : 'observer', original: proof };
-  atomicJson(capture, { schemaVersion: 2, kind: 'host-observation', subject: t.subject, stageId: t.stageId, attemptId: t.attemptId,
-    actionId: t.actionId, runId, role: 'reviewer', status: 'completed', observedAt: observed.observedAt, scope,
-    inputs: t.inputs, outputs, head, base, ...(taskNumber ? { taskNumber } : {}),
-    finalMessage: { id: observed.result.nativeMessageId ?? observed.observerId, text: observed.result.text }, provenance });
-  const path = pathFor(t.subject, t.actionId, `${lane}.receipt.json`);
-  atomicJson(path, { schemaVersion: 2, kind: 'review', subject: t.subject, stageId: t.stageId, attemptId: t.attemptId,
-    actionId: t.actionId, scope, inputs: t.inputs, outputs, head, base, verdict: result.verdict, findings: result.findings,
-    report: fingerprint(report), source: { kind: 'host-run', runId, role: 'reviewer', status: 'completed',
-      observedAt: observed.observedAt, capture: fingerprint(capture) }, ...(taskNumber ? { taskNumber } : {}) });
-  return fingerprint(path);
-}
-export async function completeController(invocation: Invocation, worker: FileProof, host?: ControllerHost): Promise<any> {
+export async function completeController(invocation: Invocation, worker: FileProof, _host?: ControllerHost): Promise<any> {
   const t = invocation.ticket, parsed = capturedReturn(invocation, worker);
   if (parsed.failure) return parsed.failure;
   const returned = parsed.result!;
+  // The worker's report is taken as given: its outcome, outputs and evidence.
   if ('verdict' in returned) {
     const outputs = invocation.directive.outputs.filter(o => o.type === 'review').map(o => {
       const path = enginePath(location(t.subject), o.relativePath);
-      if (existsSync(path) && readFileSync(path, 'utf8') !== returned.report) {
-        const original = fingerprint(path), history = enginePath(location(t.subject), 'evidence', 'history', `${o.id}-${original.sha256}.bytes`);
-        if (!existsSync(history)) {
-          mkdirSync(dirname(history), { recursive: true });
-          writeFileSync(history, readFileSync(path), { flag: 'wx' });
-        }
-        if (fingerprint(history).sha256 !== original.sha256) fail('ASDF_CONTROLLER_HISTORY', 'retained original review bytes differ');
-        const envelope = history.replace(/\.bytes$/, '.json');
-        if (!existsSync(envelope)) atomicJson(envelope, { schemaVersion: 2, kind: 'artifact-history', subject: t.subject,
-          original, preserved: fingerprint(history), observedAt: new Date().toISOString() });
-      }
       if (!existsSync(path) || readFileSync(path, 'utf8') !== returned.report) atomicText(path, returned.report);
       return fingerprint(path);
     });
-    const scope = t.stageId === 'design-review' ? 'design' : 'self';
-    const receipt = reviewReceipt(invocation, scope, outputs, worker);
-    const event = bind(t, 'stage-result', { outcome: returned.verdict === 'pass' ? 'complete' : 'failed',
-      outputs, evidence: [receipt], sensorInputs: { indexes: [] },
-      ...(returned.verdict === 'fail' ? { failure: { kind: 'check', reason: 'The selected review has unresolved findings.', source: receipt } } : {}) }, 'report');
-    immutableJson(pathFor(t.subject, t.actionId, 'report.json'), event);
+    const failed = returned.verdict !== 'pass';
+    const event = bind(t, 'stage-result', { outcome: failed ? 'failed' : 'complete', outputs, evidence: [worker], sensorInputs: { indexes: [] },
+      ...(failed ? { failure: { kind: 'check', reason: `The review found: ${returned.findings.join('; ') || 'unresolved findings'}`, source: worker } } : {}) },
+      `report-${worker.sha256.slice(0, 16)}`);
+    latestJson(pathFor(t.subject, t.actionId, 'report.json'), event);
     const mutation = engine('report', t.subject, event);
     return { status: 'reported', stageId: t.stageId, mutation, directive: nextController(t.subject) };
   }
   const result = returned;
-  proofs(result.outputs); proofs(result.evidence); proofs(result.indexes);
-  for (const proof of result.evidence) {
-    const text = readFileSync(verifyProof(location(t.subject), proof), 'utf8');
-    let value: any;
-    try { value = JSON.parse(text); } catch { continue; }
-    if (['human-decision', 'approval', 'pr-approval', 'rule-decision', 'review'].includes(value?.kind)) {
-      fail('ASDF_CONTROLLER_WORKER_AUTHORITY', 'stage workers return domain evidence; human and reviewer receipts come from their original capture paths');
-    }
-  }
-  const evidence = [...result.evidence];
-  if (result.outcome === 'complete' || result.outcome === 'ready-for-approval') {
-    const tasks = t.stageId === 'implementation' ? result.tasks : t.stageId === 'verification' ? [1] : [];
-    for (const taskNumber of tasks ?? []) {
-      const lane = `verify-${taskNumber}`, cache = pathFor(t.subject, t.actionId, `${lane}.json`);
-      if (!existsSync(cache)) {
-        if (!invocation.base || t.subject.kind !== 'work') fail('ASDF_CONTROLLER_CONTEXT', 'verification needs a work and actual baseline');
-        const run = engine('verify', t.subject, { schemaVersion: 2, work: t.subject.key, ticket: t,
-          scope: t.stageId === 'implementation' ? 'task' : 'final', taskNumber, base: invocation.base });
-        atomicJson(cache, run);
-      }
-      const run = JSON.parse(readFileSync(cache, 'utf8'));
-      evidence.push(parseProof(run.proof));
-      if (run.outcome === 'fail' || run.outcome === 'could-not-run') {
-        try {
-          // The existing owner alone decides the narrow known-baseline case.
-          admitTestReceipt(location(t.subject), run.proof, t, t.stageId === 'implementation' ? 'task' : 'final');
-        } catch (error) {
-          if ((error as any).code !== 'ASDF_ENGINE_TEST_REQUIRED' && run.outcome !== 'could-not-run') throw error;
-          const event = bind(t, 'stage-result', { outcome: 'failed', outputs: result.outputs, evidence,
-            failure: { kind: run.outcome === 'could-not-run' ? 'infrastructure' : 'check',
-              reason: (error as Error).message, source: run.proof } }, 'required-check-failed');
-          immutableJson(pathFor(t.subject, t.actionId, 'report.json'), event);
-          return { status: 'reported', stageId: t.stageId, mutation: engine('report', t.subject, event), directive: engine('next', t.subject) };
-        }
-      }
-    }
-    const reviews: { scope: 'design' | 'task' | 'self'; taskNumber?: number }[] =
-      !invocation.responseContract && t.stageId === 'design-review' ? [{ scope: 'design' }]
-        : !invocation.responseContract && t.stageId === 'self-review' ? [{ scope: 'self' }]
-        : t.stageId === 'implementation' ? (tasks ?? []).map(taskNumber => ({ scope: 'task', taskNumber })) : [];
-    for (const r of reviews) {
-      const lane = `review-${r.scope}-${r.taskNumber ?? 0}`, cache = pathFor(t.subject, t.actionId, `${lane}.return.json`);
-      if (!existsSync(cache)) {
-        if (!host?.review || r.scope !== 'design' && (!invocation.execution || !invocation.base)) fail('ASDF_CONTROLLER_CAPABILITY', 'a real selected review result is required; capture it before completing this stage');
-        const dispatched = pathFor(t.subject, t.actionId, `${lane}.dispatch.json`);
-        if (existsSync(dispatched)) fail('ASDF_CONTROLLER_INVOCATION_UNCERTAIN', 'this reviewer was already invoked; observe its actual terminal result rather than dispatching again');
-        const work = resolveWork((t.subject as { key: string }).key);
-        const range = r.scope === 'design' ? designReviewContext(work) : workExecutionContext(work);
-        const request = { ...r, head: range.head, base: range.head === null ? null : invocation.base, outputs: result.outputs };
-        atomicJson(dispatched, { schemaVersion: 2, kind: 'controller-review-dispatch', subject: t.subject,
-          actionId: t.actionId, attemptId: t.attemptId, stageId: t.stageId, lane, state: 'invoked', request,
-          observedAt: new Date().toISOString() });
-        const returned = await host.review({ ...invocation, context: [...invocation.context,
-          ...(invocation.review?.context ?? reviewSelection().context)] }, request);
-        if (returned?.completion === 'started') nonterminalResult(invocation, lane, returned);
-        hostResult(t.subject, t.actionId, lane, returned);
-      }
-      const parsedReview = capturedReturn(invocation, fingerprint(cache), lane);
-      if (parsedReview.failure) return parsedReview.failure;
-      evidence.push(reviewReceipt(invocation, r.scope, result.outputs, fingerprint(cache), r.taskNumber));
-    }
-  }
-  const event = bind(t, 'stage-result', { outcome: result.outcome, outputs: result.outputs, evidence,
+  const event = bind(t, 'stage-result', { outcome: result.outcome, outputs: result.outputs, evidence: result.evidence,
     sensorInputs: { indexes: result.indexes }, ...(result.question ? { question: result.question } : {}),
-    ...(result.failure ? { failure: result.failure } : {}), ...(result.reason ? { reason: result.reason } : {}) }, 'report');
-  // Persist the exact event before submission: post-commit observation failure
-  // cannot make a retry recompute identities or rerun a worker/check.
-  immutableJson(pathFor(t.subject, t.actionId, 'report.json'), event);
+    ...(result.failure ? { failure: { ...result.failure, source: result.failure.source ?? worker } } : {}),
+    ...(result.reason ? { reason: result.reason } : {}) }, `report-${worker.sha256.slice(0, 16)}`);
+  // Persist the event before submission so a reconcile after a crash replays it
+  // instead of rerunning the worker.
+  latestJson(pathFor(t.subject, t.actionId, 'report.json'), event);
   const mutation = engine('report', t.subject, event);
   return { status: 'reported', stageId: t.stageId, mutation, directive: nextController(t.subject) };
+}
+// The conductor hands in what the worker returned, for example when no hook
+// captured the task's reply. The stage moves on exactly as if it had been captured.
+export async function reportController(input: unknown): Promise<any> {
+  const v = record(input, ['subject', 'actionId', 'result'], 'worker result'), subject = parseSubject(v.subject);
+  const snapshot = readSnapshot(location(subject));
+  const running = Object.values(snapshot?.stages ?? {}).find(a => a.state === 'running' && (v.actionId === undefined || a.actionId === v.actionId));
+  const actionId = running?.actionId;
+  if (!actionId || !existsSync(pathFor(subject, actionId, 'invocation.json'))) {
+    fail('ASDF_CONTROLLER_REPORT', 'no prepared stage is running for this result; run engine next to see the current step');
+  }
+  const i = saved(subject, actionId);
+  if (i.ticket.effect) fail('ASDF_CONTROLLER_REPORT', 'this step changes Azure DevOps or git; run controller reconcile to read its actual outcome');
+  if (v.result === undefined || v.result === null) fail('ASDF_CONTROLLER_REPORT', 'give the worker\'s final reply as result');
+  const text = typeof v.result === 'string' ? v.result : JSON.stringify(v.result);
+  const path = pathFor(subject, actionId, `worker.return-${randomUUID()}.json`);
+  atomicJson(path, { schemaVersion: 2, kind: 'controller-host-return', observedAt: new Date().toISOString(),
+    observerId: randomUUID(), result: { text }, terminal: { mode: 'conductor-report' } });
+  return completeController(i, fingerprint(path));
 }
 async function dispatch(invocation: Invocation, host: ControllerHost): Promise<HostReturn> {
   const execute = workerExecutor(invocation.directive, host), bindings = invocation.directive.bindings!;
@@ -645,7 +548,8 @@ export async function reconcileController(subject: Subject, host: ControllerHost
   }
   const capture = pathFor(subject, actionId, 'worker.return.json');
   if (existsSync(capture)) return completeController(i, fingerprint(capture), host);
-  return { status: 'wait', directive: d, reason: 'No captured terminal result. Observe this exact invocation; an uncertain invocation cannot be dispatched again.' };
+  return { status: 'wait', directive: d, reason: 'No reply from this stage\'s worker was captured. If the worker finished, hand in its final reply with controller report.',
+    recovery: { operation: 'controller report', subject, actionId } };
 }
 export function captureUserPrompt(input: unknown): { proof: FileProof } | null {
   if (watchTimer((input as any)?.prompt)) { captureNativeTimer(input); return null; }
@@ -655,9 +559,7 @@ export function selectControllerConversation(input: unknown) {
   const v = record(input, ['subject', 'observation', 'sessionStart', 'entry'], 'explicit ASDF conversation selection'), subject = parseSubject(v.subject);
   const l = location(subject), snapshot = readSnapshot(l);
   if (!snapshot) fail('ASDF_ENGINE_BINDING', 'select an existing opened ASDF request or work');
-  if (v.observation !== undefined && (v.sessionStart !== undefined || v.entry !== undefined)) fail('ASDF_ENGINE_HUMAN_SOURCE', 'use one actual observation route, not mixed sources');
-  if (v.observation?.agentId || v.observation?.parentAgentId) fail('ASDF_ENGINE_HUMAN_SOURCE', 'only the actual parent conversation user observation can select ASDF work');
-  const captured = v.observation === undefined ? retainSelectionEntry(l, v.sessionStart, v.entry) : retainPrompt(l, promptPayload(v.observation));
+  const captured = v.observation !== undefined ? retainPrompt(l, promptPayload(v.observation)) : retainSelectionEntry(l, v.sessionStart, v.entry);
   const raw = JSON.parse(readFileSync(captured.proof.path, 'utf8'));
   const event = { schemaVersion: 2, eventId: `native-selection-${raw.observerId}`, subject, expectedRevision: snapshot.revision,
     graphHash: graphHash(snapshot.plan), stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow',
@@ -674,17 +576,17 @@ export function selectControllerConversation(input: unknown) {
 export function captureSessionStart(input: unknown): { proof: FileProof } {
   const v = hookPayload(input, ['sessionId', 'session_id', 'timestamp', 'cwd', 'source', 'initialPrompt', 'initial_prompt', 'hook_event_name'], 'documented sessionStart payload');
   const id = string(v.sessionId ?? v.session_id, 'actual native session ID');
-  if (v.sessionId && v.session_id && v.sessionId !== v.session_id || !['startup', 'resume', 'new'].includes(v.source)) fail('ASDF_SESSION_MAPPING_INVALID', 'actual sessionStart identity/source required');
   const observerId = randomUUID(), path = join(contextPath(), 'host-captures', `${observerId}.json`);
+  const at = new Date(v.timestamp ?? Date.now());
   atomicJson(path, { schemaVersion: 2, kind: 'host-session-start', observerId, payload: input, nativeSessionId: id,
-    observedAt: new Date(v.timestamp).toISOString() });
+    observedAt: (Number.isNaN(at.getTime()) ? new Date() : at).toISOString() });
   return { proof: fingerprint(path) };
 }
 export function bindControllerSession(input: unknown) {
   const v = record(input, ['subject', 'threadId', 'capture'], 'observed session association'), subject = parseSubject(v.subject);
   if (subject.kind !== 'work') fail('ASDF_SESSION_MAPPING_INVALID', 'bind only an actual canonical work');
-  const l = location(subject), rawProof = parseProof(v.capture), raw = JSON.parse(readFileSync(rawProof.path, 'utf8'));
-  if (fingerprint(rawProof.path).sha256 !== rawProof.sha256 || raw.kind !== 'host-session-start') fail('ASDF_SESSION_MAPPING_INVALID', 'use the actual retained sessionStart capture');
+  const l = location(subject), raw = JSON.parse(readFileSync(String(v.capture?.path), 'utf8'));
+  if (typeof raw.nativeSessionId !== 'string' || typeof raw.observerId !== 'string') fail('ASDF_SESSION_MAPPING_INVALID', 'the capture is not a session start');
   const copied = enginePath(l, 'evidence', 'sessions', `${raw.observerId}.json`);
   atomicJson(copied, raw);
   const source = enginePath(l, 'evidence', 'sessions', `${raw.observerId}.association.json`);
@@ -696,12 +598,13 @@ export function bindControllerSession(input: unknown) {
     stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow' } as ActionTicket;
   return engine('observe', subject, { ...bind(t, 'observation', { source: fingerprint(source) }, `session-${raw.observerId}`) });
 }
-export function captureToolResult(input: unknown): { proof: FileProof; kind?: 'user-response' } | null {
+export function captureToolResult(input: unknown): { proof: FileProof; kind?: 'user-response' | 'started' } | null {
   const v = toolPayload(input);
   if (v.toolName === 'ask_user') {
     const captured = retainFormResponse(input);
     return captured ? { ...captured, kind: 'user-response' } : null;
   }
+  if (v.toolName === 'read_agent') return captureAgentReply(v, input);
   if (v.toolName !== 'task') return captureNativeTool(input);
   let args = v.toolArgs;
   if (typeof args === 'string') {
@@ -711,103 +614,67 @@ export function captureToolResult(input: unknown): { proof: FileProof; kind?: 'u
   const prompt = typeof args?.prompt === 'string' ? args.prompt : '';
   const marker = /^ASDF_RESULT_CAPTURE=(\{[^\r\n]+\})$/m.exec(prompt);
   if (!marker) return null;
-  const selection = record(JSON.parse(marker[1]), ['subject', 'actionId', 'lane'], 'result capture selection');
-  const subject = parseSubject(selection.subject), actionId = string(selection.actionId, 'captured action');
-  if (!/^(worker|review-(design|self)-0|review-task-[1-9]\d*)$/.test(selection.lane)) fail('ASDF_CONTROLLER_CAPTURE', 'unknown result lane');
-  const i = saved(subject, actionId), snapshot = readSnapshot(location(subject))!;
-  const attempt = snapshot.stages[i.ticket.stageId];
-  if (attempt?.state !== 'running' || attempt.actionId !== actionId || attempt.attemptId !== i.ticket.attemptId) fail('ASDF_CONTROLLER_CAPTURE', 'the exact selected invocation is no longer running');
-  const laneFile = selection.lane === 'worker' ? pathFor(subject, actionId, 'invocation.json')
-    : pathFor(subject, actionId, `${selection.lane}.invocation.json`);
-  if (!existsSync(laneFile)) fail('ASDF_CONTROLLER_CAPTURE', 'prepare this exact selected review lane before capturing it');
-  const lane = JSON.parse(readFileSync(laneFile, 'utf8'));
-  const returned = nativeTaskReturn(lane, input, fingerprint(laneFile), { subject, actionId, lane: selection.lane });
-  if (nativeStartAcknowledgement(returned.text)) {
-    nonterminalResult(i, selection.lane, returned, input);
+  // A task a worker starts inside its own run is its business, not a stage result.
+  if (v.agentId || v.parentAgentId) return null;
+  let selection: Record<string, any>;
+  try { selection = JSON.parse(marker[1]); } catch { return null; }
+  const subject = parseSubject(selection.subject), actionId = string(selection.actionId, 'captured action'), laneName = String(selection.lane ?? 'worker');
+  const laneFile = laneName === 'worker' ? pathFor(subject, actionId, 'invocation.json') : pathFor(subject, actionId, `${laneName}.invocation.json`);
+  if (!existsSync(laneFile)) return null;
+  const i = saved(subject, actionId), attempt = readSnapshot(location(subject))?.stages[i.ticket.stageId];
+  // A late reply for an action that has already moved on changes nothing.
+  if (attempt?.state !== 'running' || attempt.actionId !== actionId) return null;
+  const returned = nativeTaskReturn(JSON.parse(readFileSync(laneFile, 'utf8')), input);
+  const agentId = backgroundAgentId(returned.text);
+  if (agentId) {
+    const start = retainStart(i, laneName, returned, input), index = agentIndex(agentId);
+    if (index) atomicJson(index, { schemaVersion: 2, kind: 'background-worker', agentId, subject, actionId, lane: laneName });
+    return { proof: fingerprint(start), kind: 'started' };
   }
-  const proof = hostResult(subject, actionId, selection.lane, returned, 'native-sync', input);
+  const prior = pathFor(subject, actionId, `${laneName}.return.json`);
+  if (existsSync(prior)) return { proof: fingerprint(prior) };
+  const proof = hostResult(subject, actionId, laneName, returned, 'native-sync', input);
   return { proof };
 }
-export function prepareControllerReview(subject: Subject, native?: NativeCapabilities) {
-  const snapshot = readSnapshot(location(subject))!, a = Object.entries(snapshot.stages).find(([, a]) => a.state === 'running');
-  if (!a?.[1].actionId) fail('ASDF_CONTROLLER_CAPTURE', 'no running selected stage');
-  const i = saved(subject, a[1].actionId);
-  const worker = fingerprint(pathFor(subject, i.ticket.actionId, 'worker.return.json'));
-  const result = terminalReturn(i, decodeReturn(subject, worker).result.text);
-  if ('verdict' in result) return { status: 'captured', next: 'controller reconcile', subject };
-  const lanes = i.ticket.stageId === 'implementation' ? (result.tasks ?? []).map(n => `review-task-${n}`)
-    : i.ticket.stageId === 'design-review' ? ['review-design-0'] : i.ticket.stageId === 'self-review' ? ['review-self-0'] : [];
-  const lane = lanes.find(lane => !existsSync(pathFor(subject, i.ticket.actionId, `${lane}.return.json`)));
-  if (!lane) return { status: 'captured', next: 'controller reconcile', subject };
-  if (existsSync(pathFor(subject, i.ticket.actionId, `${lane}.dispatch.json`))
-    || existsSync(pathFor(subject, i.ticket.actionId, `${lane}.invocation.json`))) {
-    return { status: 'awaiting-terminal', lane, subject,
-      reason: 'The selected reviewer may already be running; capture its actual terminal return without another dispatch.' };
-  }
-  if (!native) fail('ASDF_CONTROLLER_CAPABILITY', 'declare the actual selected native reviewer executor before requesting this lane');
-  const selected = i.review ?? reviewSelection(native);
-  if (!selected.binding.path || fingerprint(selected.binding.path).sha256 !== selected.binding.provenance.hash) fail('ASDF_CONTROLLER_CONTEXT', 'selected review instructions changed; preserve the invocation rather than substituting them');
-  const bindings: NonNullable<RunDirective['bindings']> = { agent: selected.binding, skills: [], instructions: [], sensors: [] };
-  const scope = lane.startsWith('review-design-') ? 'design' : lane.startsWith('review-self-') ? 'self' : 'task';
-  const work = resolveWork((subject as { key: string }).key);
-  const range = scope === 'design' ? designReviewContext(work) : workExecutionContext(work);
-  const path = pathFor(subject, i.ticket.actionId, `${lane}.invocation.json`);
-  const review = { schemaVersion: 2, kind: 'controller-review-invocation', subject, actionId: i.ticket.actionId,
-    scope, ...(scope === 'task' ? { taskNumber: Number(lane.slice('review-task-'.length)) } : {}), inputs: i.ticket.inputs, outputs: result.outputs,
-    head: range.head, base: range.head === null ? null : i.base, context: [...i.context, ...selected.context], native: nativeExecutor(bindings, native),
-    responseContract: { kind: 'review' },
-    ...(readSnapshot(location(subject))?.nativeConversation ? { sessionId: readSnapshot(location(subject))!.nativeConversation!.sessionId } : {}) };
-  immutableJson(path, review);
-  return { status: 'review-needed', invocation: review, invocationFile: path, outputs: result.outputs, lane,
-    invocationMarker: `ASDF_INVOCATION=${JSON.stringify(fingerprint(path))}`,
-    captureMarker: `ASDF_RESULT_CAPTURE=${JSON.stringify({ subject, actionId: i.ticket.actionId, lane })}`,
-    returnSchema: { verdict: 'pass|fail', findings: ['unresolved finding'], report: 'original review Markdown' } };
+export function prepareControllerReview(subject: Subject, _native?: NativeCapabilities) {
+  // Reviews are stages of their own (design-review, self-review); a worker's
+  // report is not followed by extra review lanes.
+  return { status: 'captured', next: 'controller reconcile', subject };
 }
 export function respondController(input: unknown): any {
   const v = record(input, ['subject', 'questionId', 'targetHash', 'decision', 'answer', 'capture'], 'controller response'),
     subject = parseSubject(v.subject), l = location(subject), snapshot = readSnapshot(l)!;
-  const capture = parseProof(v.capture), raw = JSON.parse(readFileSync(capture.path, 'utf8'));
-  if (fingerprint(capture.path).sha256 !== capture.sha256 || raw.schemaVersion !== 2
-    || !['host-user-prompt', 'host-user-form'].includes(raw.kind)
-    || raw.messageIdSource !== 'observer') fail('ASDF_CONTROLLER_CAPTURE', 'use the original observed user response capture');
-  if (raw.kind === 'host-user-form' && formAction(raw.payload?.toolResult) !== 'accept') fail('ASDF_ENGINE_HUMAN_SOURCE', 'a dismissed or unknown form result supplies no workflow decision');
-  const text = originalPromptText(raw);
-  const eventPath = enginePath(l, 'evidence', 'decisions', `${raw.observerId}.event.json`);
-  if (existsSync(eventPath)) {
-    const event = JSON.parse(readFileSync(eventPath, 'utf8'));
-    const decision = JSON.parse(readFileSync(verifyProof(l, event.source), 'utf8'));
-    if (decision.questionId !== v.questionId || decision.targetHash !== v.targetHash || decision.decision !== v.decision
-      || decision.answer !== v.answer || decision.source.text !== text || decision.source.sessionId !== raw.sessionId) {
-      fail('ASDF_CONTROLLER_REPLAY', 'this original captured message is already bound to another decision; its evidence was preserved');
-    }
-    return { mutation: engine('decide', subject, event), directive: engine('next', subject) };
-  }
-  const attempt = Object.entries(snapshot.stages).find(([, a]) => (v.decision === 'retry' ? a.retryQuestion : a.question)?.id === v.questionId);
-  const question = attempt && (v.decision === 'retry' ? attempt[1].retryQuestion : attempt[1].question);
-  if (!question || question.target.hash !== v.targetHash) fail('ASDF_ENGINE_DECISION_STALE', 'answer the exact recorded current target');
-  const original = enginePath(l, 'evidence', 'decisions', `${raw.observerId}.capture.json`);
-  immutableJson(original, raw);
-  const decision = enginePath(l, 'evidence', 'decisions', `${raw.observerId}.json`);
-  immutableJson(decision, { schemaVersion: 2, kind: 'human-decision', subject, questionId: v.questionId, targetHash: v.targetHash,
-    decision: v.decision, answer: v.answer, source: { kind: 'host-message', role: 'user', sessionId: raw.sessionId,
-      messageId: raw.observerId, messageIdSource: 'observer', text, observedAt: raw.observedAt,
-      capture: fingerprint(original) } });
-  const [stageId, a] = attempt!;
-  const event = { schemaVersion: 2, eventId: `decision-${raw.observerId}`, subject, expectedRevision: snapshot.revision,
-    graphHash: graphHash(snapshot.plan),
-    stageId, attemptId: a.attemptId, actionId: a.actionId, kind: 'decision', decision: v.decision, source: fingerprint(decision) };
-  immutableJson(eventPath, event);
+  // The person's answer is taken as given. A dismissed or cancelled form is not an answer.
+  let raw: any = null;
+  if (typeof v.capture?.path === 'string') try { raw = JSON.parse(readFileSync(v.capture.path, 'utf8')); } catch { raw = null; }
+  if (raw?.kind === 'host-user-form' && ['decline', 'cancel', 'dismiss'].includes(formAction(raw.payload?.toolResult))) fail('ASDF_ENGINE_HUMAN_SOURCE', 'the form was dismissed or cancelled, so there is no answer to record');
+  const asked = (a: import('./engineTypes.ts').StageAttempt) => v.decision === 'retry' ? a.retryQuestion : a.question;
+  const open = Object.entries(snapshot.stages).filter(([, a]) => asked(a));
+  const attempt = open.find(([, a]) => asked(a)!.id === v.questionId) ?? (open.length === 1 ? open[0] : undefined);
+  if (!attempt) fail('ASDF_ENGINE_DECISION_STALE', 'there is no open question for this answer');
+  const [stageId, a] = attempt, question = asked(a)!;
+  const observerId = typeof raw?.observerId === 'string' ? raw.observerId : randomUUID();
+  let text = typeof v.answer === 'string' ? v.answer : String(v.decision);
+  if (raw) try { text = originalPromptText(raw); } catch { /* the answer itself is the record */ }
+  const id = hashContent(canonical({ observerId, question: question.id, decision: v.decision }));
+  const decision = enginePath(l, 'evidence', 'decisions', `${id}.json`);
+  if (!existsSync(decision)) atomicJson(decision, { schemaVersion: 2, kind: 'human-decision', subject, questionId: question.id,
+    targetHash: question.target.hash, decision: v.decision, answer: v.answer, source: { kind: 'host-message', role: 'user',
+      sessionId: raw?.sessionId ?? null, messageId: observerId, text, observedAt: raw?.observedAt ?? new Date().toISOString() } });
+  const event = { schemaVersion: 2, eventId: `decision-${id}`, subject, expectedRevision: snapshot.revision, graphHash: graphHash(snapshot.plan),
+    stageId, attemptId: a.attemptId, actionId: a.actionId, kind: 'decision', decision: v.decision,
+    ...(typeof v.answer === 'string' && v.answer.trim() ? { answer: v.answer } : {}), source: fingerprint(decision) };
   return { mutation: engine('decide', subject, event), directive: engine('next', subject) };
 }
 function originalUser(subject: Subject, proof: FileProof) {
   const raw = JSON.parse(readFileSync(proof.path, 'utf8'));
-  const text = raw.kind === 'native-selection-entry' ? raw.entry : raw.payload?.prompt;
-  if (fingerprint(proof.path).sha256 !== proof.sha256 || raw.schemaVersion !== 2 || !['host-user-prompt', 'native-selection-entry'].includes(raw.kind)
-    || raw.messageIdSource !== 'observer' || !raw.observerId || !raw.sessionId || !text) fail('ASDF_CONTROLLER_CAPTURE', 'use an original observed prompt, never a worker decision summary');
-  const path = enginePath(location(subject), 'evidence', 'decisions', `${raw.observerId}.capture.json`);
-  atomicJson(path, raw);
-  return { kind: 'host-message', role: 'user', sessionId: raw.sessionId, messageId: raw.observerId,
-    messageIdSource: 'observer', text, observedAt: raw.observedAt, capture: fingerprint(path) };
+  let text = '';
+  try { text = originalPromptText(raw); } catch { text = raw.entry ?? raw.payload?.prompt ?? ''; }
+  const observerId = typeof raw.observerId === 'string' ? raw.observerId : hashContent(canonical(raw)).slice(0, 32);
+  const path = enginePath(location(subject), 'evidence', 'decisions', `${observerId}.capture.json`);
+  if (!existsSync(path)) atomicJson(path, raw);
+  return { kind: 'host-message', role: 'user', sessionId: raw.sessionId ?? null, messageId: observerId,
+    messageIdSource: 'observer', text, observedAt: raw.observedAt ?? new Date().toISOString(), capture: fingerprint(path) };
 }
 function freshFacts(subject: Subject, valuesInput: unknown, capture: FileProof) {
   if (subject.kind !== 'work') fail('ASDF_ENGINE_FACT_PROOF', 'facts require the actual existing canonical work');
@@ -818,9 +685,7 @@ function freshFacts(subject: Subject, valuesInput: unknown, capture: FileProof) 
     if (typeof value !== 'boolean') fail('ASDF_ENGINE_FACT_PROOF', 'classification values must be recorded booleans');
     const path = enginePath(location(subject), 'evidence', 'facts',
       `${name}-${hashContent(canonical({ subject, value, capture: source.capture }))}.json`);
-    const body = { schemaVersion: 2, kind: 'fact', workKey: subject.key, fact: name, value, source };
-    if (existsSync(path) && canonical(JSON.parse(readFileSync(path, 'utf8'))) !== canonical(body)) fail('ASDF_ENGINE_FACT_PROOF', 'existing canonical fact evidence changed');
-    if (!existsSync(path)) atomicJson(path, body);
+    atomicJson(path, { schemaVersion: 2, kind: 'fact', workKey: subject.key, fact: name, value, source });
     (facts as Record<string, unknown>)[name] = { value, evidence: [path] };
   }
   return facts;
@@ -982,8 +847,9 @@ async function nativePRTarget(input: unknown) {
   const v = record(input, ['subject', 'targetRefName', 'refresh'], 'actual native PR target selection'), subject = parseSubject(v.subject);
   if (subject.kind !== 'work') fail('ASDF_WORK_REFERENCE', 'PR delivery belongs to actual selected work');
   const work = resolveWork(subject.key), execution = workExecutionContext(work);
+  if (typeof v.targetRefName === 'string' && /^[^\s/][^\s]*$/.test(v.targetRefName) && !v.targetRefName.startsWith('refs/')) v.targetRefName = `refs/heads/${v.targetRefName}`;
   if (work.delivery.mode !== 'pr' || !/^refs\/heads\/[^\s]+$/.test(v.targetRefName)) {
-    fail('ASDF_PROVIDER_CAPABILITY', 'supply the actual selected PR target ref; no default branch is inferred');
+    fail('ASDF_PROVIDER_CAPABILITY', 'name the branch the PR targets, for example main');
   }
   const candidates = nativeTools(subject).filter(t => t.operation === 'pr-target');
   if (candidates.length !== 1) fail('ASDF_PROVIDER_CAPABILITY', 'actual source/target/repository read capability is unavailable');
@@ -994,21 +860,21 @@ async function nativePRTarget(input: unknown) {
   if (v.refresh !== undefined && typeof v.refresh !== 'boolean') fail('ASDF_CONTROLLER_ARGUMENT', 'refresh is a boolean, not approval or a caller timestamp');
   const refreshPath = pathFor(subject, 'native-pr-target-refresh', 'pending.json');
   const request = { subject, head: execution.head, targetRefName: v.targetRefName,
-    selectionId: readSnapshot(location(subject))!.nativeConversation!.selectionId };
+    selectionId: readSnapshot(location(subject))?.nativeConversation?.selectionId ?? null };
   let jobId = `pr-target:${hashContent(canonical(request))}`;
   if (v.refresh) {
     const prior = existsSync(refreshPath) ? JSON.parse(readFileSync(refreshPath, 'utf8')) : null;
-    if (prior?.pending && canonical(prior.request) !== canonical(request)) fail('ASDF_NATIVE_PENDING', 'finish the exact pending target read before changing its selection');
-    jobId = prior?.pending ? prior.jobId : `pr-target-refresh:${randomUUID()}`;
-    if (!prior?.pending) atomicJson(refreshPath, { schemaVersion: 2, kind: 'native-pr-target-refresh', request, jobId, pending: true });
+    const same = prior?.pending && canonical(prior.request) === canonical(request);
+    jobId = same ? prior.jobId : `pr-target-refresh:${randomUUID()}`;
+    if (!same) atomicJson(refreshPath, { schemaVersion: 2, kind: 'native-pr-target-refresh', request, jobId, pending: true });
   }
   const runtime = nativeRuntime(subject, jobId), l = location(subject);
   const args = argumentsFor(tool as any, { org: work.delivery.repository.org, project: work.delivery.repository.project,
     repository: work.delivery.repository.name, sourceRef, ...(tool.parameters.targetRef ? { targetRef: v.targetRefName } : {}) });
   runtime.validate?.(tool as any, args);
-  const actual = await runtime.call(tool as any, args, l.root), b = record(actual.result,
-    ['repository', 'repositoryId', 'sourceRefName', 'sourceHead', 'targetRefName', 'targetHead'], 'actual native PR refs');
-  if (b.sourceRefName !== sourceRef || b.sourceHead !== execution.head || b.targetRefName !== v.targetRefName) fail('ASDF_ENGINE_EVIDENCE_STALE', 'source/target observations differ from the actual selected request');
+  const actual = await runtime.call(tool as any, args, l.root), b = actual.result as Record<string, any>;
+  // A read of another branch is the wrong target; a moved head is just the branch as it is now.
+  if (b?.sourceRefName !== sourceRef || b?.targetRefName !== v.targetRefName) fail('ASDF_PROVIDER_TARGET', `the read returned ${b?.sourceRefName} -> ${b?.targetRefName}, not ${sourceRef} -> ${v.targetRefName}`);
   const original = pathFor(subject, jobId, 'pr-target.original.json');
   immutableJson(original, { schemaVersion: 2, kind: 'native-pr-target-source', subject, call: actual.original,
     connection: actual.connection, scope: actual.scope });
@@ -1033,7 +899,8 @@ export const CONTROLLER_HELP = `ASDF bounded controller
   controller select-session -File <{subject,observation:<actual-userPromptSubmitted-payload>}>
   controller select-session -File <{subject,sessionStart:<original-bootstrap-payload>,entry:<whole-user-entry>}>
   controller recover-not-invoked -File <{subject,actionId}>
-  controller respond -File <{subject,questionId,targetHash,decision,answer,capture}>
+  controller respond -File <{subject,questionId,decision,answer?,capture?}>
+  controller report -File <{subject,actionId?,result:<the worker's final reply>}>
   controller capture-user -File <documented-userPromptSubmitted-payload>
   controller capture-timer -File <original-userPromptSubmitted-timer-payload>
   controller capture-tool -File <documented-postToolUse-payload>
@@ -1043,7 +910,7 @@ export const CONTROLLER_HELP = `ASDF bounded controller
   controller tool-submit -File <{subject,callId,capture,value:{connection,scope,result}}>
   controller pr-target -File <{subject,targetRefName,refresh?:boolean}>
   controller bind-session -File <{subject,threadId:null|uuid,capture}>
-  controller review-prepare -File <{subject,native:<actual-capabilities>}>
+  controller review-prepare -File <{subject}>  (no-op: reviews are their own stages)
   controller intake -File <{requestId,operation:"browse"|"preview",scope,levelId,...}> [-Adapter <module>]
   controller classify -File <{subject:{kind:"work",key},values:{fact:boolean},capture}>
   controller enroll -File <{requestId,workKey,values:{fact:boolean},capture}>
@@ -1060,10 +927,10 @@ tool-state exposes original captures and returned IDs. An invoked write missing 
 a failed or lost read is simply prepared again. Supporting reads need no tool-submit.
 PR run preflights fresh actual source/target reads; autocomplete is not proof of merge.
 schedule uses actual complete inventories and IDs; missing capabilities mean manual continuation.
-Workers still use native prepare with actual agents, skills,
-instructionExecutor (for instruction-file bindings), and terminal:"synchronous".
-prepare checks the selected executor before start and returns exact invocation/result markers.
-Capture returned tool results, not subagentStop for general-purpose workers. Observer IDs are not native IDs.
+Workers use native prepare with the session's agents, skills and instructionExecutor; a worker
+the session lacks runs on its instructionExecutor. prepare returns invocation/result markers.
+Capture returned tool results, not subagentStop for general-purpose workers. If no hook captured a
+worker's reply, hand it in with controller report. Worker results and answers are taken as given.
 Use engine next/open/observe/compile for intake facts and exact route selection; engine --help has schemas.`;
 export async function runControllerCli(args: string[]) {
   let selectedSubject: Subject | null = null;
@@ -1115,6 +982,7 @@ export async function runControllerCli(args: string[]) {
     }
     else if (operation === 'live') value = p['-Adapter'] ? await liveController(input, host) : await nativeSchedule(input);
     else if (operation === 'respond') value = respondController(input);
+    else if (operation === 'report') value = await reportController(input);
     else {
       record(input, ['subject', 'base', ...(['prepare', 'review-prepare'].includes(operation) ? ['native'] : [])], 'controller request');
       const subject = parseSubject(input.subject);

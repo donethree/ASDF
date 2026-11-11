@@ -226,7 +226,7 @@ work key using the engine's current selected worker, never a portfolio router.
 |---|---|
 | [approval.ts](scripts/lib/approval.ts) | Design target identity and pending-feedback guards shared by all modes. |
 | [liveWatch.ts](scripts/lib/liveWatch.ts) | Validated item-local live-watch intervals and reservation eligibility through the next delay plus ten minutes. |
-| [liveContinuation.ts](scripts/lib/liveContinuation.ts) | Generation-checked session lifecycle, interaction receipts, publication and sequential child selection. |
+| [liveContinuation.ts](scripts/lib/liveContinuation.ts) | Generation-checked session lifecycle, interaction records, publication and sequential child selection. |
 | [localPRWatch.ts](scripts/lib/localPRWatch.ts) | Genuine local-keyed ADO PR watch, source/current-generation validation and bounded host read/schedule actions. |
 | [watchCadence.ts](scripts/lib/watchCadence.ts) | Shared numeric/local backoff, reset, generation and reconciliation admission. |
 
@@ -241,14 +241,14 @@ registration or same-watch older-generation cancellation. Missing scheduling
 or incomplete inventory stays manual-only. `reconcileLiveSchedules` delegates
 numeric work to the same pure schedule reconciliation owner.
 Resumed local PR identity/source/generation is checked by
-`validateLocalPRResume`; `mergeAuthorized:false` preserves actual engine
-votes/policy/evidence admission. No engine ADO/scheduler call or daemon exists.
+`validateLocalPRResume`; `mergeAuthorized:false` leaves approval to the PR's
+own votes and policies. No engine ADO/scheduler call or daemon exists.
 
 `live-prepare`, `live-bind`, `live-enter`, `live-finish`, `live-suspend`,
 `live-stop` and read-only `live-info` expose the watch lifecycle. `live-interaction`
-records version-bound chat input, `live-recorded` binds confirmed ADO comment
-receipts, and `live-child` chooses from a complete refreshed child snapshot.
-`design-feedback-info` recovers interrupted feedback receipts in the current
+records version-bound chat input, `live-recorded` records confirmed ADO
+comments, and `live-child` chooses from the refreshed child list, partial or not.
+`design-feedback-info` recovers interrupted feedback records in the current
 session; `design-feedback-recorded` reconciles confirmed ADO comments without
 requiring the retired live key; `design-feedback-consume` records how the
 feedback was incorporated or forwarded. `design-role` records the currently
@@ -334,29 +334,18 @@ The browser retains scope/process/breadcrumb/cursor identities and distinguishes
 complete, more and unknown paging. It emits select/create/child-navigation
 actions, without assignment-only discovery. Inaccessible roots remain visible.
 
-`engine observe` accepts `intake-preview` for an already durable request. The
-engine validates contained source proofs and current configured roots, then
-issues `intake-confirmation`; a genuine source-bound create/select/cancel answer
-is required before effects. New direct `adoTarget` requests cannot bypass this
+`engine observe` accepts `intake-preview` for an already durable request and
+issues `intake-confirmation`; the person's create/select/cancel answer comes
+before any effect. New direct `adoTarget` requests cannot bypass this
 process contract. Already-recorded older requests retain their existing shape.
 The recipe validates every preview field before its first mutation and separates
 `create-ado-work`, optional `link-ado-parent`, and `adopt-ado-work`. Each has a
 prepared effect identity; intermediate actual IDs survive uncertainty. No title
 matching or sibling enrollment is allowed.
 
-Owned creation also requires an `identity` proof in its intake-preview source.
-This separate version-2 `backlog-current-user` observation binds the actual
-connection, scope, process observation/revision and original captured
-`mcp-current-user-result`. Immutable provider ID/descriptor and supported wire
-assignment token must match that capture; another assignee, display text,
-unsupported worker assertion or stale connection/process cannot authorize an
-effect. Canonical identity is connection + scheme + opaque provider ID; the
-wire token is preserved exactly, without case folding or alias inference.
-Missing/unverifiable identity makes create actions unavailable, not reads:
-ordinary browsing/navigation, owned existing selection/history and local work
-do not require this extra observation. The public provider bridge observes the
-authenticated current user and accepted assignment mapping through discovered
-capabilities; these record-kind names do not invent a live identity API.
+New items are assigned to the preview's `assignee` as given. A
+`backlog-current-user` observation is not required for creation, browsing,
+selection or local work; recorded ones stay readable.
 
 `adoptIntake` performs only local enrollment after confirmed provider results.
 `executeLocalIntake` fulfills an explicitly started local request with the
@@ -450,12 +439,12 @@ authoring-work engine journals and immutable adopted-rule sources.
 
 | Surface | Owner |
 |---|---|
-| [`controller.ts`](scripts/lib/controller.ts) | Canonical `asdf.js controller` prepare/run/respond/reconcile, actual worker/reviewer return capture, scope history, current-key fact classification, native association/handoff and local PR manual continuation. |
-| [`controllerReturn.ts`](scripts/lib/controllerReturn.ts) | Shared parsing of original stage/reviewer finals and exact synchronous native task-return binding; start acknowledgements are not terminal results. |
+| [`controller.ts`](scripts/lib/controller.ts) | Canonical `asdf.js controller` prepare/run/report/respond/reconcile, worker/reviewer return capture, scope history, current-key fact classification, native association/handoff and local PR manual continuation. Worker replies and answers are reported as given. |
+| [`controllerReturn.ts`](scripts/lib/controllerReturn.ts) | Lenient parsing of stage/reviewer finals: JSON in prose or a fence, unknown fields ignored, paths fingerprinted, a missing failure source or question target filled in. Start acknowledgements are not terminal results. |
 | [`nativeHookInput.ts`](scripts/lib/nativeHookInput.ts) | Extensible host-envelope projection and nonblocking capture diagnostics. Engine command schemas remain strict; original capture bytes retain unconsumed metadata. |
-| [`engineNativeChat.ts`](scripts/lib/engineNativeChat.ts) | Selected-conversation/question admission, scoped original observations, exact observation replay and confirmed request-to-work association. No lifetime work/session lock or timestamp-based approval. |
-| [`providerBridge.ts`](scripts/lib/providerBridge.ts) | Preflights the actual selected bridge's discovered capabilities/arguments before start; retains original calls, scope/current-principal/wire assignment, exact create/link fields and ID-based reconciliation. No new native transport, HTTP client or hardcoded server prefix. |
-| [`nativeTools.ts`](scripts/lib/nativeTools.ts) | Public discovered-tool binding, original host capture and source-bound provider projection. One decoder interprets direct JSON and coherent MCP structured/text lanes; failed/unknown outcomes and actual operation IDs survive normalization failure. Exact effect/call lineage prevents duplicate mutations across explicit selection and permits recovery of that earlier result without changing its session or target. |
+| [`engineNativeChat.ts`](scripts/lib/engineNativeChat.ts) | Conversation selection, scoped prompt/form observations and request-to-work association. No lifetime work/session lock or timestamp-based approval. |
+| [`providerBridge.ts`](scripts/lib/providerBridge.ts) | Checks the selected bridge's discovered arguments before start; keeps calls, create/link fields and ID-based reconciliation. Results are taken as returned; a result about another target is refused and an uncertain write is read back. No new native transport, HTTP client or hardcoded server prefix. |
+| [`nativeTools.ts`](scripts/lib/nativeTools.ts) | Public discovered-tool binding, host capture (large results read from the host's saved file) and the conductor's provider projection, taken as given. One decoder interprets direct JSON and coherent MCP structured/text lanes; failed/unknown outcomes and actual operation IDs survive normalization failure. Exact effect/call lineage prevents duplicate mutations across explicit selection and permits recovery of that earlier result without changing its session or target. |
 | [`nativeScheduleResult.ts`](scripts/lib/nativeScheduleResult.ts) | Bounded source-bound scheduler row/identity/completeness interpretation after that shared decoder. Diagnostics, contradictory/failed/truncated sources and invented projection facts remain unresolved; rejection does not freeze normalization. |
 | [`nativeScheduler.ts`](scripts/lib/nativeScheduler.ts) | Selected-session transport rotation/history, complete actual inventory and own retired-ID cancellation, original timer capture/read/check claims and fresh per-observation native reads. Numeric/local watch owners retain cadence/generation; unavailable tools remain truthful manual continuation. |
 | [`watchTimer.ts`](scripts/lib/watchTimer.ts) | Exact version-2 timer marker parsing and scoped prompt construction; timer observations are not human decisions. |
@@ -469,18 +458,19 @@ authoring-work engine journals and immutable adopted-rule sources.
 `ControllerHost` is a typed runtime adapter, supplied explicitly with
 `-Adapter <absolute module>` or directly to `runController`. The module exports
 default `{executeInstructions?,workers?,skills?,review?,effect?,provider?,
-session?,readPR?}`. Named host bindings invoke their exact map entry; readable
-instruction bindings execute their supplied texts. Missing capabilities fail
-explicitly. No module is installed, model client launched or permission widened.
+session?,readPR?}`. Named host bindings invoke their map entry; readable
+instruction bindings execute their supplied texts. An adapter with no function
+for the action fails before start. No module is installed, model client
+launched or permission widened.
 
-Native conversational preparation declares actual synchronous capabilities
-before start. Both invocation-file/hash and result-lane markers bind the
-selected task; object and JSON-string arguments retain their original payload.
-General-purpose workers need no subagentStop event. Terminal schema validation
-precedes receipt creation: StageReturn for domain work, ReviewReturn for a
-review-only stage. Task review has a separate selected invocation and range.
-Acknowledgements and unsupported completion capture remain unresolved; they
-are not an immutable terminal result or another dispatch authorization.
+Native conversational preparation names the agent to run: the stage's own
+agent when the session has it, otherwise its instruction executor. The result
+marker ties the task's reply to the action, whichever agent or session ran it;
+object and JSON-string arguments keep their payload. General-purpose workers
+need no subagentStop event. The reply is StageReturn for domain work and
+ReviewReturn for a review-only stage; reviews are stages of their own, with no
+extra review lanes. A reply no hook captured is handed in with
+`controller report`. Start acknowledgements are not terminal results.
 
 | Hook | Source and result |
 |---|---|
@@ -489,28 +479,26 @@ are not an immutable terminal result or another dispatch authorization.
 | [`session-start.ts`](hooks/session-start.ts) | Supplies original sessionStart payload as non-durable host context for first-entry selection. Durable capture is selected-session-only; no unrelated-message archive or native ID manufacture. |
 
 All captured decisions, host results, history envelopes and rule-authority
-sources remain in durable context-owned paths at close-out. Required tests run
-through `engine verify`; stage workers cannot supply human/reviewer receipts.
+sources remain in durable context-owned paths at close-out. Tests and reviews
+are the work of their stages; the engine requires no receipts for them.
 Advisory findings stay visible in the next directive and review/delivery context.
 An existing provider `item.md` is retained byte-for-byte under
 `evidence/history` before a new scope producer can write acceptance sections.
 Existing canonical review bytes are similarly retained before an actual new
 report replaces them. No automatic heading rewrite is used.
 
-Native decisions bind to a shared-owner question/target/conversation boundary,
-not caller-picked clocks. Initial selection entries and exact old observation
-replay cannot become responses to later questions. Request-to-work association
-uses the confirmed request relation and its committed original selection.
+`controller respond` records the person's answer to an open question as
+given, with its capture beside it when there is one. Request-to-work
+association carries the request's selected conversation over to the work.
 Explicit conversation handoff preserves the question and already-held
-approvals; genuine provider approval/vote admission is unchanged.
+approvals; PR votes are read from the provider, never from chat.
 
 The existing pre-tool hook observes selected `ask_user` invocation IDs before
 the form opens, supporting both native batched and singular envelopes. Each
 immutable invocation binds the original arguments and current question boundary.
-A repeated notification never rebinds an old form. Post-tool observations retain
+A repeated notification never rebinds an old form. Post-tool observations keep
 accepted, declined and cancelled replies as version-2 `host-user-form` records.
-Only accepted, successful responses with the original call/arguments and exact
-question/session/selection are admissible through the shared decision owner.
+A declined, cancelled or dismissed form is not an answer.
 The recorder does not interpret the answer, advance work or manufacture a
 `userPromptSubmitted` event.
 
@@ -521,8 +509,9 @@ dispatch. Captured results/checks/reports are reused, not rerun on lost status.
 An invocation/not-invoked observation exists before controller start. The short
 preparation guard ends before any worker, skill, command or provider execution.
 `dispatch-not-invoked` is owner-admitted recovery, distinct from provider
-not-applied evidence. Invoked worker/reviewer exceptions remain reconcilable
-and cannot trigger duplicate dispatch.
+not-applied evidence. A started worker whose reply was lost is handed in with
+`controller report` (or reported failed for a retry); a provider write is
+never repeated.
 
 ### Entry points
 
@@ -988,11 +977,14 @@ The implementation is split into:
   before/after images, atomic version-preserving writes, deduplication/recovery,
   explicit third-state/authority conflicts, and post-commit derived-plan refresh.
   Historical cache images remain readable metadata, not recovery participants.
-- [`engineEvidence.ts`](scripts/lib/engineEvidence.ts): physical fingerprints,
-  actual execution/baseline checks, source-bound decisions/reviews/provider
-  results, actual configured-test execution admission and deterministic check
-  capture. Only the real executor can register a new command run; historical
-  admitted receipts retain their journal-bound compatibility.
+- [`engineAdmission.ts`](scripts/lib/engineAdmission.ts): face-value event
+  admission. Stage results, decisions and observations are taken as reported;
+  it refuses only a repeated or mis-targeted effect, a worker deciding a gate,
+  and PR delivery/merge reported without its effect result. Sensors run as
+  advisory notes.
+- [`engineEvidence.ts`](scripts/lib/engineEvidence.ts): fingerprints, lenient
+  proof/artifact path resolution (no hash re-check), sensor capture and intake
+  previews.
 - [`verification.ts`](scripts/lib/verification.ts) and
   [`verificationProcess.ts`](scripts/lib/verificationProcess.ts): explicit
   repository policies, real bounded command supervision, source/path/log
@@ -1020,12 +1012,12 @@ Conversational controller/worker orchestration remains a separate integration.
 | Module | Boundary |
 |---|---|
 | [`engineAdapters.ts`](scripts/lib/engineAdapters.ts) | Content-addressed original result capture and stable event envelopes; retries reuse their original revision/body. |
-| [`engineDesign.ts`](scripts/lib/engineDesign.ts) | Source/target-bound publication, question, approval/adoption, feedback receipt/recording/consumption and driver admission. |
+| [`engineDesign.ts`](scripts/lib/engineDesign.ts) | Publication, question, approval/adoption, feedback recording/consumption and driver changes, taken as reported; an uncertain publication is read back, never posted twice. |
 | [`engineRelations.ts`](scripts/lib/engineRelations.ts) | Actual provider child/task roles and separate local WorkRef links; selected Feature profile never implies an ADO container. |
 | [`engineTaskEffects.ts`](scripts/lib/engineTaskEffects.ts) | Actual assigned provider closure/reopening and linked local committed completion. |
 | [`engineWatch.ts`](scripts/lib/engineWatch.ts) | Exact generation/target/backoff admission for existing numeric watch operations. |
-| [`engineExecution.ts`](scripts/lib/engineExecution.ts) | Actual baseline command/log receipts and task-result/ledger participants; execution evidence alone does not advance a stage. |
-| [`engineNativeChat.ts`](scripts/lib/engineNativeChat.ts) | Question-scoped native response authority and confirmed selection lineage; provider decision paths retain their existing owner. |
+| [`engineExecution.ts`](scripts/lib/engineExecution.ts) | Baseline command/log records and task-result/ledger participants; execution records alone do not advance a stage. |
+| [`engineNativeChat.ts`](scripts/lib/engineNativeChat.ts) | Conversation selection and request-to-work association; provider decision paths retain their existing owner. |
 | [`workRecordStore.ts`](scripts/lib/workRecordStore.ts) | Narrow private local projection write, below engineStore; identity/version validation only, never event admission. |
 
 The dependency direction is public adapters → engine/admission → journal
@@ -1082,39 +1074,22 @@ Derived compiled-plan cache remains outside authority and recovery participants.
 
 ### Evidence and standing-guidance boundaries
 
-`engine verify -File` invokes actual configured tools; it does not accept a
-worker result as proof of invocation. The internal executor capability admits
-its original `test-execution` capture through `check-execution`; the snapshot
-and committed journal bind the exact reusable proof. Commands are outside
-guards. Admission/commit recheck source hashes, logical-to-physical bindings,
-absence facts, policy and actual HEAD/branch. Source verification batches the
-existing code-path owner instead of rebuilding execution context per file.
-Package-script fallback captures absence of an explicit policy so introducing
-one during commit cannot silently replace the admitted configuration.
-Failed/malformed/unavailable checks retain real logs and outcomes; known failures
-use the existing actual baseline/current-log owner, never a fabricated pass.
-Explicit budgets are positive integer milliseconds through Node's supervisor
-timer limit (2147483647), with a separately representable 15000 ms outer cleanup
-grace. Package-script fallback retains its 600000 ms default, not a policy ceiling;
-invalid budgets are rejected without clamping or disabling timeout enforcement.
-Later actual runs supersede older receipts in the same attempt/task/scope.
-Explicit tool paths are canonical hashes plus configured-to-physical bindings;
-PATH/environment/transitive dependency state is not a comprehensive fingerprint.
+`engine verify -File` runs the configured tools and records the run as a
+`check-execution` in `checkRuns`. The record informs the verification and
+review stages; nothing waits on it, and no stage refuses for want of one.
+Commands run outside guards. Failed, malformed or unavailable checks keep their
+logs and outcomes; a known failure is never relabelled a pass. Explicit
+budgets are positive integer milliseconds through Node's supervisor timer limit
+(2147483647), with a separate 15000 ms outer cleanup grace. Package-script
+fallback keeps its 600000 ms default. A later run supersedes an older one for
+the same attempt/task/scope.
 
-Stage reports may supply `sensorInputs.indexes`. The engine performs actual
-document/tool checks, records captures and exposes check results/advisories to
-workers and review/delivery context without another approval node. Current
-code/test targets use the existing execution path owner; immutable Git source
-attribution uses the registered repository's actual file blob before checkout.
-External registers require explicit compiler-authorized artifact identity and
-the `input-index` adapter. Unsupported/ambiguous markup and missing/stale
-indexes are could-not-run, not guessed success.
-Conflicting current coverage rows have no last-writer precedence. Explicit
-source/plan revisions adopt changed external registers through that same
-index validator and dependency invalidation owner.
-Explicit scope exclusions use `sensor-decision` and exact register/requirement/
-source hashes; deferral binds the current approved design when it applies.
-That is the same decision/journal owner, not a sensor's private approval writer.
+Stage reports may supply `sensorInputs.indexes`. The engine runs document and
+tool sensors at handoff, records their captures and shows the results as
+advisories on the next step and to review and delivery. A sensor never blocks
+a stage or adds an approval. Unsupported markup or a missing index is
+could-not-run, shown as a note. Explicit scope exclusions use
+`sensor-decision` through the same decision/journal owner.
 
 Scoped rule resolution returns content/source hashes and visible same-key
 conflicts. A candidate's complete content/scope/source hash must match its
@@ -1140,7 +1115,8 @@ than its changing HEAD/anchor snapshot, so future work retains the same explicit
 selected local guidance without conflating same-name repositories.
 
 [`engine.test.ts`](tests/engine.test.ts) exercises public CLI, real Git/commands,
-Feature/Express/PR receipts, pure repeated reads and filesystem/process recovery;
+Feature/Express/PR flows, pure repeated reads and filesystem/process recovery;
+[`face-value.test.ts`](tests/face-value.test.ts) exercises worker replies and answers taken as given;
 [`engine-reducer.test.ts`](tests/engine-reducer.test.ts) exercises literal
 allowed/refused transitions. New records are v2 beside unchanged v1 projections.
 

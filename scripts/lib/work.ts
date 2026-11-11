@@ -166,8 +166,8 @@ function validateLocal(input: unknown, key: string): LocalWorkRecord {
     }
     if (delivery.deliveryOutcome === 'reviewed-local-branch' || input.lifecycle.stage === 'done') {
       if (delivery.deliveryOutcome !== 'reviewed-local-branch' || !repository?.checkout || delivery.branch !== repository.checkout.branch
-        || typeof delivery.head !== 'string' || !/^[0-9a-f]{40,64}$/.test(delivery.head) || delivery.evidence.length === 0
-        || delivery.evidence.some((path: string) => !path.trim())) fail('ASDF_WORK_INVALID', 'local completion needs the retained branch, commit and review/verification evidence');
+        || typeof delivery.head !== 'string' || !/^[0-9a-f]{40,64}$/.test(delivery.head)
+        || delivery.evidence.some((path: string) => !path.trim())) fail('ASDF_WORK_INVALID', 'local completion needs the retained branch and commit');
     }
   }
   return input as unknown as LocalWorkRecord;

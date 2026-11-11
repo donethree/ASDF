@@ -169,15 +169,15 @@ export function projectionConflict(location: EngineLocation): string | null {
   const latest = transitions(location).filter(t => t.status === 'committed').at(-1);
   const expected = latest?.images.find(i => i.path === path);
   if (!expected) return null;
-  const authoritative = (bytes: string) => {
-    const record = parseJson(bytes);
-    const fields = ['schemaVersion', 'id', 'org', 'project', 'kind', 'type', 'slug', 'key', 'ref', 'createdAt', 'stage',
-      'resumeStage', 'stats', 'blocker', 'route', 'size', 'profile', 'repo', 'repository', 'delivery', 'lifecycle', 'ado', 'hld', 'relations'];
-    return Object.fromEntries(fields.filter(k => Object.hasOwn(record, k)).map(k => [k, record[k]]));
-  };
+  // Bookkeeping (stats) and display (slug) edits are harmless; everything else
+  // here decides what the engine does or what the person approved.
+  const fields = ['schemaVersion', 'id', 'org', 'project', 'kind', 'type', 'key', 'ref', 'createdAt', 'stage',
+    'resumeStage', 'blocker', 'route', 'size', 'profile', 'repo', 'repository', 'delivery', 'lifecycle', 'ado', 'hld', 'relations'];
   const actual = readBytes(path);
-  return actual === null || canonical(authoritative(actual)) !== canonical(authoritative(expected.after))
-    ? `Protected authority at ${path} changed outside the engine journal; reconcile the actual legacy event through its owning adapter.` : null;
+  if (actual === null) return `Protected authority at ${path} is missing; restore it from the engine's last committed record.`;
+  const now = parseJson(actual), recorded = parseJson(expected.after);
+  const changed = fields.filter(k => canonical(now[k] ?? null) !== canonical(recorded[k] ?? null));
+  return changed.length ? `${path} was changed outside ASDF (${changed.join(', ')}); undo that edit or make the change through ASDF.` : null;
 }
 export function workflowConflict(location: EngineLocation): string | null {
   const latest = transitions(location).filter(t => t.status === 'committed').at(-1);

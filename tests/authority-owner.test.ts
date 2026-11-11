@@ -75,6 +75,20 @@ it('source-bound legacy signals adopt through one journal and replay one stage c
   assert.equal(JSON.parse(readFileSync(join(itemPath(42)!, 'workflow.json'), 'utf8')).revision, 1);
   assert.equal(readdirSync(join(itemPath(42)!, 'engine', 'transitions')).length, 1);
 });
+it('a new label for the same remaining stages keeps a pre-engine item\'s plan identity', () => {
+  parent();
+  const status = () => {
+    const r = runEngine(['status', '-Work', 'ado:contoso:42']);
+    assert.equal(r.exitCode, 0, r.output); return JSON.parse(r.output);
+  };
+  const before = status();
+  assert.equal(before.planMode, 'legacy');
+  const observed = invokeSignals(42, providerSnapshotFixture(42, { workItem: { assignedToMe: true, stateCategory: 'InProgress' } }, '2026-11-07T12:00:00Z'));
+  assert.equal(observed.to, 'new');
+  const after = status();
+  assert.equal(after.revision, 1);
+  assert.equal(after.graphHash, before.graphHash, 'tickets issued before the label change stay valid');
+});
 it('non-checkout signal observation preparation and adoption do not require unrelated executable guidance', () => {
   const context = newContext();
   newItem({ id: 42, org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', title: 'Observed only' });

@@ -20,6 +20,8 @@ import { git, newContext, newFolder, newItemWorktree, newRepoWithTwoCommits, REP
 import { consumeLocalDesignFeedback, observeLocalDesignDriver, readLocalDesignFeedback } from '../scripts/lib/liveContinuation.ts';
 import { adapterEvent } from '../scripts/lib/engineAdapters.ts';
 import { heldRename } from './native-rename.ts';
+import { historicalLocal } from './task7-helpers.ts';
+import { bindingHash, fingerprint } from '../scripts/lib/engineEvidence.ts';
 
 for (const mode of ['release', 'hold'] as const) {
   it(`filesystem reliability ${mode === 'release' ? 'recovers transient' : 'reports persistent'} native status replacement without replaying committed engine mutation`,
@@ -194,11 +196,11 @@ function review(f: any, d: any, s: any, scope: string, out: any[]) {
   };
   return file(f.work.artifactRoot, `evidence/review-${sequence}.json`, receipt);
 }
-async function complete(f: any) {
+async function complete(f: any, cited: { path: string; sha256: string }[] = []) {
   const d = next(f);
   assert.equal(d.kind, 'run-stage');
   const s = start(f, d);
-  const out = outputs(f, d), evidence = [];
+  const out = outputs(f, d), evidence: { path: string; sha256: string }[] = [...cited];
   if (d.stageId === 'design-review') evidence.push(review(f, d, s, 'design', out));
   if (d.stageId === 'implementation') {
     evidence.push(f.a.executeTestEvidence(f.work, s.ticket, 'task', 1, f.base));
@@ -433,6 +435,19 @@ it('Express delivers a real tested reviewed local branch without an HLD, plan or
   assert.equal(delivery.mode, 'local');
   if (delivery.mode !== 'local') assert.fail('local delivery required');
   assert.equal(delivery.deliveryOutcome, 'reviewed-local-branch');
+});
+it('notes and logs a worker cites alongside its receipts never refuse its report', async () => {
+  const f = await fixture();
+  const note = file(f.work.artifactRoot, 'known-failures.md', '# Known failures\nNone at the recorded baseline.\n');
+  const log = file(f.work.artifactRoot, 'evidence/baseline.log', 'ok 1 - bounded result\n');
+  while (next(f).stageId !== 'checkout') await complete(f);
+  await complete(f, [note]);
+  while (next(f).stageId !== 'verification') await complete(f);
+  await complete(f, [note, log]);
+  const status = cli(f.root, 'status', undefined, ['-Work', f.work.key]).json;
+  assert.ok(status.stages.verification.evidence.some((p: { path: string }) => p.path === note.path), 'the cited note is kept with the stage');
+  while (next(f).kind === 'run-stage') await complete(f);
+  assert.equal(next(f).kind, 'done', 'later stages re-read the completed evidence without refusing the note');
 });
 it('Feature design gate needs a current source-bound human receipt after real independent review', async () => {
   const f = await fixture('feature');
@@ -684,6 +699,79 @@ it('engine rejects protected projection changes made by an unadapted legacy writ
   assert.equal(next(f).kind, 'error');
   assert.equal(next(f).code, 'ASDF_ENGINE_AUTHORITY_CONFLICT');
   assert.deepEqual(tree(work.artifactRoot), before);
+});
+it('outside bookkeeping edits do not stop an opened item, and a real conflict names the changed field', async () => {
+  await api(); newContext();
+  newItem({ org: 'contoso', project: 'Storage', id: 442, kind: 'parent', type: 'User Story', title: 'Bookkeeping edits' });
+  const work = resolveWork('ado:contoso:442'), f = { root: newFolder(), work };
+  assert.equal(cli(f.root, 'open', { eventId: 'bookkeeping-open', work: work.key }).code, 0);
+  setItem(442, { stats: { questionRounds: 9 } });
+  assert.notEqual(next(f).kind, 'error');
+  setItem(442, { route: 'small' });
+  const conflict = next(f);
+  assert.equal(conflict.code, 'ASDF_ENGINE_AUTHORITY_CONFLICT');
+  assert.match(conflict.message, /\(route\)/);
+});
+it('built-in ASDF instructions follow the installed version while team instructions stay pinned', () => {
+  const path = join(newFolder('bindings'), 'SKILL.md');
+  writeFileSync(path, 'Updated by an ASDF upgrade after the plan was built.\n');
+  const binding = (kind: string) => ({ name: 'asdf:example', kind: 'skill', path, provenance: { kind, source: path, hash: 'a'.repeat(64) } });
+  assert.equal(bindingHash(binding('builtin')), fingerprint(path).sha256);
+  assert.equal(bindingHash(binding('harness')), 'a'.repeat(64));
+});
+it('a blocked local item resumes on request instead of asking to retry an attempt it does not have', async () => {
+  await api();
+  const local = historicalLocal(newContext(), 'blocked'), f = { root: newFolder(), work: local.work };
+  const blocked = next(f);
+  assert.equal(blocked.kind, 'blocked');
+  assert.equal(blocked.retry, undefined);
+  assert.match(blocked.next, /engine resume/);
+  const resumed = cli(f.root, 'resume', undefined, ['-Work', local.key]);
+  assert.equal(resumed.code, 0, JSON.stringify(resumed));
+  assert.notEqual(next(f).kind, 'blocked');
+});
+it('an edited pre-engine design is adopted and asked about again on its edited content', async () => {
+  await api(); newContext();
+  newItem({ org: 'contoso', project: 'Storage', id: 444, kind: 'parent', type: 'User Story', title: 'Edited design' });
+  setItem(444, { ado: { hldId: 4440, hldOwned: true }, hld: { version: 1 } });
+  setItemStage(444, 'awaiting-approval');
+  const work = resolveWork('ado:contoso:444'), f = { root: newFolder(), work };
+  const hld = file(work.artifactRoot, 'hld.md', '# HLD\nOriginal design.\n');
+  assert.equal(cli(f.root, 'open', { eventId: 'edited-design-open', work: work.key }).code, 0);
+  const asked = next(f);
+  assert.equal(asked.kind, 'wait'); assert.equal(asked.stageId, 'design-approval');
+  const edited = '# HLD\nEdited by the person before approving.\n';
+  file(work.artifactRoot, 'hld.md', edited);
+  const blocked = next(f);
+  assert.equal(blocked.kind, 'blocked');
+  assert.deepEqual(blocked.adopt, asked.question.target.artifacts.map((a: { path: string }) => a.path));
+  const adopted = cli(f.root, 'adopt', undefined, ['-Work', work.key]);
+  assert.equal(adopted.code, 0, JSON.stringify(adopted));
+  const reasked = next(f);
+  assert.equal(reasked.kind, 'wait'); assert.equal(reasked.stageId, 'design-approval');
+  assert.notEqual(reasked.question.target.hash, asked.question.target.hash);
+  const current = fingerprint(hld.path).sha256;
+  assert.notEqual(current, hld.sha256);
+  assert.deepEqual(reasked.question.target.artifacts.map((a: { sha256: string }) => a.sha256), [current]);
+  assert.equal(readFileSync(hld.path, 'utf8'), edited, 'adoption never rewrites the person\'s edit');
+});
+it('an edited approved design reopens its approval and redoes only the stages after it', async () => {
+  const f = await fixture('feature');
+  while (next(f).kind === 'run-stage') await complete(f);
+  const d = next(f), s = start(f, d);
+  assert.equal(cli(f.root, 'decide', event(s, 'decision', { decision: 'approve', source: human(f, d, 'approve') })).code, 0);
+  assert.equal(next(f).stageId, 'planning');
+  const hld = d.target.artifacts.find((a: { path: string }) => /hld\.md$/.test(a.path)).path;
+  writeFileSync(hld, `${readFileSync(hld, 'utf8')}\nEdited by the person after approval.\n`);
+  const blocked = next(f);
+  assert.equal(blocked.kind, 'blocked');
+  assert.deepEqual(blocked.adopt, [hld]);
+  assert.equal(cli(f.root, 'adopt', undefined, ['-Work', f.work.key]).code, 0);
+  const status = cli(f.root, 'status', undefined, ['-Work', f.work.key]).json;
+  assert.equal(status.stages['hld-synthesis'].state, 'completed', 'the edited design is kept, not regenerated');
+  assert.equal(status.stages['design-review'].state, 'pending');
+  assert.equal(status.stages['design-approval'].state, 'pending');
+  assert.equal(next(f).stageId, 'design-review', 'only the stages after the edited design are redone');
 });
 it('ADO admission verifies a real current checkout instead of nullable historical metadata', async () => {
   const a = await api(), ctx = newContext();

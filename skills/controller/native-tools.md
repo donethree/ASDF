@@ -22,25 +22,21 @@ the selected request/work's relevant bindings with `controller tools`:
 }
 ```
 
-Names and connection IDs are opaque actual bindings, not a portable server
-prefix or proof of access. `parameters` maps normalized inputs to actual
+Names and connection IDs are opaque bindings, not a portable server prefix. `parameters` maps normalized inputs to actual
 argument names; `fixed` contains supported exact operation/team selectors.
 `reads` is an explicit scoped metadata recipe, for example target branch/type
-reads needed to interpret one main result. Each call has its own original
-capture. No implicit current-user endpoint, team, hierarchy or paging is filled.
+reads needed to interpret one main result. Each call has its own capture.
 
 Run `controller intake`, `run`, `reconcile`, `refresh`, `pr-target` or
 `schedule` for the selected subject. Follow its returned status:
 
 1. `tool-needed`: call `controller tool-start` with `{subject,callId}`.
-2. Invoke exactly `call.toolName` with `call.arguments` using the actual host
-   tool and its normal permission mechanism. Tool-start is not the invocation.
-   A provider mutation already has the exact engine effect started; known
-   unsupported schemas/recipes fail before that start.
-3. The shipped `postToolUse` hook captures the original selected tool result.
-   `controller tool-state` returns its `capture`, actual `returnedId` and state.
-   Object and JSON-string tool arguments are supported. Worker/unrelated
-   outputs cannot occupy this call. Observer call IDs are not native IDs.
+2. Invoke `call.toolName` with `call.arguments` using the host tool and its
+   normal permission mechanism. Tool-start is not the invocation. A provider
+   write already has its engine effect started.
+3. The shipped `postToolUse` hook captures the tool result.
+   `controller tool-state` returns its `capture`, `returnedId` and state.
+   Object and JSON-string tool arguments are supported.
    When the host saves a large result to a temp file ("Output too large to
    read at once ... Saved to: <path>"), the hook copies that whole file beside
    the capture (`output`, `outputSource` in tool-state). Never project from
@@ -51,7 +47,7 @@ Run `controller intake`, `run`, `reconcile`, `refresh`, `pr-target` or
    captured, or whose saved file is no longer available is retired and comes
    back as `tool-needed` with a new call ID and an `issue`; invoke it again, or
    tell the person if the same issue keeps returning.
-5. `normalization-needed`: submit the source-bound projection with
+5. `normalization-needed`: submit your projection of the result with
    `controller tool-submit`, then repeat the operation:
 
 ```ts
@@ -62,167 +58,94 @@ Run `controller intake`, `run`, `reconcile`, `refresh`, `pr-target` or
 ```
 
 6. `awaiting-tool-result` applies to writes: the invocation may have happened,
-   so retain/reconcile its original outcome and never invoke it again. An
-   unfinished read never blocks another call; an unresolved write does.
+   so reconcile its outcome and never invoke it again. An unfinished read never
+   blocks another call; an unresolved write does.
 
-Projection is the conductor's interpretation of the actual result, not a
-worker-authored provider/human/test/review receipt. ASDF constructs those
-envelopes and admits them through the existing owners. A read's result must
-not contradict the selected organization/project/team (its own self URLs and
-structured fields), and the connection must be the call's transport; a read
-without its own scope evidence is accepted. A write's result, and the
-`read-effect` that settles an uncertain write, still need positive scope in
-the raw result; metadata alone cannot establish it. A supporting read that
-names another organization or project than its main read is not used.
-Original and normalized sources remain linked. An uncertain write's ID
-survives immediately before normalization. Foreign scope remains foreign; no
-lookup of an equal numeric ID here settles it.
+The projection is your reading of the result and is taken as given; the
+capture stays beside it for the record. Two checks remain: a result about
+another organization, project, work item or PR than the selected one is
+refused, and an uncertain write keeps its returned ID so it is read back, never
+created again.
 
 ## Provider projections
 
 Supported normalized operations reuse `backlogIntake.ts`/`providerBridge.ts`:
 
-- `process`: `{revision,complete,levels,types,areas,iterations}` from actual
-  complete scoped process/type/field/parent observations. Composite reads keep
-  all original sources. Missing facts are unavailable, never default rules.
+- `process`: `{revision,complete,levels,types,areas,iterations}` from the
+  process/type/field/parent reads. Missing facts are unavailable, never
+  default rules.
 - `page`: `{items,end:"more"|"complete"|"unknown",nextCursor}`. Preserve actual
-  hierarchy/breadcrumbs and supported cursors. A response without completeness
-  evidence is unknown, not the whole backlog.
-- `items`: `{complete,items}` for the exact selected IDs. Revision-link reads
-  additionally supply the actual parent `url`; do not construct that URL.
-- `current-user`: `{scheme,id,assignment:{format,value}}` from the actual
-  authenticated-current-principal capability and its accepted wire token.
-  Directory lookup/display/OS names are not that capability. If the current
-  host exposes none, creation is unavailable; browse, owned existing selection
-  and local work remain available.
-- create/link/read-effect: actual item or
-  `{item,assignedIdentity:{scheme,id}}`, or the genuine uncertainty envelope
-  `{outcome,returnedId,result}`. Never replace a returned immutable identity
-  with a display label or claim another assignee is the current principal.
-- selected work/PR observation: `{revision,complete,signals}`. The engine owns
-  assignment, design, PR votes/policies, feedback and completed-PR admission.
-  Incomplete reads cannot supply empty policies, approval or reassignment.
+  hierarchy/breadcrumbs and supported cursors. A response that doesn't say it
+  is complete is `unknown`, not the whole backlog.
+- `items`: `{complete,items}` for the selected IDs. Revision-link reads
+  also supply the parent `url`; do not construct that URL.
+- `current-user`: `{scheme,id,assignment:{format,value}}`. Not required: new
+  items are assigned to the preview's `assignee` as given.
+- create/link/read-effect: the item, `{item,assignedIdentity:{scheme,id}}`, or
+  the uncertainty envelope `{outcome,returnedId,result}`. Keep the returned ID.
+- selected work/PR observation: `{revision,complete,signals}`. The engine reads
+  design, PR votes/policies, feedback and PR completion from it. An incomplete
+  read changes nothing.
 
 Use `fieldFormat:"name-value-array"` when the actual create schema accepts
 `[{name,value}]`. Fields are real arrays, not encoded strings; preserve every
-authorized common/custom field. Native linking refreshes current child/parent
-before start and reuses the engine's exact owner/field matcher.
+common/custom field. Native linking reads the current child/parent before start.
 `relationFormat:"revision-update"` maps `id`, `project` and `updates` to the
-actual update schema, emitting Test `/rev` with the real child revision and an
-additive `/relations/-` value with the actual parent URL. A generic link schema
+update schema, emitting Test `/rev` with the child revision and an additive
+`/relations/-` value with the parent URL. A generic link schema
 without revision testing is not an optimistic-concurrency promise.
 
-## Actual PR binding and completion
+## PR binding and completion
 
 `controller pr-target` takes `{subject,targetRefName,refresh?:boolean}`.
-The target is explicit, never defaulted to main. Actual source/target refs,
-commits and repository ID are admitted from their original captures.
-`refresh:true` begins/resumes a fresh bounded read; it is not approval.
-Native PR run performs a fresh source/target preflight before mutation.
+Name the target branch (`main` or `refs/heads/main`); it is never defaulted.
+The read must return this work's source branch and that target; the source
+head is taken as it is now. `refresh:true` reads again; it is not approval.
 
 PR result is `{provider:"ado",repository,id,sourceHead,sourceRefName,
-targetRefName,targetHead,status,mergeCommit}` or a genuine uncertainty envelope.
-Create is active with no merge commit. Autocomplete is not completed merge.
-Reconcile by the exact returned PR ID; no returned ID/unique proof means
-unresolved, not another create by title. Local work adds no invented ADO link.
-Actual current votes/policies/builds/threads still control PR approval.
+targetRefName,targetHead,status,mergeCommit}` or an uncertainty envelope.
+Create is active with no merge commit. Autocomplete is not a completed merge.
+Reconcile by the returned PR ID; with no returned ID the write is read back,
+never created again by title. Local work adds no invented ADO link. The PR's
+votes, policies, builds and threads in Azure DevOps control approval.
 
 ## Selected session scheduling
 
-Register the actual host list/create/stop tool schemas as `schedule-list`,
-`schedule-create`, `schedule-stop`, with their supported fixed action selector.
+Register the host's list/create/stop tool schemas as `schedule-list`,
+`schedule-create`, `schedule-stop`, with their fixed action selector.
 `controller schedule` takes `{workKey,operation,threadId?,rootWorkKey?,key?,timer?}`:
 
-- `prepare`/`inventory`: obtain the complete actual session-local inventory.
-- `reconcile`: match only this work/watch/generation's original timer protocol.
-  Bind one exact match; several matches remain unresolved. No match after an
-  unknown registration is not permission for a duplicate.
-- `register`/`bind`: register once from complete absence evidence and bind the
-  actual returned positive schedule ID. Unsupported/incomplete capability
-  gives honest manual continuation.
-- `observations`: read this selected session/watch's durable original timer
-  observations (`proof`, `payload`, `key`, `observedAt`, `state`; at most 64, `more`
-  when older rows remain). Command userPromptSubmitted stdout is dropped, so
-  it is not context delivery. The hook stores exact own timer payloads here,
-  separately from human capture. No unselected conversation is archived.
-- `check`: pass the read route's `next` original proof in `timer`. `next` resumes
-  the active timer check first, then the oldest unchecked current fire; it is
-  null when nothing remains (or a manual check is active).
-  A repeated original observation never advances twice; a retired generation
-  is refused before replay. Distinct actual captured fires, including at the
-  stable sixty-minute cadence, require fresh provider reads.
-  Manual `live check` omits `timer`; its own manual observation can resume an
-  in-flight manual read, not manufacture a timer or successful refresh.
-- `suspend`/`stop`, then `reconcile`: retire the generation and cancel only
-  actual inventoried IDs of this watch. Unrelated schedules are untouched.
+- `prepare`/`inventory`: list this session's schedules. A partial list can
+  still find this watch's existing timer.
+- `reconcile`: match this work/watch/generation's timer prompt. Several
+  matches stay unresolved; no match after an uncertain registration is not
+  permission for a duplicate.
+- `register`/`bind`: register once and bind the returned schedule ID. Missing
+  scheduler tools mean manual continuation.
+- `observations`: read this watch's timer fires (`proof`, `payload`, `key`,
+  `observedAt`, `state`; at most 64, `more` when older rows remain). The hook
+  stores timer payloads apart from the person's messages.
+- `check`: pass the next observation's proof in `timer`, or omit `timer` for
+  a manual check. Overlapping fires are coalesced into one read. A retired
+  generation never acts.
+- `suspend`/`stop`, then `reconcile`: retire the generation and cancel this
+  watch's own schedule IDs. Unrelated schedules are untouched.
 
-Explicit selection retires the earlier transport/binding through the existing
-generation owner. Prior IDs/calls remain history, not S2 authority. S2 never
-inventories or cancels inaccessible S1 session-local schedules. Same-session
-retired lineage can be cancelled only when actually inventoried. No-selection
-and missing scheduler capability remain manual; provider-read capability is
-separate. Known schema failures precede watch preparation/retirement.
+Explicit selection of another conversation retires the earlier session's
+bindings; the new session never cancels schedules it cannot see. Without
+scheduler tools or a selected conversation, continuation is manual.
 
-Scheduler `tool-submit` uses `{subject,callId,capture,value:{result}}`, without
-provider connection/scope. One shared decoder handles direct JSON and coherent
-MCP structured/text-JSON lanes; failed/unknown outcomes and interpretation
-issues are not success. Unstructured prose and conflicting lanes remain
-unresolved. Rejected submissions leave the original correctable. Explicit
-partial/unknown operation outcomes (or success:false) cannot become scheduled
-continuation merely because the host tool returned successfully.
+Scheduler `tool-submit` uses `{subject,callId,capture,value:{result}}`. The
+shared decoder reads direct JSON and MCP structured/text-JSON results; failed
+or unknown outcomes are not success. Inventory results look like
+`{complete?,schedules:[{id,prompt}]}` (rows may use `schedule_id`/`scheduleId`
+and `message`, optionally under `data`, `tasks` or `task`). A stop is
+acknowledged by the requested ID with `success`/`cancelled`/`canceled`; an
+unknown stop outcome is checked with a fresh inventory, not a second stop.
 
-Discovery refresh leaves an existing registration/cancellation on its original
-call ID, tool, arguments and capture; it never prepares a replacement mutation.
-Readonly inventory uses current bindings. Genuine version-2 raw-result
-normalizations are read through the same decoder without changing their original
-optional fields or captures.
-
-Two bounded structural inventory contracts are supported, conditional on the
-actual original output: explicit `{complete:true,schedules:[{id,prompt,...}]}`
-or a source-bound projection selecting `schedules`/`tasks` (optionally under
-`data`) with original explicit complete/session-scope fields. For example,
-from original `{tasks:[{schedule_id,message}],inventory:{complete:true,scope:"session"}}`:
-
-```ts
-{
-  result: {
-    complete: true, schedules: [{id: actualId, prompt: exactOriginalPrompt}],
-    evidence: {
-      rows: ["tasks"], id: ["schedule_id"], prompt: ["message"],
-      completeness: ["inventory","complete"], sessionScope: ["inventory","scope"]
-    }
-  }
-}
-```
-
-Supported row aliases are `id`/`schedule_id`/`scheduleId` and `prompt`/`message`.
-Completeness/scope are paired root fields or `inventory` fields in the same
-result envelope. Diagnostic flags, missing evidence, known truncation/paging,
-duplicate IDs and contradictory aliases cannot establish full inventory.
-Every row is retained exactly; metadata cannot invent IDs or completeness.
-Creation retains exact ID/prompt from the root, `task` or `schedule`
-(optionally under `data`), using `evidence:{entity,id,prompt}` for aliases.
-Stop acknowledgement needs the actual requested ID and true
-`success`/`cancelled`/`canceled`, using `evidence:{entity,id,success}`.
-Unknown stop outcomes require a fresh inventory, not another stop invocation.
-
-These are supported source contracts, not a claim that every host emits them.
-If a host lacks complete interpretable evidence, continue manually or retain
-the unresolved original; no user-written Node adapter is required for supported
-outputs. Every host call uses the same start/capture path.
-
-Official hook input declares sessionId/timestamp/cwd/prompt, not a message ID.
-If an original timer hook payload is available but the command hook was not
-installed, `controller capture-timer` retains that exact original input.
-There is no established promise that a particular scheduler injection fires
-that hook. No original source means report manual-only and wait for a manual
-request, not convert the injection into a new manual fire or claim an
-automatic refresh. Actual installed firing remains host-dependent.
-
-Existing numeric v1/v2 watches and local-keyed PR watches remain separate.
-The shared owner retains five-to-sixty-minute backoff and actionable reset
-to five. Stale generations cannot advance/rearm or authorize delivery/merge.
-Exact own `ASDF_WATCH_TICK` protocol is an observation, not human judgement,
-including under host framing. Its original payload cannot enter native human
-approval capture. Local design waits are chat-only. No daemon, worker
-allocation, do-next/background orchestrator or portfolio loop is started.
+If the timer hook was not installed, `controller capture-timer` keeps a
+timer payload. Without any timer source, continue manually. Existing numeric
+and local-keyed PR watches keep their five-to-sixty-minute backoff, resetting
+to five on activity. An `ASDF_WATCH_TICK` timer is never a human answer.
+Local design waits are chat-only. No daemon, do-next/background orchestrator or
+portfolio loop is started.

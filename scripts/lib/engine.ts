@@ -1,25 +1,25 @@
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonical, hashContent, parseStageDefinition, readDefinition } from './harness.ts';
 import { compilePlan } from './profiles.ts';
 import { getItem } from './itemStore.ts';
-import { contextPath, settingsPath, validateContextPath } from './settings.ts';
-import { physical, stat } from './localState.ts';
-import { workExecutionContext, requireBaseline } from './execution.ts';
+import { contextPath, settingsPath } from './settings.ts';
+import { stat } from './localState.ts';
+import { workExecutionContext } from './execution.ts';
 import { resolveWork, refreshWork, resolveWorkRepository, workArtifactPath, type WorkContext } from './work.ts';
-import { AsdfError, fail, git, parseJson } from './util.ts';
-import { designTarget, pendingDesignRevision } from './approval.ts';
+import { AsdfError, fail, parseJson } from './util.ts';
+import { designTarget } from './approval.ts';
 import { inspectDesignFeedback } from './liveContinuation.ts';
-import { admitEvent, fingerprint, inspectLocalDesignFeedback, legacyFeedback, verifyArtifact, verifyFacts, verifyProof, executeTestEvidence } from './engineEvidence.ts';
+import { fingerprint, inspectLocalDesignFeedback, legacyFeedback, executeTestEvidence } from './engineEvidence.ts';
+import { admitEvent } from './engineAdmission.ts';
 import { commitTransition, enginePath, guarded, image, jsonBytes, preparedTransitions, projectionPath, readBytes,
-  readSnapshot, readTransition, transitions, recoverPrepared, requestLocation, snapshotPath, projectionConflict, workflowConflict, workLocation, writeCompiledPlan, textImage, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
+  readSnapshot, readTransition, recoverPrepared, requestLocation, snapshotPath, workflowConflict, workLocation, writeCompiledPlan, textImage, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
 import { emptyAttempt, gateRecord, graphHash, initialSnapshot, nextFromSnapshot, reduceEvent, sameValue, stagesOf } from './engineTransitions.ts';
-import { integer, invalid, parseEvent, parseSelection, parseSubject, record, string, type ActionTicket, type ArtifactProof,
-  type Directive, type EngineEvent, type EnginePlan, type MutationResult, type Selection, type Subject, type WorkflowSnapshot, type DecisionTarget } from './engineTypes.ts';
+import { integer, invalid, parseEvent, parseSelection, parseSubject, record, string, type ActionTicket,
+  type EngineEvent, type EnginePlan, type MutationResult, type Selection, type WorkflowSnapshot, type DecisionTarget, type FileProof } from './engineTypes.ts';
 import type { CompiledStage } from './workflowTypes.ts';
 import { resolveRules } from './rules.ts';
-import { validateEvidenceIndexes, validateInputIndex } from './sensors.ts';
 export { nextAction, reduceEvent } from './engineTransitions.ts';
 export type { Directive, EngineEvent, WorkflowSnapshot, ActionTicket } from './engineTypes.ts';
 
@@ -116,7 +116,11 @@ function syncLegacyProjection(snapshot: WorkflowSnapshot, work: WorkContext, ext
   const before = getItem(work.legacyId!);
   const state = { ...before, stage: extra.stage, hld: { ...before.hld, ...(extra.hld as object) },
     ado: { ...before.ado, ...(extra.ado as object) } };
-  snapshot.plan = legacyPlan(work, state);
+  // A new label for the same remaining stages keeps the plan and its identity,
+  // so tickets and running workers stay valid; only a changed stage list is a
+  // new plan.
+  const rebuilt = legacyPlan(work, state);
+  if (!sameValue(stagesOf(rebuilt).map(s => s.id), stagesOf(snapshot.plan).map(s => s.id))) snapshot.plan = rebuilt;
   for (const stage of stagesOf(snapshot.plan)) snapshot.stages[stage.id] ??= emptyAttempt();
   if (extra.stage === 'awaiting-approval') {
     const a = snapshot.stages['design-approval'] ?? snapshot.stages.breakdown;
@@ -164,21 +168,20 @@ function load(location: EngineLocation, previewRules = false): WorkflowSnapshot 
   snapshot.pendingRecovery = pending[0]?.transitionId ?? null;
   snapshot.pendingFeedback = snapshot.state === 'completed' ? null : effectiveFeedback(location, snapshot);
   if (!pending.length) {
-    const conflict = projectionConflict(location) ?? workflowConflict(location);
+    const conflict = workflowConflict(location);
     if (conflict) snapshot.error = { code: 'ASDF_ENGINE_AUTHORITY_CONFLICT', message: conflict };
   }
   snapshot.observedChanges = [];
   if (location.work) {
-    for (const proof of Object.values(snapshot.indexes ?? {})) {
-      try { verifyProof(location, proof); }
-      catch { snapshot.observedChanges.push(proof.path); }
-    }
-    for (const artifact of Object.values(snapshot.artifacts)) {
-      try { verifyArtifact(location, snapshot, artifact); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error instanceof AsdfError && error.code === 'ASDF_ENGINE_EVIDENCE_STALE') snapshot.observedChanges.push(artifact.path);
-        else throw error;
-      }
+    // Documents ASDF recorded, and documents an approval or open question
+    // covers (including ones written before the engine), are the person's to
+    // edit; an edit reopens what covered them and redoes the stages after.
+    const covered = [...Object.values(snapshot.artifacts), ...Object.values(snapshot.approvals).flatMap(a => a.target.artifacts),
+      ...Object.values(snapshot.stages).flatMap(a => ['awaiting-input', 'awaiting-approval'].includes(a.state) && a.question ? a.question.target.artifacts : [])];
+    for (const proof of covered) {
+      if (snapshot.observedChanges.includes(proof.path)) continue;
+      const path = isAbsolute(proof.path) ? proof.path : join(location.root, proof.path);
+      if (!stat(path) || fingerprint(path).sha256 !== proof.sha256) snapshot.observedChanges.push(proof.path);
     }
   }
   if (previewRules && location.work && !snapshot.rules && !pending.length) {
@@ -234,10 +237,11 @@ function projection(location: EngineLocation, before: WorkflowSnapshot, after: W
       approvedAt: after.approvals['design-approval'].at, approvedBy: 'source-bound engine decision' };
     if (after.pr && p.delivery.mode === 'pr') p.delivery.prId = after.pr.id;
     if (after.state === 'completed' && before.state !== 'completed' && p.delivery.mode === 'local') {
-      const packet = after.execution;
-      if (!packet) fail('ASDF_ENGINE_EVIDENCE_REQUIRED', 'verified current execution is required for local close-out');
-      p.delivery = { ...p.delivery, deliveryOutcome: 'reviewed-local-branch', branch: packet.branch, head: packet.head,
-        evidence: [...after.stages.verification.evidence, ...after.stages['self-review'].evidence].map(x => x.path) };
+      let packet = after.execution;
+      if (!packet) try { packet = workExecutionContext(location.work); } catch { packet = null; }
+      p.delivery = { ...p.delivery, deliveryOutcome: 'reviewed-local-branch',
+        branch: packet?.branch ?? p.repository?.checkout?.branch ?? null, head: packet?.head ?? p.repository?.checkout?.head ?? null,
+        evidence: ['verification', 'self-review'].flatMap(id => after.stages[id]?.evidence ?? []).map(x => x.path) };
     }
   } else {
     p.stage = stage;
@@ -308,68 +312,48 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
   }
   if (event.kind === 'decision' && event.decision !== 'retry' && event.expectedRevision < current.revision) {
     const a = current.stages[event.stageId];
-    if (a?.attemptId !== event.attemptId || a.actionId !== event.actionId || !a.question) fail('ASDF_ENGINE_STALE', 'the recorded question/attempt has changed');
-    // Admission already revalidated the original source against this identical
-    // content target. Rebind concurrency, not the person's decision.
+    if (a?.attemptId !== event.attemptId || a.actionId !== event.actionId || !a.question) fail('ASDF_ENGINE_STALE', 'that question has since been replaced; answer the current one');
     admitted.event = { ...event, expectedRevision: current.revision, graphHash: graphHash(current.plan) };
   }
-  if ((event.kind === 'stage-result' || event.kind === 'terminal-return-failure') && event.expectedRevision < current.revision) {
-    const intervening = transitions(location).filter(t => t.status === 'committed' && t.afterRevision > event.expectedRevision);
+  // A report for the attempt that is still current applies whatever else was
+  // recorded meanwhile; only a replaced attempt is stale.
+  if ((event.kind === 'stage-result' || event.kind === 'terminal-return-failure' || event.kind === 'effect-result') && event.expectedRevision < current.revision) {
     const a = current.stages[event.stageId];
-    if (!a || a.attemptId !== event.attemptId || a.actionId !== event.actionId || !intervening.length
-      || intervening.some(t => {
-        const e = t.event as EngineEvent;
-        if (e.kind === 'pause' || e.kind === 'resume') return false;
-        if (event.kind === 'terminal-return-failure') return true;
-        if (e.kind === 'native-conversation' || e.kind === 'native-question') return false;
-        if (event.stageId === 'checkout' && (e.kind === 'checkout-binding' || e.kind === 'worktree-reservation'
-          || e.kind === 'execution-record' && ['baseline-start', 'baseline-result'].includes(e.operation))) return false;
-        return e.kind !== 'check-execution' || e.stageId !== event.stageId || e.attemptId !== event.attemptId || e.actionId !== event.actionId;
-      })) {
-      fail('ASDF_ENGINE_STALE', 'other authority changed since this action; refresh the exact current report');
-    }
-    admitted.event = { ...event, expectedRevision: current.revision };
+    if (!a || a.attemptId !== event.attemptId || a.actionId !== event.actionId) fail('ASDF_ENGINE_STALE', 'this result is for an attempt that has since been replaced');
+    admitted.event = { ...event, expectedRevision: current.revision, graphHash: graphHash(current.plan) };
   }
-  if (event.kind === 'plan-revision') {
-    if (!work) validateRequestSelection(location, event.selection);
-    admitted.plan = work ? compiled(event.selection, refreshWork(work)) : current.plan.mode === 'request'
-      ? { ...current.plan, selection: event.selection, graphHash: hashContent(canonical(event.selection)) } : invalid('missing request plan');
+  if (event.kind === 'plan-revision' || event.kind === 'artifact-revision') {
+    if (event.kind === 'artifact-revision') {
+      // Adopt exactly the documents that changed, as they are now; the plan stays.
+      if (!current.observedChanges.length) fail('ASDF_ENGINE_TRANSITION', 'no recorded document changed since ASDF recorded it');
+      const external = current.plan.mode === 'profile' ? current.plan.compiled.externalInputs.map(i => i.path) : [];
+      if (current.observedChanges.some(p => external.includes(p))) fail('ASDF_ENGINE_TRANSITION', 'a selected external input changed; select its new version with engine compile');
+      const now = current.observedChanges.map(path => {
+        if (!stat(path)) fail('ASDF_ENGINE_INPUT_REQUIRED', `${path} was deleted; restore it to continue`);
+        return fingerprint(path);
+      });
+      const byPath = (a: FileProof, b: FileProof) => a.path.localeCompare(b.path);
+      if (!sameValue([...now].sort(byPath), [...event.artifacts].map(p => ({ path: p.path, sha256: p.sha256 })).sort(byPath))) {
+        fail('ASDF_ENGINE_STALE', 'adopt exactly the documents that changed, as they are now');
+      }
+      for (const p of now) location.readSet.set(p.path, p.sha256);
+      admitted.plan = current.plan;
+    } else {
+      if (!work) validateRequestSelection(location, event.selection);
+      admitted.plan = work ? compiled(event.selection, refreshWork(work)) : current.plan.mode === 'request'
+        ? { ...current.plan, selection: event.selection, graphHash: hashContent(canonical(event.selection)) } : invalid('missing request plan');
+    }
     admitted.revisedArtifacts = Object.fromEntries(Object.entries(current.artifacts)
       .filter(([, p]) => current.observedChanges.includes(p.path)).map(([id, p]) => [id, { ...p, ...fingerprint(p.path) }]));
     if (admitted.plan.mode === 'profile') for (const external of admitted.plan.compiled.externalInputs) admitted.revisedArtifacts[external.id] = {
       ...fingerprint(external.path), id: external.id, type: external.type,
     };
     admitted.revisedIndexes = {};
-    const candidateSnapshot = { ...current, plan: admitted.plan, artifacts: { ...current.artifacts, ...admitted.revisedArtifacts } };
-    for (const [id, proof] of Object.entries(current.indexes ?? {})) {
-      if (!current.observedChanges.includes(proof.path)) continue;
-      const producer = stagesOf(admitted.plan).find(s => s.produces.some(o => o.id === id));
-      if (!producer) {
-        if (admitted.plan.mode === 'profile' && admitted.plan.compiled.externalInputs.some(i => i.id === id)) {
-          Object.assign(admitted.revisedIndexes, validateInputIndex({
-            work: work!, snapshot: candidateSnapshot, ticket: { ...ticketForRevision(current, event), stageId: 'external-input' }, base: '',
-            readSet: location.readSet, readArtifact: p => verifyArtifact(location, candidateSnapshot, { path: p.path, sha256: p.sha256 }),
-          }, fingerprint(proof.path)));
-        }
-        continue;
-      }
-      const artifact = candidateSnapshot.artifacts[id], freshProof = fingerprint(proof.path);
-      if (!artifact) fail('ASDF_ENGINE_INPUT_REQUIRED', 'a revised index requires its exact current artifact');
-      Object.assign(admitted.revisedIndexes, validateEvidenceIndexes({
-        work: work!, snapshot: candidateSnapshot, ticket: { ...ticketForRevision(current, event), stageId: producer.id }, base: '',
-        readSet: location.readSet, readArtifact: p => verifyArtifact(location, candidateSnapshot, { path: p.path, sha256: p.sha256 }),
-      }, producer, { outputs: [{ path: artifact.path, sha256: artifact.sha256 }], indexes: [freshProof] }));
-    }
-    if (work) verifyFacts(location, { ...current, plan: admitted.plan });
-    capturePlanReads(location, admitted.plan);
   }
   if (event.kind === 'resume' && location.work?.repository?.checkout) {
-    admitted.execution = workExecutionContext(location.work);
-    if (current.stages.implementation?.state === 'completed') requireBaseline(admitted.execution);
+    try { admitted.execution = workExecutionContext(location.work); } catch { /* the next stage reads its checkout itself */ }
   }
   if (event.kind === 'resume' && location.work?.ref.kind === 'ado') {
-    if (!current.authority?.assignedToMe || !current.authority.eligible) fail('ASDF_ENGINE_ASSIGNMENT_REQUIRED', 'observe the current actual governing assignment/state before resuming legacy work');
-    verifyProof(location, current.authority.source);
     admitted.legacyProjection = { stage: location.work.lifecycle.resumeStage ?? 'tracked' };
   }
   if (event.kind === 'feedback-reconcile') {
@@ -397,34 +381,9 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     recoverPrepared(location, options.storage);
     replay = committedEvent(location, event); if (replay) { assertRecordedLifecycle(location, event.eventId, options.expectedLifecycle); return replay; }
     const fresh = load(location, false);
-    // Slow checks were performed before acquiring the guard. Their exact
-    // artifacts/sources and authoritative inputs are revalidated at commit.
-    if (fresh.revision !== current.revision || !sameValue(fresh, current)) fail('ASDF_ENGINE_STALE', 'authoritative inputs changed while admitting the event');
-    for (const [path, hash] of location.readSet!) {
-      if (physical(path, 'ASDF_ENGINE_EVIDENCE_STALE') !== path || fingerprint(path).sha256 !== hash) fail('ASDF_ENGINE_EVIDENCE_STALE', `admitted evidence changed before commit: ${path}`);
-    }
-    for (const path of location.absentPaths!) if (stat(path)) fail('ASDF_ENGINE_EVIDENCE_STALE', `admitted missing source changed before commit: ${path}`);
-    for (const [path, target] of location.pathBindings!) if (physical(path, 'ASDF_ENGINE_EVIDENCE_STALE') !== target) fail('ASDF_ENGINE_EVIDENCE_STALE', `admitted source target changed before commit: ${path}`);
-    if (admitted.repositoryBinding) {
-      const repo = admitted.repositoryBinding.repository;
-      if (physical(repo.workspacePath, 'ASDF_ENGINE_REPOSITORY') !== repo.workspacePhysicalPath) fail('ASDF_ENGINE_REPOSITORY', 'selected repository physical identity changed before commit');
-    }
-    if (admitted.execution) {
-      const packet = admitted.execution;
-      if (physical(packet.codeRoot, 'ASDF_ENGINE_CONTEXT') !== physical(location.work!.repository!.checkout!.physicalPath, 'ASDF_ENGINE_CONTEXT')
-        || git(packet.codeRoot, ['rev-parse', '--verify', 'HEAD']).out.trim() !== packet.head
-        || git(packet.codeRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD']).out.trim() !== packet.branch) {
-        fail('ASDF_ENGINE_EXECUTION_CHANGED', 'checkout HEAD/branch/path changed during admission; refresh the exact execution');
-      }
-    }
-    if (admitted.checkout) {
-      const checkout = admitted.checkout;
-      if (physical(checkout.path, 'ASDF_CHECKOUT_RECORD') !== checkout.physicalPath
-        || git(checkout.path, ['rev-parse', '--verify', 'HEAD']).out.trim() !== checkout.head
-        || git(checkout.path, ['symbolic-ref', '--quiet', '--short', 'HEAD']).out.trim() !== checkout.branch) {
-        fail('ASDF_ENGINE_EXECUTION_CHANGED', 'checkout HEAD/branch/path changed before its binding committed');
-      }
-    }
+    // The one concurrency floor: nothing else was recorded for this work while
+    // the event was being read, and no file it writes changed meanwhile.
+    if (fresh.revision !== current.revision || !sameValue(fresh, current)) fail('ASDF_ENGINE_STALE', 'something else was recorded for this work meanwhile; read the next step again');
     for (const gate of gates) if (readBytes(gate.path) !== gate.before) fail('ASDF_ENGINE_STALE', 'approval artifact changed during admission');
     for (const record of records) if (readBytes(record.path) !== record.before) fail('ASDF_ENGINE_STALE', 'typed receipt/watch changed during admission');
     const after = reduceEvent(location.work, fresh, admitted);
@@ -475,11 +434,6 @@ function assertRecordedLifecycle(location: EngineLocation, eventId: string, expe
   if ((p?.stage ?? p?.lifecycle?.stage) !== expected) fail('ASDF_ENGINE_TYPED_OPERATION_REQUIRED', 'that recorded event belongs to another lifecycle result');
 }
 const fingerprintBytes = (path: string, bytes: string) => ({ path, sha256: hashContent(bytes) });
-function ticketForRevision(snapshot: WorkflowSnapshot, event: EngineEvent): ActionTicket {
-  return { schemaVersion: 2, eventId: event.eventId, subject: snapshot.subject, expectedRevision: snapshot.revision, graphHash: graphHash(snapshot.plan),
-    directiveId: event.actionId, actionId: event.actionId, stageId: event.stageId, attemptId: event.attemptId, kind: 'run-stage',
-    inputs: [], target: null, effect: null };
-}
 function effectiveFeedback(location: EngineLocation, snapshot: WorkflowSnapshot): WorkflowSnapshot['pendingFeedback'] {
   const legacy = legacyFeedback(location, snapshot);
   if (legacy) return legacy;
@@ -511,8 +465,6 @@ function openWork(input: unknown): MutationResult {
     ...fingerprint(external.path), id: external.id, type: external.type,
   };
   location.readSet = new Map();
-  if (p.mode === 'profile') verifyFacts(location, snapshot);
-  capturePlanReads(location, p);
   const capturedAt = new Date().toISOString();
   snapshot.revision = 1; snapshot.updatedAt = capturedAt;
   return guarded(location, () => {
@@ -520,33 +472,15 @@ function openWork(input: unknown): MutationResult {
     const replay = committedEvent(location, v as { eventId: string }); if (replay) return replay;
     const existing = readSnapshot(location);
     if (existing) fail('ASDF_ENGINE_ALREADY_OPEN', 'work is already open; use next or an explicit compile revision');
-    if (readBytes(projectionPath(location)!) !== projectionBefore) fail('ASDF_ENGINE_STALE', 'work authority changed during compilation');
-    for (const [path, hash] of location.readSet!) if (fingerprint(path).sha256 !== hash) fail('ASDF_ENGINE_STALE', 'compiled inputs changed before opening work');
+    if (readBytes(projectionPath(location)!) !== projectionBefore) fail('ASDF_ENGINE_STALE', 'this work was changed while it was being opened; open it again');
     const projected = projection(location, initialSnapshot(location.subject, p), snapshot);
     return commitTransition(location, v as { eventId: string }, 0, [image(enginePath(location, 'workflow.json'), snapshot),
       ...(projected ? [image(projectionPath(location)!, projected)] : [])],
     { operationApplied: true, revision: 1 }, capturedAt);
   });
 }
-function capturePlanReads(location: EngineLocation, plan: EnginePlan): void {
-  for (const stage of stagesOf(plan)) for (const binding of [stage.bindings.agent, ...stage.bindings.skills, ...stage.bindings.instructions]) {
-    if (binding.path) {
-      const proof = fingerprint(binding.path);
-      if (proof.sha256 !== binding.provenance.hash) fail('ASDF_ENGINE_EVIDENCE_STALE', 'compiled instruction content changed before admission');
-      location.readSet?.set(binding.path, proof.sha256);
-    }
-  }
-  const sources = [...stagesOf(plan).map(stage => stage.provenance), ...(plan.mode === 'profile' ? plan.compiled.provenance : [])];
-  for (const source of sources) if (source.path) {
-    const proof = fingerprint(source.path);
-    if (proof.sha256 !== source.hash && hashContent(canonical(readDefinition(source.path))) !== source.hash) {
-      fail('ASDF_ENGINE_EVIDENCE_STALE', 'compiled definition content changed before admission');
-    }
-    location.readSet?.set(source.path, proof.sha256);
-  }
-}
-function validateRequestSelection(location: EngineLocation, selection: Selection): void {
-  capturePlanReads(location, { mode: 'profile', selection, compiled: compilePlan(selection.profile, selection.options) });
+function validateRequestSelection(_location: EngineLocation, selection: Selection): void {
+  compilePlan(selection.profile, selection.options);
 }
 function requestId(eventId: string): string {
   const h = hashContent(eventId);
@@ -621,13 +555,14 @@ function readInput(file: string): unknown {
 }
 export const ENGINE_HELP = `ASDF deterministic engine
   open -File <open.json>
-  next|status|recover|resume (-Work <key> | -Request <uuid>)
+  next|status|recover|resume|adopt (-Work <key> | -Request <uuid>)
   start -File <emitted-ticket.json>
   report|decide|observe -File <event.json>
   pause -Work <key> -File <pause.json>
   compile -File <selection.json>
   verify -File <verification.json>
-Queries never write or dispatch. Engine resume resumes workflow, not a conversation.
+Queries never write or dispatch. Engine resume resumes paused or blocked workflow, not a conversation.
+Adopt takes recorded documents as you edited them, reopens the approvals or questions that covered them and redoes only the stages after them.
 Open: {eventId,work,selection?:{profile,options}} OR {eventId,request:{title,tracking?:null|"local"|"ado",workspacePath?,selection?,adoTarget?}}.
 adoTarget: {org,project,kind:"parent"|"task"|"feature",type,parentId:number|null,assignee,areaPath,iterationPath}.
 Compile: {eventId,work?,request?,expectedRevision?,selection?:{profile,options}}. No expectedRevision means derived cache only; an explicit revision adopts the plan through the owner.
@@ -646,14 +581,14 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
   try {
     if (!args.length || args.length === 1 && ['--help', 'help'].includes(args[0])) return { exitCode: 0, output: ENGINE_HELP };
     const operation = args[0];
-    if (!['open', 'next', 'start', 'report', 'decide', 'observe', 'pause', 'resume', 'recover', 'compile', 'status', 'verify'].includes(operation)) invalid(`unknown engine operation ${operation}`);
+    if (!['open', 'next', 'start', 'report', 'decide', 'observe', 'pause', 'resume', 'adopt', 'recover', 'compile', 'status', 'verify'].includes(operation)) invalid(`unknown engine operation ${operation}`);
     const p: Record<string, string> = {};
     for (let i = 1; i < args.length; i += 2) {
       const flag = args[i].replace(/^-/, '').toLowerCase();
       if (!args[i].startsWith('-') || !['file', 'work', 'request'].includes(flag) || p[flag] !== undefined || args[i + 1] === undefined) invalid('use exact -File/-Work/-Request arguments without duplicates');
       p[flag] = args[i + 1];
     }
-    const query = ['next', 'status', 'resume', 'recover'].includes(operation);
+    const query = ['next', 'status', 'resume', 'adopt', 'recover'].includes(operation);
     const pause = operation === 'pause';
     if (query ? p.file !== undefined || (p.work === undefined) === (p.request === undefined)
       : pause ? !p.work || !p.file || p.request !== undefined
@@ -694,6 +629,11 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
     } else if (operation === 'resume') {
       const snapshot = load(location!);
       value = applyEngineEvent(location!.work, binding(snapshot, 'resume', `resume-${hashContent(canonical({ subject: snapshot.subject, revision: snapshot.revision }))}`), { requestId: p.request });
+    } else if (operation === 'adopt') {
+      const snapshot = load(location!);
+      const artifacts = snapshot.observedChanges.map(path => stat(path) ? fingerprint(path) : { path, sha256: '0'.repeat(64) });
+      value = applyEngineEvent(location!.work, { ...binding(snapshot, 'artifact-revision',
+        `adopt-${hashContent(canonical({ subject: snapshot.subject, revision: snapshot.revision, artifacts }))}`), artifacts } as EngineEvent, { requestId: p.request });
     } else if (operation === 'pause') {
       const input = record(readInput(p.file), ['schemaVersion', 'eventId', 'expectedRevision', 'reason', 'source'], 'pause request');
       const snapshot = load(location!);

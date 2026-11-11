@@ -99,7 +99,7 @@ export type Directive =
   | { kind: 'wait'; subject: Subject; revision: number; stageId: string; reason: string; question: Question | null }
   | { kind: 'reconcile'; subject: Subject; revision: number; reason: string; operation: string; id: string; arguments: string[] }
   | { kind: 'paused'; subject: Subject; revision: number; reason: string }
-  | { kind: 'blocked'; subject: Subject; revision: number; reason: string; next: string; retry?: RetryResponse }
+  | { kind: 'blocked'; subject: Subject; revision: number; reason: string; next: string; retry?: RetryResponse; adopt?: string[] }
   | { kind: 'done'; subject: Subject; revision: number; outcome: 'reviewed-local-branch' | 'merged' | 'children-completed' | 'request-resolved' | 'canceled';
       workKey?: string }
   | { kind: 'error'; subject: Subject; revision: number; code: string; message: string; retry?: RetryResponse };
@@ -124,7 +124,7 @@ export type EngineEvent =
   | (EventBinding & { kind: 'start'; ticket: ActionTicket })
   | (EventBinding & { kind: 'stage-result'; outcome: 'complete' | 'ready-for-approval' | 'input-required' | 'failed' | 'skip';
       outputs: FileProof[]; evidence: FileProof[]; sensorInputs?: { indexes: FileProof[] }; question?: Question; failure?: { kind: 'infrastructure' | 'check' | 'business'; reason: string; source: FileProof }; reason?: string })
-  | (EventBinding & { kind: 'decision'; decision: 'approve' | 'change' | 'answer' | 'retry' | 'cancel' | 'local' | 'ado' | 'create' | 'select'; source: FileProof })
+  | (EventBinding & { kind: 'decision'; decision: 'approve' | 'change' | 'answer' | 'retry' | 'cancel' | 'local' | 'ado' | 'create' | 'select'; answer?: string; source: FileProof })
   | (EventBinding & { kind: 'effect-result'; effectId: string; outcome: 'confirmed' | 'uncertain' | 'not-applied'; returnedId: string | number | null; source: FileProof })
   | (EventBinding & { kind: 'observation'; source: FileProof })
   | (EventBinding & { kind: 'repository-bind'; workspacePath: string; source: FileProof })
@@ -137,6 +137,7 @@ export type EngineEvent =
   | (EventBinding & { kind: 'blocker-result'; source: FileProof })
   | (EventBinding & { kind: 'task-effect'; source: FileProof })
   | (EventBinding & { kind: 'plan-revision'; selection: Selection })
+  | (EventBinding & { kind: 'artifact-revision'; artifacts: FileProof[] })
   | (EventBinding & { kind: 'pause'; reason: string; source: FileProof })
   | (EventBinding & { kind: 'resume' })
   | (EventBinding & { kind: 'feedback-reconcile'; receipt: FileProof });
@@ -245,8 +246,8 @@ export function parseEvent(value: unknown): EngineEvent {
     'blocker-result': ['source'],
     'task-effect': ['source'],
     start: ['ticket'], 'stage-result': ['outcome', 'outputs', 'evidence', 'sensorInputs', 'question', 'failure', 'reason'],
-    decision: ['decision', 'source'], 'effect-result': ['effectId', 'outcome', 'returnedId', 'source'],
-    observation: ['source'], 'repository-bind': ['workspacePath', 'source'], 'workspace-binding': ['workspacePath', 'source'], 'plan-revision': ['selection'], pause: ['reason', 'source'], resume: [],
+    decision: ['decision', 'answer', 'source'], 'effect-result': ['effectId', 'outcome', 'returnedId', 'source'],
+    observation: ['source'], 'repository-bind': ['workspacePath', 'source'], 'workspace-binding': ['workspacePath', 'source'], 'plan-revision': ['selection'], 'artifact-revision': ['artifacts'], pause: ['reason', 'source'], resume: [],
     'feedback-reconcile': ['receipt'],
   };
   if (!Object.hasOwn(extra, value.kind)) invalid('unknown engine event kind');
@@ -289,6 +290,7 @@ export function parseEvent(value: unknown): EngineEvent {
     }
   } else if (v.kind === 'decision') {
     if (!['approve', 'change', 'answer', 'retry', 'cancel', 'local', 'ado', 'create', 'select'].includes(v.decision)) invalid('unknown decision');
+    if (v.answer !== undefined) string(v.answer, 'answer');
     parseProof(v.source);
   } else if (v.kind === 'effect-result') {
     if (!['confirmed', 'uncertain', 'not-applied'].includes(v.outcome)) invalid('invalid effect outcome');
@@ -316,6 +318,10 @@ export function parseEvent(value: unknown): EngineEvent {
     parseProof(v.source); if (v.kind === 'pause') string(v.reason, 'pause reason');
     if (v.kind === 'repository-bind') string(v.workspacePath, 'workspace path');
   } else if (v.kind === 'plan-revision') parseSelection(v.selection);
+  else if (v.kind === 'artifact-revision') {
+    proofs(v.artifacts);
+    if (!v.artifacts.length) invalid('adopt at least one changed document');
+  }
   else if (v.kind === 'workspace-binding') { string(v.workspacePath, 'configured workspace path'); parseProof(v.source); }
   else if (v.kind === 'feedback-reconcile') parseProof(v.receipt);
   return v as EngineEvent;

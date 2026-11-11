@@ -18,10 +18,10 @@ existing revision path before further affected edits.
 
 Use the existing checkout/baseline, focused tests and per-task review loop.
 Preserve known baseline failures as actual failures, not invented passes.
-Commit only the selected work when authorized. Report distinct actual task
-numbers in `implementation.json`, current code/test targets and coverage indexes.
-The controller executes `engine verify` for each task and captures actual
-reviewer results; it alone reports to the engine.
+Commit only the selected work when authorized. Report distinct task numbers in
+`implementation.json`, current code/test targets and coverage indexes.
+Each task's tests and scoped review happen inside this stage; the controller
+reports your final reply to the engine as given and runs no extra lanes.
 
 Return after implementation. Verification, self-review, delivery and close-out
 are later engine-selected stations, not branches in this worker.

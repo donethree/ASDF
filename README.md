@@ -442,27 +442,24 @@ Local work with an actual selected ADO delivery PR uses
 `local\<uuid>\session\live-watch.local.json` (schemaVersion 2), not the numeric
 item/watch parser. `localPRWatch.ts` exports prepare/read/bind/enter/finish/
 suspend/stop operations through the existing typed `watch-update` journal
-owner. Records carry genuine workKey/rootWorkKey, ASDF thread, watch generation,
-numeric schedule identity, five-to-sixty-minute cadence/freshness and the actual
-PR repository/ID/source HEAD/branch. Native identity stays in `session\host.json`.
+owner. Records carry workKey/rootWorkKey, ASDF thread, watch generation,
+numeric schedule identity, five-to-sixty-minute cadence and the PR
+repository/ID/source HEAD/branch. Native identity stays in `session\host.json`.
 
 `localPRWatchActions` returns bounded `read-pr`/`list-schedules` actions;
-`reconcileLocalPRSchedules` accepts actual inventory and explicit completeness.
-Incomplete/unavailable inventory returns manual-only without registration or
-cancellation. Complete inventory may request one registration, adopt an exact
-matching schedule or cancel only an older generation of the same work/watch.
-Binding requires the real returned schedule ID. The engine never calls ADO or
+`reconcileLocalPRSchedules` takes the schedule inventory. A partial one can
+still find this watch's timer and cancel its older generations; only a complete
+one can lead to registering a new timer, so an uncertain registration is never
+duplicated. Binding uses the returned schedule ID. The engine never calls ADO or
 a scheduler. The public controller bridge reads only this selected PR and exact
 watch generation. Unsupported scheduling returns manual continuation; no
 daemon or portfolio loop is substituted.
 
-`validateLocalPRResume` requires a current complete version-2
-`local-pr-watch-observation`: exact work/watch/generation/target, observedAt,
-identified complete provider-result source and actual PR repository/ID/source
-HEAD/status. Missing/changed/foreign/stale source or target cannot authorize
-continuation. It returns `validated` with `mergeAuthorized:false`: current
-votes/policies and the existing engine's delivery admission remain mandatory.
-Failed reads never renew freshness. Actionable activity resets to five minutes.
+`validateLocalPRResume` reads the latest `local-pr-watch-observation` for this
+work, watch generation and PR; a read about another PR or an older generation
+is ignored. It returns `validated` with `mergeAuthorized:false`: the PR's own
+votes and policies decide approval. Failed reads never renew the watch.
+Actionable activity resets to five minutes.
 Numeric version-1/2 watches keep their original payload and recorded version.
 
 Short operation guards record their owner. A guard from a provably dead local
@@ -519,141 +516,82 @@ approval, assignment, PR and child rules still determine recognized progress.
 Use `design-effect -Operation -File`, `work-relations -Role -File` and
 `task-effect -File` to report actual typed publication/question/adoption/closure,
 provider roles or local WorkRef relations, and task results. Each accepts
-`-Id` or `-Work`; a local link never becomes a numeric ADO child. Publications
-need their actual complete artifact manifest and returned comment/attachment or
-captured local host result. `design-request` preserves its target-file syntax
-and reads the matching `hld.v<N>.publication.json` receipt; preflight is not a
-successful publication.
+`-Id` or `-Work`; a local link never becomes a numeric ADO child. A
+publication is recorded as reported, with its returned comment/attachment or
+local host result; an uncertain publication is read back, never posted twice.
+`design-request` preserves its target-file syntax and reads the matching
+`hld.v<N>.publication.json` record; preflight is not a successful publication.
 
-Feedback reads are pure. A valid receipt without its pending marker still blocks
-approval and makes `engine next` request reconciliation. `engine recover` or
-observe repairs it without duplicate comments, invented approval or task replay.
-`design-feedback-consume -FeedbackId -Summary -File` requires the original receipt,
-actual revised outputs and matching completed host capture, then records real
-consumption. `local-feedback-receive` and `local-feedback-recorded` use `-Work
+Feedback reads are pure. Recorded feedback without its pending marker makes
+`engine next` request reconciliation; `engine recover` or observe repairs it
+without duplicate comments, invented approval or task replay.
+`design-feedback-consume -FeedbackId -Summary -File` records that the feedback
+was addressed by the revised outputs. `local-feedback-receive` and `local-feedback-recorded` use `-Work
 -File` with local-keyed records instead of numeric ADO comments. Existing numeric
 watch generations and five-to-sixty-minute backoff are retained.
 
 Old and nested numeric record versions stay 1 or 2 as originally stored; only
-new engine sidecars use 2. Compiler eligibility remains runtime evidence, never
-authorization. Shipped controller/stage skills use exact start/selected-worker/
-report contracts instead of independently routing or patching lifecycle fields.
+new engine sidecars use 2. Compiler eligibility is guidance, never
+authorization. Shipped controller/stage skills use start/selected-worker/report
+contracts instead of independently routing or patching lifecycle fields.
 
 ### Bounded controller captures
 
 The user-message and tool-result hooks are observers, not approval gates.
-They retain original host payloads, including extra metadata such as
-`traceparent` and `toolCallId`. Capture errors are nonblocking warnings in
-`asdf-hooks.log` under the temporary directory (`ASDF_HOOK_LOG` overrides it);
-they do not reject input, replace a tool result, or request a repeated answer.
-The engine still validates source, question, target and actual execution proof.
+They keep host payloads as they arrive, extra metadata included. Capture errors
+are nonblocking warnings in `asdf-hooks.log` under the temporary directory
+(`ASDF_HOOK_LOG` overrides it); they never reject input, replace a tool result
+or ask for an answer again.
 
-For a prepared question, the existing pre-tool hook records an `ask_user`
-call's identity and question boundary without denying the form. Its result is
-retained as `host-user-form`, not a fabricated chat prompt. `controller
-user-captures` exposes that original proof and form action; `controller respond`
-accepts a genuine accepted response for the matching question. Dismissal,
-decline, unknown outcomes and stale forms never supply an approval.
+A form opened with `ask_user` is kept as `host-user-form`. `controller respond`
+`{subject,questionId,decision,answer?,capture?}` records the person's answer
+as given, with the capture beside it when there is one. A dismissed or declined
+form is not an answer; the question stays open.
 
 `controller run -Adapter <absolute-module>` executes one selected action through
-that actual adapter. Native conversational execution instead uses
-`controller prepare -File <input>` with the host's actual `native` capabilities:
-`agents`, `skills`, an `instructionExecutor` for instruction-file bindings and
-`terminal: "synchronous"`. Named agents require their exact capability; a generic
-instruction executor is not their replacement. Implementation also preflights
-its separate task reviewer. Missing executors or blocking checks fail before
-start.
+that adapter. Native conversational execution instead uses
+`controller prepare -File <input>` with the session's `native` capabilities:
+`agents`, `skills` and an `instructionExecutor`. A stage whose named agent the
+session lacks runs on the instruction executor with the agent file as context;
+skills the session lacks are left out. Nothing fails before start for a
+missing executor or check.
 
-The prepared task carries both `ASDF_RESULT_CAPTURE` and `ASDF_INVOCATION`
-markers. Its return must match `responseContract`: StageReturn for domain work,
-or `{verdict,findings,report}` for a review-only stage. Original reviewer text
-becomes the report and observer-owned receipt without a redundant reviewer.
-`controller review-prepare` selects task reviews with their own instructions,
-runner, scope and actual range. Retained v2 invocations without the optional
-contract still require genuine independent review evidence. Object and valid
-JSON-string task arguments are supported; background acknowledgements do not
-occupy terminal lanes.
+The prepared task carries `ASDF_RESULT_CAPTURE` and `ASDF_INVOCATION` markers.
+The postToolUse hook keeps the task's reply, from whichever agent and session
+ran it; `controller reconcile` consumes it. When the host moves the task to the
+background, the hook notes its agent ID and records the final reply from the
+`read_agent` call that returns it. When no hook captured the reply,
+`controller report` `{subject,actionId?,result}` hands it in directly. The
+final JSON may sit in prose or a code fence, unknown fields are ignored, and
+outputs/evidence may be plain paths. A reply with no usable JSON is kept and
+reported as a failed attempt (`terminal-return-failure`) the person can retry.
+Background start acknowledgements are kept separately, never as final results.
+Reviews are stages of their own; `controller review-prepare` is a no-op.
 
-Adapter worker/review promises return final `HostReturn` results; an adapter
-that returns only a start must explicitly use `completion: "started"`.
-For a selected synchronous native task, the hook retains the original
-postToolUse payload and final text before interpreting its schema. Malformed
-prose, fenced JSON or missing fields remain unchanged in their capture.
-`controller reconcile` reports a sourced `terminal-return-failure`, not a
-passing stage/review/check or a false not-applied effect. Partial files,
-existing artifacts and actual check runs remain intact. Native task start
-envelopes are retained separately, never as final results.
-Retained v2 awaited adapter captures remain usable without the new optional
-metadata/sidecars; old native captures with unestablished final mode stay
-unresolved rather than being guessed terminal.
+Use `controller select-session` to associate the selected subject with a
+user-prompt observation, or with the `ASDF_NATIVE_SESSION_START` payload and
+the person's whole entry. Request-to-work handoff carries the association
+through. Prompt hooks no-op before setup and for unselected conversations.
 
-Use `controller select-session` to associate the explicitly selected subject
-with an actual user-prompt observation, or with the original
-`ASDF_NATIVE_SESSION_START` payload and the person's whole entry. SessionStart
-supplies that payload as non-durable host context; it is not an invented native
-message or a later answer. Confirmed request-to-work handoff carries the
-association through its actual owner records, without another tracking choice.
-Prompt hooks no-op before setup and for unselected conversations. Durable
-capture/query paths are scoped to selected work, not an archive or scan of every
-conversation.
-
-The engine records a question/target boundary in the selected conversation.
-`controller respond` accepts a genuine response observed after that boundary,
-not an initial, old or unrelated prompt paired with a new timestamp. Exact
-committed decisions replay, legacy held approvals remain valid, and explicit
-selection/handoff remains possible without a routine re-approval. Genuine
-provider approvals and PR votes retain their own source rules.
-
-A failed attempt has its own owner-recorded response boundary and exact
-`retry` target in the error/blocked directive. After addressing the failure,
-an explicit retry uses `controller respond` with that target and a genuine
-newly observed response in the selected conversation. It is not an extra
-technical/design approval. Old, foreign or earlier-attempt messages cannot
-authorize it; explicit conversation handoff and legacy retry sources retain
-their applicable paths.
-
-`controller reconcile` reuses actual captured results. Its `not-invoked` result
-names `controller recover-not-invoked` and the exact action; only original proof
-that the controller did not invoke it admits a new attempt. Invoked exceptions,
-timeouts and unsupported native completion modes remain uncertain. They never
-become false not-applied evidence or permission for another dispatch. Normal
-host permissions and all retained histories remain intact.
+`controller reconcile` reuses captured results. Its `not-invoked` result names
+`controller recover-not-invoked` and the action. A running stage with no
+captured reply returns `wait` with `controller report` as its recovery. An
+invoked provider write whose result is unknown is read back, never created a
+second time.
 
 After explicit conversation selection, an invoked native mutation keeps its
-original call, target, tool binding and result. `controller tool-state` and
-`tool-submit` can recover that exact earlier effect capture without relabeling
-it into the new session. `run` cannot prepare another create for that effect;
-use its returned pending-call instructions or `controller reconcile` for a
-readonly lookup of the actual returned ID. Unrelated earlier captures remain
-unavailable, and handoff does not ask for approval again.
-
-Native scheduling also follows explicit conversation selection. Earlier
-session-local IDs/calls remain history; the current session does not need to
-inventory or cancel inaccessible older-session timers. Existing watch generation
-and cadence owners retire those bindings. Manual checks/stop work without
-native scheduling or a selected conversation. Known scheduler/provider schema
-errors are checked before watch preparation or retirement.
+call, target, tool binding and result. `controller tool-state` and
+`tool-submit` recover that earlier effect; `run` cannot prepare another create
+for it. Use the returned pending-call instructions or `controller reconcile`
+to read the returned ID.
 
 `controller schedule` supports `prepare`, `inventory`, `reconcile`, `register`,
 `bind`, `observations`, `check`, `suspend` and `stop`. `observations` reads the
-selected watch's original durable timer-hook payloads; pass its proof in
-`check`'s `timer`. Command userPromptSubmitted stdout is dropped, not injected
-context. There is no documented guarantee that every scheduler injection fires
-that hook. Without an actual source, check manually (omit `timer`), never invent
-host timestamps/IDs or successful refresh. Stable-cadence distinct captured
-fires read fresh provider data; same-source replay and retired generations
-cannot advance/rearm twice or grant merge authority.
-
-Scheduler `tool-submit` accepts source-bound `{value:{result}}` projections
-without provider scope. Explicit original completeness/session-scope and exact
-IDs/prompts are required; discovery metadata, diagnostics, failed/ambiguous/
-truncated results cannot supply them. Corrected original-source submissions
-remain possible. Supported JSON/MCP source contracts and aliases are documented
-in [the native transport reference](skills/controller/native-tools.md); unknown
-host output shapes remain unresolved/manual. Complete inventory precedes
-registration/replacement, and no match after uncertain registration never
-permits a duplicate. Only actual inventoried own retired-generation IDs are
-cancelled. No adapter module, daemon or additional approval gate is required.
+selected watch's timer-hook payloads; pass one in `check`'s `timer`. Without a
+timer source, check manually (omit `timer`). A retired watch generation never
+acts, a timer is never a human answer, and an uncertain registration never
+leads to a duplicate. Supported JSON/MCP result shapes are documented in
+[the native transport reference](skills/controller/native-tools.md).
 
 ### Local work foundation
 
@@ -912,16 +850,14 @@ Use that subject, graph, stage, action and attempt for the response:
 ```
 
 Other report outcomes are `input-required` (a recorded question), `failed`
-(a sourced infrastructure/check/business failure), `ready-for-approval`
-(only an applicable gate), or an evidence-backed applicability `skip`.
+(an infrastructure/check/business failure), `ready-for-approval`
+(only an applicable gate), or `skip` with a reason (any stage but a gate).
 `effect-result` instead carries `effectId`, outcome confirmed/uncertain/not-applied,
 the actual `returnedId` or null, and a source file proof.
-`terminal-return-failure` carries `lane` (worker or the exact selected review
-lane) and the original controller-return `source`. Shared admission verifies
-the invocation, final delivery mode and malformed declared contract; a valid
-return, nonterminal acknowledgement or callback throw cannot use this event.
-`decide` accepts a `decision` event with approve/change/answer/retry/cancel/local/ado
-and its source proof. `observe` accepts an `observation` with its source proof.
+`terminal-return-failure` carries `lane` and the kept controller-return
+`source`; the attempt fails with the reason the reply could not be used.
+`decide` accepts a `decision` event with approve/change/answer/retry/cancel/local/ado,
+an optional `answer` text and its source file. `observe` accepts an `observation` with its source proof.
 Pause input is `{schemaVersion:2,eventId,expectedRevision,reason,source}`.
 Compile input is `{eventId,work|request,expectedRevision?,selection?}`:
 without expectedRevision it materializes only a derived work cache; omitting
@@ -933,96 +869,68 @@ Plan revisions preserve unchanged content approvals and invalidate affected
 dependent results, not all completed work. Concurrency reissuance is not a
 new design target.
 
-### Sources and mandatory evidence
+### What the engine takes at face value
 
-A proof is `{path,sha256}`. Output/source paths must physically remain inside
-that subject's artifact root, including through links. Fact evidence files
-are version-2 `fact` records binding workKey, fact name, value and the original
-captured user message. A user source is
-`{kind:"host-message",sessionId,messageId,role:"user",text,observedAt}`;
-the engine does not interpret approval keywords in that message.
+The engine steers: it keeps the stage graph, says what is next, stops at the
+person's gates and records what happened. It does not re-prove what it is
+told.
 
-Human decision records are
-`{schemaVersion:2,kind:"human-decision",subject,questionId,targetHash,decision,
-answer,source}`. Their original question/content target is mandatory.
-Human pause records use `kind:"human-request"` and `request:"pause"`.
-Receipts describe captured observations, not cryptographic proof of identity.
-Controllers must supply actual host/provider sources, never invent them.
+- **Stage results** are taken as reported. The declared outputs that exist are
+  recorded; a missing input or an unknown applicability does not stop a stage.
+  Any stage except a gate can be skipped with a reason.
+- **Decisions** are taken as given. A decision record is
+  `{schemaVersion:2,kind:"human-decision",subject,questionId,targetHash,decision,
+  answer,source}`; the engine does not interpret approval words in the
+  message. A dismissed or cancelled form is not a decision.
+- **Proofs** are `{path,sha256}` records of what was cited. Files are read as
+  they are now; a recorded hash is history, not something re-checked before the
+  engine moves. The person's own edits to approved documents still reopen the
+  approvals that covered them (`adopt`).
+- **Sensors** are advisory. Their results appear as notes on the next step and
+  never block it.
+- **Tests and reviews** are the work of their stages. The engine does not
+  require test or review receipts, and PR review, merge and close-out do not
+  demand a fresh verification run. The PR's own builds, policies and votes
+  gate it in Azure DevOps.
 
-Review records bind subject, stageId, attemptId, actionId, scope task/self/design,
-exact inputs/outputs, current head and ancestor base, verdict pass, empty
-unresolved findings, a hashed report, and a captured completed host-run source
-with reviewer role/runId/time **and a hashed original captured host result**.
-That version-2 `host-observation` binds the same subject/stage/attempt/action,
-runId, role, status, time, scope, inputs/outputs, head/base and optional taskNumber.
-Its `finalMessage:{id,text}` is the original structured reviewer return
-`{verdict,findings,report}`; report text must match the actual hashed report file.
-A plausible receipt header without this original result is not admitted.
-Task reviews also name their taskNumber.
-Implementation needs distinct task numbers and a test/review receipt for every
-task; full routes additionally match the actual plan's Task N sections.
-Verification uses actual repository commands, not a worker `testsPassed` flag.
-The library's `executeTestEvidence(work,ticket,scope,taskNumber,base)` runs
-bounded real commands, without fictitious completed implementation tasks.
-An explicit `.asdf-verification.json` takes precedence over package.json and
-supports non-Node repositories; the repository's own file wins over one kept in
-the work's ASDF folder. Otherwise every applicable
-build/test/lint/typecheck package script runs for final scope. No tools are
-installed and no user environment or tool configuration is rewritten.
+What the engine still refuses, because getting these wrong cannot be undone or
+puts work in the wrong place:
 
-PR review, merge and close-out require the verification and self-review stages
-only when those stages are in the work's plan. Work adopted with an open PR
-carries only its remaining stages; what ran before adoption is not demanded
-again, and the PR's own builds, policies and votes gate it. A commit made after
-verification or adoption (a PR repair) needs a fresh final run of the current
-HEAD before merge: the controller runs the repository checks itself when merge,
-delivery or close-out starts, never a redesign or another self-review. PR votes
-observed on a repaired head approve that head; changed reviewed artifacts still
-need their own revision.
+- A write that already happened is never repeated: a confirmed create, merge or
+  work-item effect is final, and an uncertain one is read back, not retried.
+- A result about another target is refused: an intake result whose returned ID
+  differs, a merge result for another PR, an observation of another work item.
+- PR delivery and merge report their effect results, not a plain `complete`.
+- A worker cannot complete or skip a gate; only the person decides there.
+- Events carry the revision and attempt they were made for. A stale stage
+  result for the attempt that is still running is rebound; anything else is
+  replayed from the journal or refused as out of date.
+- Writes stay inside the work's context folder and reserved worktree, and a
+  recorded checkout keeps its repository.
 
 A `change` answer at PR review, or PR feedback observed while the PR waits (a
 human thread whose last comment is not ASDF's, a failed build or a merge
 conflict), sends the PR to the PR review stage's repair worker
 (`receiving-code-review`), never back to delivery. Work recorded as
 `pr-feedback` before the engine existed starts with that repair. When the
-worker reports, the gate waits again for the PR's own votes on the new head.
-
-`test-execution` records include the actual runId, bindings, scope, current
-head/base/root/branch, taskNumber, source-bound policy and individual command/
-exit/log proofs. A baseline, diff package, structural delivery JSON or ledger
-summary is not a review receipt. `check` records are the strict sensor seam:
-exact definition hash, bindings, inputs/outputs, head/base, pass outcome,
-findings, covered criteria/evidence and the actual captured executor.
-Actual deterministic evaluators produce the check capture, including structured
-acceptance traceability. A reviewer assertion is not sensor execution.
-Missing blocking-check proof fails explicitly; advisory sensors are not passes.
+worker reports, the gate waits again for the PR's own votes.
 
 Provider observations use
 `{schemaVersion:2,kind:"provider-observation",subject,provider:"ado",target,
-revision,observedAt,complete,signals}`. Assignment and governing state must be
-actually observed before ADO execution. Incomplete reads yield infrastructure
-errors, never approval or business completion. Existing legacy signal meaning
-and source ordering remain in their shared helper.
-The governing `signals.workItem.id` must match the explicitly selected work.
+revision,observedAt,complete,signals}`. An incomplete or older read changes
+nothing. A PR the provider reports ready to merge is the PR gate's approval, a
+completed PR is the merge, and an ADO work item in the configured approved
+state approves a design waiting for approval.
 
-An ADO Feature container uses an engine-owned parent-route wrapper over the
-compiler's selected profile: intake/breakdown/actual child wait/close-out, never
-parent implementation or retrofitted HLD gates. Complete child observations
-carry unique IDs, this actual parentId, and state categories; terminal outcome
-is children-completed, not a fictitious parent PR merge.
-Unstarted local records may use their already explicit stored profile; historical
-in-progress work uses its remaining compatibility route and original progress.
+An ADO Feature container uses an engine-owned parent route over the selected
+profile: intake, breakdown, the child wait and close-out, never parent
+implementation or retrofitted design gates. Its outcome is children-completed,
+not a parent PR merge. Unstarted local records may use their stored profile;
+work already in progress keeps its remaining route and its progress.
 
-PR effects bind repository and source HEAD before creation/merge.
-`effect-observation` records bind the exact effect/operation/outcome/returnedId,
-source identity/time/completeness, and actual result
-`{provider:"ado",repository,id,sourceHead,status,mergeCommit}`.
-Creation confirms an active real PR; merge confirmation requires completed
-status and the provider's actual merge commit. `pr-approval` sources bind
-subject/question/target, repository/prId/head, actual reviewers/votes,
-policies, build, threads and a complete identified provider snapshot. Chat
-cannot supply PR votes. Local delivery retains a verified, reviewed branch
-and records done, never fictitious merged status.
+PR effects carry the repository and source branch. Creation confirms an active
+PR; merge confirmation requires completed status. Chat cannot supply PR votes.
+Local delivery keeps a reviewed branch and records done, never a merged status.
 
 ### Persistence and recovery
 
@@ -1060,13 +968,37 @@ canonical records are never deleted to make replacement succeed.
 
 This is process-interruption recovery for cooperating writers, not power-loss
 durability or filesystem-based exactly-once external delivery. Missing result
-identity means reconcile the exact provider target before retrying. Existing
-legacy public setters are not yet adapted; a protected projection change outside
-the journal is an explicit authority conflict, not another engine state owner.
+identity means reconcile the exact provider target before retrying.
+
+### Work that was already in progress
+
+Items started before the engine existed carry on from where they are:
+
+- ASDF's own instructions (built-in skills, agents and checks) follow the
+  installed ASDF, so upgrading ASDF never makes an item's plan stale. A team's
+  own instructions (harness, work or external) stay pinned to the version the
+  plan selected.
+- A pre-engine item's lifecycle label can change (for example `tracked` to
+  `new`) without rebuilding its plan. Only a change in its remaining stages is
+  a new plan, so a worker that is already running can still report.
+- `engine resume -Work <key>` lifts a blocker as well as a pause. A failed
+  attempt behind the blocker still needs its own retry decision.
+- Documents ASDF recorded, and documents an approval or an open question
+  covers, are the person's to edit. `engine next` reports such edits as
+  `blocked` with an `adopt` list; `engine adopt -Work <key>` keeps the edited
+  documents as they are, reopens the approvals that covered them and redoes
+  only the stages after them. A confirmed provider action (a created PR or
+  work item) is never repeated. A changed external input still needs
+  `engine compile`, and a deleted document must be restored first.
+  `controller prepare` adopts edits on its own.
+- Outside edits to bookkeeping (`stats`) and display (`slug`) fields are
+  allowed. An outside change to a field that decides what the engine does or
+  what the person approved is an authority conflict whose message names the
+  changed fields: undo that edit, or make the change through ASDF.
 
 ## Deterministic sensors and scoped rules
 
-### Actual configured verification
+### Configured verification
 
 Put the repository's existing commands in `.asdf-verification.json` when it
 does not use npm, or when its verification policy differs from package scripts.
@@ -1099,7 +1031,7 @@ of the repository; a repository file wins when both exist:
 
 This is configuration for tools already supplied by the repository/user,
 not an installation request. IDs are distinct `test`, `build`, `lint`,
-`typecheck`; `test` cannot be not-applicable. A command chooses literal
+`typecheck`; any of them may be marked not-applicable with a reason. A command chooses literal
 `executable`/`args` or a `shell` string, never both. Explicit `timeoutMs` must
 be an integer from 1 to 2147483647 ms, the supervisor's actual Node timer range.
 The outer synchronous deadline is that exact budget plus 15000 ms of cleanup
@@ -1118,7 +1050,7 @@ and matching baseline/current logs remain failures, never relabeled passes.
 Malformed output, missing executable, timeout and bounded-output overflow are
 `could-not-run`. The supervisor terminates only its own command tree.
 
-Run the actual command boundary after obtaining the stage ticket:
+Run the configured checks for a stage ticket with:
 
 ```text
 node "<plugin root>\asdf.js" engine verify -File "<verification.json>"
@@ -1132,37 +1064,22 @@ the configured test; final scope accounts for every configured check.
 Every attempted command has a real command/exit/outcome log. Invalid policy
 has a `verification-unavailable` diagnostic with `COMMAND=NOT_RUN`.
 
-`check-execution` is an internal event available only to the real executor's
-in-process admission capability. Its exact proof is journaled in `checkRuns`.
-A worker cannot manufacture a run by copying log fields or writing a plausible
-capture. Later admission checks the original capture, commands, policy,
-source hashes/path bindings, actual HEAD and checkout. Slow commands run
-outside guards; exact sources/HEAD are checked again inside commit.
-Fallback to package scripts records that the explicit policy file is absent,
-so a newly introduced policy cannot bypass the commit-time recheck.
-A newer actual run supersedes an older result for the same attempt/task/scope,
-even when the repository files and HEAD are unchanged. Absolute tool paths
-are fingerprinted canonically while preserving their configured path binding.
-Bare PATH tools, transitive dependencies and external environment state are not
-comprehensively fingerprinted; use explicit tools/inputs when that matters.
-An unchanged action report may rebind a revision advanced only by that action's
-own check recordings; other intervening authority still requires refresh.
-Previously admitted historical version-2 command receipts remain historical
-evidence under their existing committed journal, never a way to submit a new
-source-free pass.
+`engine verify` records its run as a `check-execution` in `checkRuns`, where the
+verification and review stages can read it. The run is a record, not a gate:
+no stage waits for one, and PR review, merge and close-out do not require one.
+A newer run for the same attempt/task/scope supersedes an older one. Slow
+commands run outside guards. Earlier version-2 command records stay readable
+history.
 
 ### Artifact and source indexes
 
 `scripts/lib/sensors.ts` exports
 `evaluateSensors(context,stage,inputs): SensorResult[]`. The context contains
-the real `WorkContext`, snapshot, ticket, base and owning evidence callbacks;
-inputs contain output/index proofs and actual test proofs.
-The engine invokes these evaluators at stage handoff, saves actual `check`
-captures, and exposes normalized results in the report response and the next
-worker's `advisories`. Review/delivery consumers receive the same evidence.
-Document checks remain advisory unless an explicit binding makes them blocking;
-warnings add no routine human approval gate. Required nonempty outputs and
-existing test/review/approval floors remain mandatory.
+the `WorkContext`, snapshot, ticket, base and evidence callbacks; inputs
+contain output/index proofs and test proofs.
+The engine runs these evaluators at stage handoff, saves their `check`
+captures, and shows the results as advisories on the next step and to review
+and delivery. Sensors never block a stage and add no approval gate.
 
 Supply owned output indexes in `stage-result.sensorInputs:{indexes:[proof]}`:
 

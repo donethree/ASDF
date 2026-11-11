@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { canonical, hashContent } from './harness.ts';
 import { fail } from './util.ts';
 import type { WorkContext } from './work.ts';
@@ -64,6 +64,12 @@ export function gateRecord(stage: CompiledStage, output: { id: string; type: str
 export function gateCheck(stage: CompiledStage, check: { id: string }): boolean {
   return stage.approval === 'pr' && check.id === 'pr-policy';
 }
+// Built-in ASDF content follows the installed ASDF (bindingHash), so its
+// recorded hash is not part of a stage's identity.
+function installedBindings(b: CompiledStage['bindings']) {
+  const pin = <T extends { provenance: { kind: string; hash: string } }>(x: T) => x.provenance.kind === 'builtin' ? { ...x, provenance: { ...x.provenance, hash: 'installed' } } : x;
+  return { agent: pin(b.agent), skills: b.skills.map(pin), instructions: b.instructions.map(pin), sensors: b.sensors.map(pin) };
+}
 export function targetFor(stage: CompiledStage, snapshot: WorkflowSnapshot, context: WorkContext | null) {
   const activeIds = new Set(stagesOf(snapshot.plan).flatMap(s => s.produces.map(o => o.id)));
   if (snapshot.plan.mode === 'profile') for (const input of snapshot.plan.compiled.externalInputs) activeIds.add(input.id);
@@ -94,7 +100,7 @@ function requestNext(snapshot: WorkflowSnapshot): Directive {
   if (p.resolvedWork) return { kind: 'done', subject, revision, outcome: 'request-resolved', workKey: p.resolvedWork };
   if (p.intake && !p.intake.authorized) {
     const stageId = 'intake-confirmation', a = snapshot.stages[stageId];
-    if (a?.state === 'awaiting-approval') return { kind: 'wait', subject, revision, stageId, reason: 'Choose the exact preview or cancel.', question: a.question };
+    if (a?.state === 'awaiting-approval') return { kind: 'wait', subject, revision, stageId, reason: 'Choose the previewed work item or cancel.', question: a.question };
     const preview = p.intake.preview;
     const target = { hash: hashContent(canonical({ subject, preview, source: p.intake.source })), artifacts: [p.intake.source] };
     const ticket = ticketFor(snapshot, stageId, 'ask', [], target);
@@ -109,7 +115,7 @@ function requestNext(snapshot: WorkflowSnapshot): Directive {
     : p.tracking === 'local' && p.selection.options.delivery === 'pr' && !p.workspacePath ? 'repository-choice' : 'create-work';
   const a = snapshot.stages[stageId];
   if (a && ['running', 'awaiting-input', 'awaiting-approval'].includes(a.state)) {
-    return { kind: 'wait', subject, revision, stageId, reason: 'The exact started intake action is pending.', question: a.question };
+    return { kind: 'wait', subject, revision, stageId, reason: 'Intake is still running.', question: a.question };
   }
   if (stageId !== 'create-work') {
     const target = { hash: hashContent(canonical(p)), artifacts: [] };
@@ -150,29 +156,37 @@ function requestNext(snapshot: WorkflowSnapshot): Directive {
 }
 export function nextFromSnapshot(context: WorkContext | null, snapshot: WorkflowSnapshot): Directive {
   const subject = snapshot.subject, revision = snapshot.revision;
-  if (snapshot.pendingRecovery) return { kind: 'reconcile', subject, revision, reason: 'An interrupted local transition needs exact recovery.',
+  if (snapshot.pendingRecovery) return { kind: 'reconcile', subject, revision, reason: 'An interrupted update needs to be finished; run engine recover.',
     operation: 'recover', id: snapshot.pendingRecovery, arguments: subject.kind === 'work' ? ['-Work', subject.key] : ['-Request', subject.id] };
   if (snapshot.pendingFeedback) return { kind: 'reconcile', subject, revision, reason: 'Recorded feedback has no corresponding state marker.',
     operation: 'recover', id: snapshot.pendingFeedback.feedbackId, arguments: subject.kind === 'work' ? ['-Work', subject.key] : ['-Request', subject.id] };
   const retry = retryResponse(snapshot);
   if (snapshot.error) return { kind: 'error', subject, revision, ...snapshot.error, ...(retry ? { retry } : {}) };
-  if (snapshot.observedChanges.length) return { kind: 'blocked', subject, revision, reason: 'Recorded inputs changed; adopt the exact content revision.',
-    next: 'engine compile -File <explicit-plan-revision.json>' };
+  if (snapshot.observedChanges.length) {
+    // The plan pins an external input; a new version of one is a new plan.
+    const external = snapshot.plan.mode === 'profile' ? snapshot.plan.compiled.externalInputs.map(i => i.path) : [];
+    if (snapshot.observedChanges.some(p => external.includes(p))) return { kind: 'blocked', subject, revision,
+      reason: 'A selected external input changed; select its new version.', next: 'engine compile -File <explicit-plan-revision.json>' };
+    return { kind: 'blocked', subject, revision,
+      reason: `Edited since ASDF recorded them: ${snapshot.observedChanges.map(p => basename(p)).join(', ')}. Adopting them reopens the approvals that covered them and redoes only the stages after them.`,
+      next: 'engine adopt', adopt: snapshot.observedChanges };
+  }
   if (snapshot.state === 'paused') return { kind: 'paused', subject, revision, reason: snapshot.pauseReason ?? 'Work is paused.' };
-  if (snapshot.state === 'blocked') return { kind: 'blocked', subject, revision, reason: snapshot.blocker ?? 'A required remedy is unresolved.', next: 'Report the verified remedy or decide retry for the current failed attempt.', ...(retry ? { retry } : {}) };
+  if (snapshot.state === 'blocked') return { kind: 'blocked', subject, revision, reason: snapshot.blocker ?? 'A required remedy is unresolved.',
+    next: retry ? 'Report the verified remedy or decide retry for the current failed attempt.' : 'Resume when the blocker is resolved: engine resume.', ...(retry ? { retry } : {}) };
   const uncertain = Object.values(snapshot.effects).find(e => e.status === 'prepared' || e.status === 'uncertain');
-  if (uncertain) return { kind: 'reconcile', subject, revision, reason: 'The external effect may have happened; read its exact target before retrying.',
+  if (uncertain) return { kind: 'reconcile', subject, revision, reason: 'An Azure DevOps or git change may already have happened; read it back before trying again.',
     operation: 'observe-effect', id: uncertain.effectId, arguments: ['-File', '<source-bound-effect-result.json>'] };
   if (snapshot.plan.mode === 'request') return requestNext(snapshot);
   if (snapshot.state === 'completed') return { kind: 'done', subject, revision,
     outcome: snapshot.plan.executionMode === 'container' ? 'children-completed' : context?.delivery.mode === 'local' ? 'reviewed-local-branch' : 'merged' };
   if (snapshot.plan.executionMode === 'container' && (snapshot.stages.breakdown?.state === 'completed' || !snapshot.stages.breakdown)
     && !snapshot.children?.completed) return { kind: 'wait', subject, revision, stageId: 'close-out',
-      reason: 'Await complete, current observations of this container’s actual child deliveries.', question: null };
+      reason: 'Waiting for the child items to be delivered.', question: null };
   if (snapshot.plan.mode === 'legacy' && context?.lifecycle.stage === 'merged' && snapshot.pr?.status !== 'completed') {
     return { kind: 'reconcile', subject, revision, operation: 'observe-merged-pr',
       id: context.delivery.mode === 'pr' ? String(context.delivery.prId) : context.key,
-      arguments: ['-File', '<actual-completed-pr-observation.json>'], reason: 'Confirm the actual recorded PR completion before its assignment-checked close-out.' };
+      arguments: ['-File', '<actual-completed-pr-observation.json>'], reason: 'Confirm the PR is completed, then close out.' };
   }
   for (const stage of stagesOf(snapshot.plan)) {
     const a = snapshot.stages[stage.id];
@@ -180,23 +194,20 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
     if (['completed', 'skipped'].includes(a.state)) continue;
     if (stage.id === 'hld-synthesis' && snapshot.localDesignDriver?.mode === 'shared') return {
       kind: 'wait', subject, revision, stageId: stage.id, question: null,
-      reason: 'Await this human-managed design; record its actual prepared publication or the captured choice to continue it here.',
+      reason: 'The design is being handled by a person; record its publication, or choose to continue it here.',
     };
-    if (stage.decision.value === 'unknown') return { kind: 'blocked', subject, revision,
-      reason: `Applicability of ${stage.id} requires evidence for ${stage.decision.missingFacts.join(', ')}.`,
-      next: 'engine compile -File <fact-and-plan-revision.json>' };
+    // A stage whose applicability is unknown runs; its worker reports skip,
+    // with the reason, when it does not apply.
     if (stage.dependsOn.some(id => !['completed', 'skipped'].includes(snapshot.stages[id]?.state))) {
       return { kind: 'blocked', subject, revision, reason: `Dependencies for ${stage.id} are unsettled.`, next: 'Resolve the named upstream stage.' };
     }
     if (a.state === 'failed') return { kind: 'blocked', subject, revision, reason: `The current ${stage.id} attempt failed.`, next: 'decide retry with a source-bound remedy.', ...(retry ? { retry } : {}) };
-    if (a.state === 'running') return { kind: 'wait', subject, revision, stageId: stage.id, reason: 'The exact started stage is still running.', question: null };
+    if (a.state === 'running') return { kind: 'wait', subject, revision, stageId: stage.id, reason: 'This stage is still running.', question: null };
     if (['awaiting-input', 'awaiting-approval'].includes(a.state) && a.question) {
-      return { kind: 'wait', subject, revision, stageId: stage.id, reason: 'A genuine answer to the recorded question is pending.', question: a.question };
+      return { kind: 'wait', subject, revision, stageId: stage.id, reason: 'Waiting for your answer to the open question.', question: a.question };
     }
+    // Inputs are the declared documents that exist; the worker works with what it has.
     const inputs = stage.consumes.map(x => snapshot.artifacts[x.id]).filter(Boolean);
-    const missing = stage.consumes.filter(x => x.requirement !== 'optional' && !snapshot.artifacts[x.id]);
-    if (missing.length) return { kind: 'error', subject, revision, code: 'ASDF_ENGINE_INPUT_REQUIRED',
-      message: `${stage.id} needs current artifacts: ${missing.map(x => x.id).join(', ')}` };
     // A requested PR change or observed PR feedback sends the PR to this gate's
     // own repair worker; the PR's own votes approve it again afterwards.
     const repair = stage.approval === 'pr' && a.state === 'revising';
@@ -219,8 +230,8 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
       context, answers: a.answers, completedTasks: snapshot.plan.mode === 'legacy' ? snapshot.plan.completedTasks : [],
       ...(snapshot.rules ? { rules: rulesForStage(snapshot.rules, stage.id) } : {}),
       advisories: Object.entries(snapshot.stages).flatMap(([stageId, attempt]) => (attempt.checkResults ?? []).flatMap((r, index) =>
-        ['fail', 'could-not-run'].includes(r.outcome) && stagesOf(snapshot.plan).find(s => s.id === stageId)?.sensors.some(s => s.id === r.checkId && s.mode === 'advisory')
-          ? [{ stageId, checkId: r.checkId, outcome: r.outcome, reason: r.reason, findings: r.findings, proof: attempt.checks![index] }] : [])),
+        ['fail', 'could-not-run'].includes(r.outcome) && attempt.checks?.[index]
+          ? [{ stageId, checkId: r.checkId, outcome: r.outcome, reason: r.reason, findings: r.findings, proof: attempt.checks[index] }] : [])),
       policy: snapshot.plan.mode === 'profile' ? snapshot.plan.compiled.policy : null,
       outputs: stage.produces.filter(o => !gateRecord(stage, o)).map(o => ({ ...o, relativePath: o.path, path: join(context!.artifactRoot, o.path) })),
       operation: ticket.effect?.operation ?? 'execute-stage', response: { operation: 'report', arguments: ['-File', '<outcome.json>'], kinds: ticket.effect ? ['effect-result'] : ['stage-result'] } };
@@ -360,23 +371,51 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     if (!['active', 'waiting', 'blocked'].includes(snapshot.state)) fail('ASDF_ENGINE_TRANSITION', 'this workflow cannot be paused again');
     snapshot.resumeState = snapshot.state === 'waiting' ? 'waiting' : 'active'; snapshot.state = 'paused'; snapshot.pauseReason = event.reason;
   } else if (event.kind === 'resume') {
-    if (snapshot.state !== 'paused') fail('ASDF_ENGINE_TRANSITION', 'only paused work can resume');
+    // The person's request resumes paused work and lifts a blocker; a failed
+    // attempt behind the blocker still needs its own retry decision.
+    if (snapshot.state !== 'paused' && snapshot.state !== 'blocked') fail('ASDF_ENGINE_TRANSITION', 'only paused or blocked work can resume');
+    if (snapshot.state === 'blocked') snapshot.blocker = null;
     snapshot.state = snapshot.resumeState ?? 'active'; snapshot.resumeState = null; snapshot.pauseReason = null;
-  } else if (event.kind === 'plan-revision') {
+  } else if (event.kind === 'plan-revision' || event.kind === 'artifact-revision') {
     if (!admitted.plan) fail('ASDF_ENGINE_ADMISSION', 'compiled plan is required');
-    if (Object.values(snapshot.stages).some(a => ['running', 'awaiting-input'].includes(a.state))) fail('ASDF_ENGINE_BUSY', 'reconcile the active attempt before adopting a route revision');
+    // Adopting the person's edits never waits on a worker or a question: the
+    // stages an edit touches are redone and the rest carry on.
+    const adopting = event.kind === 'artifact-revision', changed = before.observedChanges;
+    if (!adopting && Object.values(snapshot.stages).some(a => ['running', 'awaiting-input'].includes(a.state))) fail('ASDF_ENGINE_BUSY', 'reconcile the active attempt before adopting a route revision');
+    const touches = (target?: { artifacts: { path: string }[] } | null) => !!target?.artifacts.some(x => changed.includes(x.path));
     const newStages = stagesOf(admitted.plan), oldStages = stagesOf(snapshot.plan);
     const priorApprovals = structuredClone(snapshot.approvals);
     const invalidated = new Set<string>();
     for (const s of newStages) {
       const a = snapshot.stages[s.id], old = oldStages.find(x => x.id === s.id);
-      if (a && (a.inputs.some(x => before.observedChanges.includes(x.path)
-        || before.indexes?.[x.id] && before.observedChanges.includes(before.indexes[x.id].path))
-        || old && !sameValue({ consumes: old.consumes, produces: old.produces, worker: old.worker, sensors: old.sensors, bindings: old.bindings },
-          { consumes: s.consumes, produces: s.produces, worker: s.worker, sensors: s.sensors, bindings: s.bindings })
+      if (a && (a.inputs.some(x => changed.includes(x.path)
+        || before.indexes?.[x.id] && changed.includes(before.indexes[x.id].path))
+        || touches(snapshot.approvals[s.id]?.target)
+        || ['awaiting-input', 'awaiting-approval'].includes(a.state) && touches(a.question?.target)
+        || old && !sameValue({ consumes: old.consumes, produces: old.produces, worker: old.worker, sensors: old.sensors, bindings: installedBindings(old.bindings) },
+          { consumes: s.consumes, produces: s.produces, worker: s.worker, sensors: s.sensors, bindings: installedBindings(s.bindings) })
         || s.dependsOn.some(id => invalidated.has(id)))) invalidated.add(s.id);
       if (invalidated.has(s.id)) {
         if (a.state === 'failed') continue;
+        const effects = Object.values(snapshot.effects).filter(e => e.stageId === s.id);
+        if (effects.some(e => ['prepared', 'uncertain'].includes(e.status))) fail('ASDF_ENGINE_EFFECT_PENDING', 'reconcile the in-flight provider action before changing what it depends on');
+        // A confirmed provider action (a created or merged PR, an ADO item) is
+        // never repeated; the stages after it are still redone.
+        if (effects.some(e => e.status === 'confirmed')) continue;
+        const covered = snapshot.approvals[s.id]?.target ?? (['awaiting-input', 'awaiting-approval'].includes(a.state) ? a.question?.target : null);
+        if (adopting && snapshot.plan.mode === 'legacy' && s.approval !== 'none' && covered && touches(covered)) {
+          // A pre-engine gate covers the documents themselves; ask again on them as edited.
+          const edited = event.kind === 'artifact-revision' ? event.artifacts : [];
+          const artifacts = covered.artifacts.map(p => edited.find(x => x.path === p.path) ?? p);
+          const target = { hash: hashContent(canonical({ reopened: covered.hash, artifacts })), artifacts };
+          const id = hashContent(canonical({ eventId: event.eventId, stageId: s.id, target }));
+          if (a.attemptId) a.history.push({ attemptId: a.attemptId, state: a.state, evidence: a.evidence });
+          snapshot.stages[s.id] = { ...emptyAttempt(), number: a.number + 1, history: a.history, state: 'awaiting-approval',
+            attemptId: id, actionId: id, question: { id, prompt: 'Decide on the edited document.', choices: ['approve', 'change'], target } };
+          delete snapshot.approvals[s.id];
+          snapshot.state = 'waiting';
+          continue;
+        }
         if (a.attemptId) a.history.push({ attemptId: a.attemptId, state: a.state, evidence: a.evidence });
         snapshot.stages[s.id] = { ...emptyAttempt(), number: a.number, history: a.history };
         delete snapshot.approvals[s.id];
@@ -614,7 +653,8 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
       } else if (event.outcome === 'input-required') {
         a.state = 'awaiting-input'; a.question = event.question!; snapshot.state = 'waiting';
       } else if (event.outcome === 'skip') {
-        if (stage.decision.value !== 'false' || !event.reason) fail('ASDF_ENGINE_SKIP', 'only evidence-backed nonapplicability can skip a selected stage');
+        if (stage.approval !== 'none') fail('ASDF_ENGINE_SKIP', 'a decision point is the person\'s; a worker does not skip it');
+        if (!event.reason?.trim()) fail('ASDF_ENGINE_SKIP', 'say why this stage does not apply');
         a.state = 'skipped'; snapshot.state = 'active';
       } else {
         a.state = 'failed';

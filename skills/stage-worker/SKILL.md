@@ -6,42 +6,39 @@ description: Use when executing one engine-selected ASDF stage with a supplied i
 # One selected stage
 
 Read the supplied current invocation, every selected instruction/skill, pinned
-rule, input and applicable normal repository instruction. Use its exact
-artifactRoot/codeRoot/branch and CLI. Domain stages report unavailable context
-as a failed StageReturn with actual evidence. Reviews report it as unresolved
-findings in a failing ReviewReturn.
+rule, input and applicable normal repository instruction. Use its
+artifactRoot/codeRoot/branch and CLI. A domain stage that cannot get the
+context it needs returns `failed` with the reason; a review reports it as an
+unresolved finding in a failing ReviewReturn.
 
 The invocation's `responseContract` names the returned JSON. Domain stages
-produce their declared outputs at canonical paths and return StageReturn:
+produce their declared outputs at their paths and end with a StageReturn:
 
 ```json
-{"outcome":"complete","outputs":[{"path":"<actual file>","sha256":"<raw byte SHA-256>"}],"evidence":[],"indexes":[]}
+{"outcome":"complete","outputs":["<file you wrote>"],"evidence":[],"indexes":[]}
 ```
 
-`indexes` contains one version-2 evidence-index per declared output: its exact
-artifact proof, stable entities, source claims and upstream coverage. Reference
-actual source/register revisions. Required upstream IDs define coverage, not
-only the rows you happened to satisfy. Decision/deferred rows retain their
-genuine captured decision source under durable `evidence/decisions`.
+`outcome` is one of `complete`, `ready-for-approval`, `input-required`,
+`failed` or `skip`. Outputs, evidence and indexes may be plain paths
+(absolute, or relative to the context folder or the code root) or
+`{"path","sha256"}` objects; the controller fingerprints them. Extra fields are
+ignored. `indexes` are optional evidence-index files that feed advisory
+sensors; they never block the stage. Implementation may add its `tasks`
+numbers.
 
-Implementation adds distinct actual `tasks` numbers.
-
-Review-only stages and separately selected review lanes return ReviewReturn:
+Review-only stages return ReviewReturn:
 
 ```json
-{"verdict":"pass","findings":[],"report":"<original complete review Markdown>"}
+{"verdict":"pass","findings":[],"report":"<complete review Markdown>"}
 ```
 
-`findings` is an array of strings describing actual unresolved findings;
-a failing review uses `"fail"`.
-The review's own invocation supplies its scope, range, inputs and outputs.
-Its original return supplies the report and proof; it is not a StageReturn
-with empty domain outputs. The controller obtains actual verification and
-creates receipts from original reviewer captures. Workers return neither
-receipt envelopes nor human approvals.
+`findings` is an array of strings; a failing review uses `"fail"`. The
+report is the review itself, not a StageReturn with empty outputs. Workers
+return neither receipts nor human approvals.
 
-For missing human information in a domain stage, return `input-required` with
-the actual question/target; for failure return `failed` with its scoped proof.
-Reviews include missing information in their unresolved findings. Preserve
-prior artifacts/history. The controller reports and asks the engine for next;
-this worker does not route, start another stage or finish the workflow.
+When a domain stage needs the person's input, return `input-required` with a
+`question` (`{"prompt", "choices"?}`; no choices means a free-text answer).
+For a failure, return `failed` with a `reason` (or `failure:{kind,reason}`).
+Reviews include missing information in their findings. Preserve prior
+artifacts/history. The controller reports and asks the engine for next; this
+worker does not route, start another stage or finish the workflow.

@@ -10,8 +10,8 @@ dispatches workers; a worker does not dispatch a second workflow router.
 Pass the current invocation/execution packet and exact task to each selected
 implementer. Capture its actual returned result through postToolUse.
 
-Each actual task has configured test proof and a separate scoped review of
-its actual commit range. Spec compliance and code quality include normal
+Each task runs its focused tests and gets a scoped review of its commit range
+before it is marked complete. Spec compliance and code quality include normal
 repository reviewers. Repair real findings before marking the task complete.
 Pause and ask before adding a dependency the HLD did not list.
 For no-HLD work, newly needed dependencies invalidate eligibility instead.
