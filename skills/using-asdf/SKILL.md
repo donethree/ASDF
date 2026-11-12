@@ -10,7 +10,9 @@ The person drives the work. The engine chooses its next action. Use the quoted
 The `scripts/asdf.ts` entry remains a compatibility CLI, not another router.
 
 **REQUIRED:** use `asdf:controller` for the next/start/selected-worker/report
-contract. Start an idea with an engine request; a work-item ID is optional.
+contract. Its quick reference lists the commands and JSON inputs to start and
+run work, so `--help` is not needed to begin. Start an idea with an engine
+request; a work-item ID is optional.
 Local work needs no ADO configuration. Setup remains a manual terminal command.
 
 Exactly four profiles: Feature, Bugfix, Refactor and Express. Full designs have

@@ -6,10 +6,55 @@ description: Use when acting on an ASDF engine directive, opening an idea, or re
 # The bounded controller contract
 
 Use the verified canonical `node "<plugin root>\asdf.js"` entry for every call.
-Run `engine --help` and `controller --help` for the actual JSON arguments.
+The quick reference below covers starting and running work; use
+`engine --help` or `controller --help` only for an operation it does not list.
 Interpret the person's meaning and give the engine their choices. The engine
 takes worker results and the person's answers as given; it steers, it does not
 re-prove them. A worker is not an approval.
+
+## Quick reference
+
+Write each JSON input to a file and pass it with `-File <path>`. A subject is
+`{"kind":"work","key":"<work key>"}` or `{"kind":"request","id":"<request id>"}`.
+
+Start from an idea (no work item yet):
+
+1. `engine open -File` with
+   `{"eventId":"<new uuid>","request":{"title":"<the idea>","tracking":null}}`.
+   Optional request fields: `"tracking":"local"|"ado"` when the person already
+   chose, `"workspacePath":"<repository folder>"`, and
+   `"selection":{"profile":"feature"|"bugfix"|"refactor"|"express","options":{"delivery":"local"|"pr"}}`.
+   The reply's `directive.subject` is the request subject. Reusing an eventId
+   returns the same request.
+2. `controller select-session -File` with
+   `{"subject":<subject>,"sessionStart":<the ASDF_NATIVE_SESSION_START JSON>,"entry":"<the person's whole message>"}`.
+3. Run the loop below. Answer the tracking question with `controller respond`
+   (`"decision":"local"` or `"ado"`). Answer the profile question with
+   `engine compile -File`
+   `{"eventId":"<new uuid>","request":"<request id>","expectedRevision":<current revision>,"selection":{"profile":"<profile>","options":{"delivery":"local"|"pr"}}}`.
+   Then `controller run` creates the work; from there its subject is the work key.
+
+Continue a work item: `engine next -Work <key>`. If it was never opened, open it
+with `{"eventId":"<new uuid>","work":"<key>"}` (add `selection` only for new
+work), then select the session with the work subject as in step 2.
+
+The loop:
+
+| Need | Command and JSON |
+|---|---|
+| Start the next step | `controller prepare` `{"subject":<subject>,"native":{"agents":[<agent types>],"skills":[<skills>],"instructionExecutor":"general-purpose"}}` |
+| Worker returned | `controller reconcile` `{"subject":<subject>}` |
+| Hand in a reply no hook captured | `controller report` `{"subject":<subject>,"actionId":"<action id>","result":"<final reply>"}` |
+| Record the person's answer | `controller respond` `{"subject":<subject>,"questionId":"<id>","decision":"approve"\|"change"\|"answer"\|"retry"\|"cancel"\|"local"\|"ado"\|"create"\|"select","answer":"<text>"}` |
+| Run an Azure DevOps, git or local-creation step | `controller run` `{"subject":<subject>}` |
+| Where it stands | `engine next -Work <key>` or `engine status -Work <key>` (`-Request <id>` before the work exists) |
+| Lift a blocker / take the person's edits | `engine resume -Work <key>` / `engine adopt -Work <key>` |
+| Redo a finished stage | `engine reopen -Work <key> -File` `{"stageId":"<stage>","reason":"<why>"}` |
+
+`prepare` returns `prepared` (run the worker with its `invocationMarker` and
+`captureMarker` lines), `question` (ask the person), or the directive to follow.
+Backlog browsing, provider tools, scheduling, PR targets and raw engine events
+are in [native-tools.md](native-tools.md) and the `--help` output.
 
 ## Entry and next
 
