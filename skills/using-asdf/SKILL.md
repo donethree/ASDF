@@ -16,10 +16,11 @@ a sub-agent. Input goes inline with `-Json '<json>'`.
 command for each routine step; do not run `--help` for anything they list. If a
 call fails, its `expected` field shows the input it takes.
 
-- **New work:** use `asdf:intake`. One form, then `controller start` with every
-  answer. The bootstrap's `ASDF_INTAKE` line already holds the teams, this
-  repository, the person's ADO identity and cached Features; ask nothing it
-  answers, and keep domain questions for requirements.
+- **New work:** use `asdf:intake`; a work-item ID is optional. One form, then
+  `controller start` with every answer. The bootstrap's `ASDF_INTAKE` line
+  already holds the teams, this repository, the person's ADO identity and
+  cached Features; ask nothing it answers, and keep domain questions for
+  requirements.
 - **Existing work:** use `asdf:controller` (playbook "Continue existing work").
 - **Pick a recorded session:** use `asdf:sessions`.
 

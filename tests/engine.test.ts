@@ -1063,7 +1063,7 @@ it('an ADO Feature container approves breakdown once and waits for actual childr
   assert.equal(existsSync(join(work.artifactRoot, 'hld.md')), false);
   assert.equal(a.loadWorkflow(work).snapshot.stages.implementation, undefined);
 });
-it('a new bounded ADO creation requires process observations before a direct target can be prepared', async () => {
+it('a new ADO request needs no process reads and prepares no Azure DevOps write when it opens', async () => {
   await api(); newContext(); const root = newFolder();
   const adoTarget = { org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', parentId: null,
     assignee: 'user@example.test', areaPath: 'Storage', iterationPath: 'Storage' };
@@ -1071,9 +1071,8 @@ it('a new bounded ADO creation requires process observations before a direct tar
     adoTarget, selection: { profile: 'feature', options: { delivery: 'pr' } } } });
   assert.equal(opened.code, 0, JSON.stringify(opened));
   const d = opened.json.directive;
-  assert.equal(d.kind, 'error');
-  assert.equal(d.code, 'ASDF_INTAKE_PROCESS_REQUIRED');
-  assert.equal(cli(root, 'next', undefined, ['-Request', d.subject.id]).json.kind, 'error');
+  assert.notEqual(d.kind, 'error', JSON.stringify(d));
+  assert.equal(cli(root, 'next', undefined, ['-Request', d.subject.id]).json.kind, d.kind);
   assert.deepEqual((await api()).readSnapshot((await api()).requestLocation(d.subject.id))!.effects, {});
 });
 it('answering a technical input question cannot masquerade as a missing approval or verification receipt', async () => {

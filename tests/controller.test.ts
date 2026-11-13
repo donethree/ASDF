@@ -126,11 +126,12 @@ it('no-item local enrollment is public and canonical request replay creates no s
   const subject = open.json.directive.subject;
   const result = cli(root, ['controller', 'run'], { subject });
   assert.equal(result.code, 0, JSON.stringify(result));
-  assert.equal(result.json.status, 'reported');
+  assert.equal(result.json.status, 'run-stage', JSON.stringify(result.json));
   assert.equal(result.json.workKey, `local:${subject.id}`);
   const replay = cli(root, ['controller', 'run'], { subject });
-  assert.equal(replay.json.status, 'done');
-  assert.equal(replay.json.directive.workKey, result.json.workKey);
+  assert.equal(replay.code, 0, JSON.stringify(replay));
+  assert.equal(replay.json.workKey, result.json.workKey, JSON.stringify(replay.json));
+  assert.equal(readdirSync(join(root, 'context', 'local')).length, 1);
 });
 
 it('documented postToolUse captures general-purpose returns without inventing native message IDs', () => {

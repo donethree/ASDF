@@ -5,7 +5,7 @@
     "Keep it simple: make the smallest change that delivers the feature."
   ],
   "controller": ["Existing work: `engine next -Work <exact-key>`.", "A worker is not an approval."],
-  "stage-worker": ["produce their declared outputs at canonical paths and return StageReturn:"],
+  "stage-worker": ["produce their declared outputs at their paths and end with a StageReturn:"],
   "brainstorming": ["List every new dependency in the HLD."],
   "writing-plans": ["Record planning decisions as P-numbered decisions."],
   "using-git-worktrees": [
