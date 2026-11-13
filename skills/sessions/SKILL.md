@@ -5,26 +5,28 @@ description: Use when selecting or inspecting recorded ASDF conversations and wo
 
 # Select a recorded conversation
 
-Run the session CLI's `session-catalog` for local/ADO associations, native
-targets and explicit unreadable-history diagnostics. Bare `sessions` remains
-the legacy read-only numeric JSON listing. Neither query refreshes state.
+`<root>` is the plugin root. Run each command directly in the shell.
 
-Present associations while deduplicating native targets. Bind the person's
-choice to that row's exact opaque `selection`, not its position, title or ID
-prefix. `session-prepare -Selection "<token>"` revalidates fresh context,
-work/mode/native identity, history and uncertain historical attachment.
-Cancel performs no write or launch.
+1. List the recorded conversations and the work they belong to:
+   `node "<root>\asdf.js" session-catalog`
+2. Show the rows (title, work key, when) and let the person pick one with
+   `ask_user`. Bind their choice to that row's exact opaque `selection`, not its
+   position, title or ID prefix.
+3. Prepare the resume:
+   `node "<root>\asdf.js" session-prepare -Selection "<that row's selection>"`
+   It revalidates the work, mode, native identity and history. Cancel writes
+   nothing.
+4. Its reply names the native `--resume` command for that conversation. If this
+   host has no supported way to switch conversations, give the person that exact
+   command and say no switch happened. To continue the work here instead, use
+   "Continue existing work" in `asdf:controller`.
 
-For standalone terminal selection the person runs
-`node "<plugin root>\asdf.js" --sessions`. It uses exact native `--resume`
-and inherited interactive stdio. A launched client is not a confirmed native
-switch. In-session/app selection uses `sessionResume.handoffSession` only
-with an actually supported host switch capability. Without one, return its
-exact command and say no switch occurred (`command-only`).
+For a standalone terminal picker the person runs
+`node "<root>\asdf.js" --sessions`. Bare `sessions` remains the legacy
+read-only numeric listing. Neither query refreshes state.
 
 Reserved bindings, missing native history, exports and ASDF-generated live
 thread UUIDs are not native resume proof. Keep them readable; continuing their
-work in another conversation is a separate explicit action. Active/uncertain
-historical workers on the selected conversation need terminal reconciliation
-before automatic attachment. Never allocate a hidden worker, infer a host API,
-import history or substitute the most-recent session.
+work in another conversation is a separate explicit action. Never allocate a
+hidden worker, infer a host API, import history or substitute the most recent
+session.

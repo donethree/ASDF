@@ -11,10 +11,10 @@ this station; it is not an instruction to open/merge/clean up a whole workflow.
 - Local preparation: report the actual reviewed branch/HEAD, final checks,
   scope coverage, known baseline failures and advisory outcomes. Keep the
   delivered branch and checkout. No fabricated item/PR/vote/merge is recorded.
-- PR preparation: use the repository's PR template, actual verification/review
-  evidence and `asdf:ado-work-items`. Push only the recorded selected branch
-  when PR delivery authorizes it. The controller starts/reports the exact
-  provider effect; an uncertain create is reconciled, not repeated.
+- PR preparation: the controller's `ado-write` reply names the push and the
+  exact PR create call; write its description from the repository's PR template,
+  the actual verification and review results and `asdf:ado-work-items`. An
+  uncertain create is looked up by its source branch, not repeated.
 - Merge: real current reviewer votes/policies/build/threads and repository
   identity are required. Chat approval and worker claims are not votes.
 - Close-out: write as-built notes and historical memory; retain captured

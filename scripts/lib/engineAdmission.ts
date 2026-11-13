@@ -272,10 +272,11 @@ function admitEffectResult(location: EngineLocation, snapshot: WorkflowSnapshot,
   if (!e) fail('ASDF_ENGINE_EFFECT', 'this result is for an action ASDF did not start');
   const result = read(location, event.source)?.result ?? {};
   if (snapshot.plan.mode === 'request' && snapshot.plan.intake) {
-    const intake = snapshot.plan.intake;
+    const intake = snapshot.plan.intake, feature = intake.preview.recipe[intake.step]?.role === 'feature';
+    const known = feature ? intake.featureId ?? null : intake.returnedId;
     // An item that already returned an ID is that item; never a second create.
-    if (intake.returnedId !== null && event.returnedId !== null && event.returnedId !== intake.returnedId) {
-      fail('ASDF_ENGINE_EFFECT', `this work item was already created as ${intake.returnedId}; reconcile that one`);
+    if (known !== null && event.returnedId !== null && event.returnedId !== known) {
+      fail('ASDF_ENGINE_EFFECT', `this ${feature ? 'Feature' : 'work item'} was already created as ${known}; reconcile that one`);
     }
     if (event.outcome === 'confirmed' && intake.preview.recipe[intake.step]?.operation === 'adopt-ado-work') {
       admitted.resolvedWork = resolveWork(`ado:${result.org ?? intake.preview.destination.org}:${result.id ?? event.returnedId}`).key;

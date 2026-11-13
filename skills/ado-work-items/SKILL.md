@@ -17,16 +17,12 @@ call results and distinguish observer IDs from host-returned IDs.
 Missing capabilities/reads are unknown, not empty backlogs or reassignment.
 Other configured destinations and local work remain available.
 
-Use the public `controller intake` bridge and the
-[native tool contract](../controller/native-tools.md). Register actual discovered
-schemas, start the emitted exact host call, invoke the real MCP tool, retain its
-original hook result and submit the actual typed projection. No operator-authored
-McpRuntime/ControllerHost module is required; those remain optional embeddings.
-The existing preview/effect owners map exact fields to the actual wire shape.
-Owned creation requires separately captured authenticated current-principal
-identity and a supported exact assignment token; branch/OS/display names and
-directory-user lookup are not substitutes. Browse and owned existing selection
-do not acquire this creation-only prerequisite.
+Intake and the PR steps name the exact tool and arguments in their replies
+(`ado-write`, `lookup`, the timer prompt): call that tool, then report what it
+returned with `controller report` or `controller check` (see `asdf:intake` and
+`asdf:controller`). Results are taken as given. No operator-authored adapter
+module is needed. Owned creation assigns the item to `adoIdentity` from the
+configuration, or the assignee the person gave.
 
 Every non-read effect is the engine's exact started target. Preserve actual
 IDs, fields and parent relations through multi-call create/link/adopt. Re-read
@@ -46,6 +42,6 @@ Never vote on a pull request. Never set bypassPolicy.
 PR calls use the genuine delivery repository, which may differ from the item
 org/project. Real votes, policies, builds and thread states come from current
 provider reads. A general PR approval is not rule adoption.
-`controller pr-target` records the actual repository ID, source/target refs and
-commits. Native `run` refreshes that binding before PR mutation. An autocomplete
-acknowledgement remains uncertain until the exact PR read confirms completion.
+The PR is created into the repository's default branch unless the person names
+another (`controller run` with `target`). An autocomplete acknowledgement
+remains uncertain until a PR read (`controller check`) shows it completed.

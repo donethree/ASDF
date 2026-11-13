@@ -20,6 +20,8 @@ import { integer, invalid, parseEvent, parseSelection, parseSubject, record, str
   type EngineEvent, type EnginePlan, type MutationResult, type Selection, type WorkflowSnapshot, type DecisionTarget, type FileProof } from './engineTypes.ts';
 import type { CompiledStage } from './workflowTypes.ts';
 import { resolveRules } from './rules.ts';
+import { jsonInput, wantsHelp } from './cliInput.ts';
+import { expectedFor, groupHelp, helpFor } from './commandCatalog.ts';
 export { nextAction, reduceEvent } from './engineTransitions.ts';
 export type { Directive, EngineEvent, WorkflowSnapshot, ActionTicket } from './engineTypes.ts';
 
@@ -486,9 +488,11 @@ function requestId(eventId: string): string {
   const h = hashContent(eventId);
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
+export function requestIdFor(eventId: string): string { return requestId(eventId); }
 function openRequest(v: Record<string, any>): MutationResult {
-  const r = record(v.request, ['title', 'tracking', 'workspacePath', 'selection', 'adoTarget'], 'intake request');
+  const r = record(v.request, ['title', 'tracking', 'workspacePath', 'selection', 'adoTarget', 'entry'], 'intake request');
   const title = string(r.title, 'request title');
+  if (r.entry !== undefined && typeof r.entry !== 'string') invalid('entry is the person\'s own words as text');
   if (![undefined, null, 'local', 'ado'].includes(r.tracking)) invalid('tracking is local, ado, or null');
   const id = requestId(v.eventId), location = requestLocation(id);
   const prior = committedEvent(location, v as { eventId: string });
@@ -511,7 +515,7 @@ function openRequest(v: Record<string, any>): MutationResult {
   }
   const plan: EnginePlan = { mode: 'request', graphHash: hashContent(canonical(r)), title, tracking: r.tracking ?? null,
     workspacePath: r.workspacePath ?? null, selection: r.selection === undefined ? null : parseSelection(r.selection), adoTarget,
-    resolvedWork: null, canceled: false, intakeRequired: true };
+    resolvedWork: null, canceled: false, ...(typeof r.entry === 'string' && r.entry.trim() ? { entry: r.entry } : {}) };
   location.readSet = new Map();
   if (plan.selection) validateRequestSelection(location, plan.selection);
   if (r.workspacePath !== undefined) {
@@ -582,20 +586,24 @@ Unknown fields fail. Worker booleans, baseline/diff/ledger summaries and missing
 Sources and exact receipt schemas: README.md, Deterministic engine protocol. Missing provider/sensor adapters fail explicitly.`;
 export function runEngine(args: string[]): { exitCode: number; output: string } {
   try {
-    if (!args.length || args.length === 1 && ['--help', 'help'].includes(args[0])) return { exitCode: 0, output: ENGINE_HELP };
+    if (!args.length || args.length === 1 && ['--help', 'help'].includes(args[0])) return { exitCode: 0, output: `${groupHelp('engine')}\n\n${ENGINE_HELP}` };
+    if (wantsHelp(args)) return { exitCode: 0, output: helpFor('engine', args[0]) ?? `${groupHelp('engine')}\n\n${ENGINE_HELP}` };
     const operation = args[0];
     if (!['open', 'next', 'start', 'report', 'decide', 'observe', 'pause', 'resume', 'reopen', 'adopt', 'recover', 'compile', 'status', 'verify'].includes(operation)) invalid(`unknown engine operation ${operation}`);
     const p: Record<string, string> = {};
     for (let i = 1; i < args.length; i += 2) {
       const flag = args[i].replace(/^-/, '').toLowerCase();
-      if (!args[i].startsWith('-') || !['file', 'work', 'request'].includes(flag) || p[flag] !== undefined || args[i + 1] === undefined) invalid('use exact -File/-Work/-Request arguments without duplicates');
+      if (!args[i].startsWith('-') || !['file', 'work', 'request', 'json'].includes(flag) || p[flag] !== undefined || args[i + 1] === undefined) invalid('use exact -Json/-File/-Work/-Request arguments without duplicates');
       p[flag] = args[i + 1];
     }
+    if (p.json !== undefined && p.file !== undefined) invalid('give the input once, with -Json or -File');
+    const hasInput = p.json !== undefined || p.file !== undefined;
+    const readInput = (_file?: string) => jsonInput({ json: p.json, file: p.file }, `engine ${operation}`);
     const query = ['next', 'status', 'resume', 'adopt', 'recover'].includes(operation);
     const pause = operation === 'pause' || operation === 'reopen';
-    if (query ? p.file !== undefined || (p.work === undefined) === (p.request === undefined)
-      : pause ? !p.work || !p.file || p.request !== undefined
-      : !p.file || p.work !== undefined || p.request !== undefined) invalid('incompatible operation arguments; see engine --help');
+    if (query ? hasInput || (p.work === undefined) === (p.request === undefined)
+      : pause ? !p.work || !hasInput || p.request !== undefined
+      : !hasInput || p.work !== undefined || p.request !== undefined) invalid('incompatible operation arguments; see engine --help');
     const location = query || pause ? p.work ? workLocation(resolveWork(p.work)) : requestLocation(p.request) : null;
     let value: unknown;
     if (operation === 'open') value = openWork(readInput(p.file));
@@ -669,8 +677,10 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
     }
     return { exitCode: 0, output: JSON.stringify(value) };
   } catch (error) {
-    return { exitCode: 1, output: JSON.stringify({ error: error instanceof AsdfError ? error.code : 'ASDF_ENGINE_INTERNAL',
-      message: error instanceof Error ? error.message : String(error),
+    const code = error instanceof AsdfError ? error.code : 'ASDF_ENGINE_INTERNAL';
+    const expected = /INVALID|ARGUMENT/.test(code) && args[0] ? expectedFor('engine', args[0]) : undefined;
+    return { exitCode: 1, output: JSON.stringify({ error: code,
+      message: error instanceof Error ? error.message : String(error), ...(expected ? { expected } : {}),
       ...((error as any)?.operationApplied ? { operationApplied: true, result: (error as any).result } : {}) }) };
   }
 }

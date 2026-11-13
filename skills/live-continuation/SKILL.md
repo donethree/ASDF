@@ -3,31 +3,24 @@ name: live-continuation
 description: Use when a selected ASDF session receives design answers, approval, PR feedback or its scoped live check
 ---
 
-# Continue only this work/session
+# Continue only this work
 
-Use `asdf:controller`. A chat answer uses its original captured user message
-and current question/target. A timer reads only the recorded work, native
-conversation/ASDF thread mapping, watch ID and generation, then submits actual
-observations and asks the engine for next.
+Use the "Waiting on a PR or a design answer" playbook in `asdf:controller`.
 
-Local design waits are chat-only: there is nothing remote to poll.
-Local work with a genuine selected ADO PR uses `controller live` or
-`controller schedule`, never a numeric work-item parser. `controller schedule`
-also preserves genuine numeric watch records through their existing owner.
-Follow the [native tool contract](../controller/native-tools.md) for complete
-host inventories, one registration, actual-ID binding and selected cancellation.
-Reads never grant merge authority.
+- A chat answer to an open question is recorded with `controller respond`.
+- While work waits on other people (PR review, a design answer in Azure DevOps),
+  `controller watch` prepares one timer for it; you create it with
+  `manage_schedule` and bind its ID. Each tick's prompt starts
+  `ASDF_WATCH_TICK=` and names the reads and the `controller check` to run. It is
+  the timer, not the person, and never an answer or an approval.
+- `controller check` reports what you read, taken as given. The reply says what
+  is next; when the work no longer waits, it returns `stopSchedule`, and you stop
+  that schedule. A tick for a watch that has ended replies `stopped`.
+- Local design waits are answered in chat; there is nothing remote to poll.
+- Without `manage_schedule` in this host, say the person checks back manually
+  (`controller check` when they ask). No daemon or polling loop is started.
 
-The supported cadence is five minutes increasing by five to sixty; actionable
-input resets it. Refresh the exact PR/design target and successful-read time.
-Stale generations stop; failed reads stay unknown. Reconcile exact schedule
-inventory before registration and retain actual returned IDs on uncertainty.
-An actual timer supplies its original protocol payload to `schedule check`.
-The scoped prompt hook excludes that protocol, including under host framing,
-from human decision capture. A manual `live check` instead records a manual
-observation; it does not fabricate a timer or approval.
-
-When no actual host scheduler capability exists, say manual continuation is
-required. No daemon, portfolio worker or substitute polling loop is launched.
-After answers/approval, the same selected conversation continues through the
-engine's current route, preserving completed work and real evidence.
+Reads never grant merge authority: the PR's own votes and policies approve its
+gate, and the merge is recorded only when a read shows the PR completed. After
+answers or approval, the same conversation continues through the engine's
+current route, preserving completed work.

@@ -93,6 +93,13 @@ function ticketFor(snapshot: WorkflowSnapshot, stageId: string, kind: 'run-stage
     graphHash: graphHash(snapshot.plan), directiveId, actionId, stageId, attemptId, kind, inputs, target, effect,
     ...(snapshot.rules ? { rulesHash: snapshot.rules.hash } : {}) };
 }
+function intakePrompt(p: import('./backlogIntake.ts').IntakePreview): string {
+  if (p.mode === 'existing') return `Work on this existing ${p.type}?\n${p.existing!.id}: ${p.title}\nIn: ${p.destination.label}`;
+  const parent = p.parent ? `${p.parent.id}: ${p.parent.title}` : p.newFeature ? `a new ${p.newFeature.type} "${p.newFeature.title}"` : 'none';
+  return [`Create this ${p.type} in ${p.destination.label}?`, `Title: ${p.title}`, `Parent: ${parent}`,
+    `Assigned to: ${p.assignee || 'nobody'}`, `Area: ${p.areaPath || 'the team default'}`, `Iteration: ${p.iterationPath || 'the team default'}`,
+    ...(p.tag ? [`Tag: ${p.tag} (lets ASDF find it again if a reply is lost)`] : [])].join('\n');
+}
 function requestNext(snapshot: WorkflowSnapshot): Directive {
   if (snapshot.plan.mode !== 'request') throw new Error('request route required');
   const p = snapshot.plan, subject = snapshot.subject, revision = snapshot.revision;
@@ -106,11 +113,11 @@ function requestNext(snapshot: WorkflowSnapshot): Directive {
     const ticket = ticketFor(snapshot, stageId, 'ask', [], target);
     return { kind: 'ask', subject, revision, directiveId: ticket.directiveId, stageId, ticket,
       response: { operation: 'decide', arguments: ['-File', '<intake-decision.json>'], kinds: ['decision'] },
-      questionId: ticket.actionId, prompt: `${preview.mode === 'create' ? 'Create' : 'Select'} this exact work?\nDestination: ${preview.destination.label}\nType: ${preview.type}\nTitle: ${preview.title}\nParent: ${preview.parent ? `${preview.parent.id}: ${preview.parent.title}` : preview.existing?.parentId ?? 'none'}\nAssignee: ${preview.assignee}\nArea: ${preview.areaPath}\nIteration: ${preview.iterationPath}\n${Object.entries(preview.fields).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join('\n')}`,
+      questionId: ticket.actionId, prompt: intakePrompt(preview),
       choices: [preview.mode === 'create' ? 'create' : 'select', 'cancel'], target };
   }
   if (p.tracking === 'ado' && p.intakeRequired && !p.intake) return { kind: 'error', subject, revision,
-    code: 'ASDF_INTAKE_PROCESS_REQUIRED', message: 'Choose a configured destination and preview from its current process observations.' };
+    code: 'ASDF_INTAKE_PROCESS_REQUIRED', message: 'Start Azure DevOps work with controller start, which builds the preview to confirm.' };
   const stageId = p.tracking === null ? 'tracking-choice' : p.selection === null ? 'profile-choice'
     : p.tracking === 'local' && p.selection.options.delivery === 'pr' && !p.workspacePath ? 'repository-choice' : 'create-work';
   const a = snapshot.stages[stageId];
@@ -145,8 +152,11 @@ function requestNext(snapshot: WorkflowSnapshot): Directive {
     ticket.effect.operation = step.operation;
     ticket.effect.target = { requestId: subject.kind === 'request' ? subject.id : null, connectionId: preview.connection.id,
       org: preview.destination.org, project: preview.destination.project, scopeId: preview.destination.id,
-      id: i.returnedId, parentId: step.parentId, relation: step.relation, capabilityId: step.capabilityId };
-    ticket.effect.inputs = { title: preview.title, type: preview.type, kind: preview.kind, fields: step.fields, preview: i.source };
+      id: step.role === 'feature' ? null : i.returnedId, parentId: step.parentFromStep !== undefined ? i.featureId ?? null : step.parentId,
+      relation: step.relation, capabilityId: step.capabilityId };
+    ticket.effect.inputs = { title: step.role === 'feature' ? preview.newFeature?.title ?? preview.title : preview.title,
+      type: step.role === 'feature' ? preview.newFeature?.type ?? preview.type : preview.type, kind: preview.kind, fields: step.fields,
+      role: step.role ?? 'item', preview: i.source };
     ticket.effect.reconciliation = { operation: 'read-exact-intake-effect', connectionId: preview.connection.id,
       org: preview.destination.org, project: preview.destination.project, id: i.returnedId, effectId: ticket.effect.effectId };
   }
@@ -590,18 +600,23 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         a.outputs = admitted.outputs ?? [];
         a.state = 'completed';
         if (snapshot.plan.mode === 'request' && snapshot.plan.intake && e.operation !== 'adopt-ado-work') {
-          const i = snapshot.plan.intake;
-          i.returnedId = Number(event.returnedId); i.results.push(event.source); i.step++;
+          const i = snapshot.plan.intake, role = i.preview.recipe[i.step]?.role;
+          // A new Feature's ID is its own; the work item is the ID the item steps return.
+          if (role === 'feature') i.featureId = Number(event.returnedId);
+          else if (e.operation === 'create-ado-work' || i.returnedId === null) i.returnedId = Number(event.returnedId);
+          i.results.push(event.source); i.step++;
           a.state = 'revising'; snapshot.state = 'active';
         } else {
           if (snapshot.plan.mode === 'request') snapshot.plan.resolvedWork = admitted.resolvedWork ?? null;
           snapshot.state = snapshot.plan.mode === 'request' ? 'completed' : 'active';
         }
       } else if (event.outcome === 'uncertain' && snapshot.plan.mode === 'request' && snapshot.plan.intake && event.returnedId !== null) {
-        snapshot.plan.intake.returnedId = Number(event.returnedId);
+        const i = snapshot.plan.intake;
+        if (i.preview.recipe[i.step]?.role === 'feature') i.featureId = Number(event.returnedId);
+        else i.returnedId = Number(event.returnedId);
       } else if (event.outcome === 'not-applied') {
-        a.state = 'failed'; snapshot.state = 'blocked'; snapshot.blocker = 'External operation was confirmed not applied; an explicit retry is required.';
-        recordFailedReply(snapshot, event.stageId, event.eventId);
+        // A write that did not happen is safe to make once more: the step runs again.
+        a.state = 'revising'; snapshot.state = 'active'; snapshot.blocker = null;
       }
     } else if (event.kind === 'decision') {
       if (event.decision === 'retry') {

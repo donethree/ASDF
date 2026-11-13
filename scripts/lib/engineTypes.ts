@@ -20,7 +20,7 @@ export type EnginePlan =
   | { mode: 'legacy'; graphHash: string; stages: CompiledStage[]; originalLifecycle: WorkLifecycle; completedTasks: number[]; executionMode?: 'container' }
   | { mode: 'request'; graphHash: string; title: string; tracking: null | 'local' | 'ado'; workspacePath: string | null;
       selection: Selection | null; adoTarget: AdoCreationTarget | null; resolvedWork: string | null; canceled: boolean;
-      intake?: import('./backlogIntake.ts').IntakeState; intakeRequired?: true };
+      intake?: import('./backlogIntake.ts').IntakeState; intakeRequired?: true; entry?: string };
 export interface DecisionTarget { hash: string; artifacts: FileProof[] }
 export interface Question {
   id: string; prompt: string; choices: string[]; target: DecisionTarget; answerSchema?: { kind: 'text' };

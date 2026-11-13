@@ -434,7 +434,7 @@ it('repair A native preparation metadata cannot silently select an adapter run i
   const result = await controller.runControllerCli(['run', '-File', input.path,
     '-Adapter', join(REPO, 'tests', 'fixtures', 'controller-host.ts')]);
   assert.equal(result.exitCode, 1);
-  assert.equal(JSON.parse(result.output).error, 'ASDF_ENGINE_INVALID');
+  assert.equal(JSON.parse(result.output).error, 'ASDF_CONTROLLER_ARGUMENT');
   assert.equal(loadWorkflow(resolveWork(f.work.key)).snapshot.stages.intake.state, 'pending');
 });
 

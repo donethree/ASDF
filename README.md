@@ -228,41 +228,25 @@ subscribe its project, and a backlog does not implicitly choose a code repo.
 An org's `mcpServer` is optional. Existing values remain preference hints;
 a missing or stale hint does not block runtime discovery of another usable server.
 
-The normalized intake library offers configured destinations and **Run locally**.
-Backlog browsing uses actual scoped process levels, supported types, parent
-rules and explicit page/breadcrumb identities. One unavailable scope does not
-remove other destinations or local work. Creation previews show destination,
-type, title, parent, assignee, area, iteration and required/custom fields
-together. Confirmation prepares an engine effect before any provider mutation;
-partial creation retains the actual ID and reconciles before further steps.
-Owned creation additionally requires a genuine, separately captured current-user
-observation bound to the actual connection and process. The chosen assignment
-must be its exact observed wire token, not a branch username or display label.
-Without that observation creation is unavailable; browsing, owned existing
-selection and local work do not gain an identity-lookup requirement.
+New work starts with one form and one command. The session-start hook injects
+an `ASDF_INTAKE` line: the configured teams (with the Features last read for
+each, or the two reads to make when that cache is older than a day), the
+configured repository the session runs in, the person's ADO identity and the
+last destination used. The agent asks every intake question at once, then runs
+`controller start` with all the answers. Local work is created in that call
+and its own intake stage is recorded without a worker. Azure DevOps work stops
+once, at the Create preview (type, title, parent or new Feature, assignee, area,
+iteration and tag); after "create" each reply names one exact MCP call
+(`ado-write`: tool and arguments) that the agent makes and reports with
+`controller report`. Nothing is read from Azure DevOps to build the preview:
+types come from `workItemTypes`, the assignee from `adoIdentity` in
+`asdf.config.json` (or the answer), and defaults from `cache/intake.json` in
+the context. Every created item carries the tag `asdf-<first 8 of intentId>`,
+so a reply that is lost is looked up by that tag (`lookup`) and never created
+twice. Results are taken as given.
 New classification selects a profile/eligible variant through engine open or
 explicit plan revision, never writes `route`/`size` patches, and preserves legacy
 resume. Bugfix/Refactor small and Express remain distinct.
-`controller intake` uses registered current-host tool schemas and the public
-tool-start/capture/tool-submit path; no Node adapter is required. It retains
-original results, observes scope and maps literal fields to the discovered
-schema. Missing discovered capabilities remain explicit; local work is available.
-Direct structured results and coherent MCP structured/text-content envelopes
-are supported. When the host saves a large result to a temp file instead of
-returning it, ASDF copies that whole file beside the original capture as the
-result arrives; the notice and its preview are never used as the result.
-Reads change nothing outside ASDF, so an unfinished read never holds up another
-call, a supporting read (a binding's `reads`) completes without a projection,
-and a failed, lost or no-longer-available read is simply invoked again under a
-new call ID. Actual IDs survive before normalization; unsupported IDs,
-assignee identities and relation URLs are refused before the projection is
-frozen, so a corrected source-bound submission remains possible. Failed or
-ambiguous originals never become success or proof that a write did not happen.
-Scope comes from the item's own self URLs and structured organization/project
-facts, not Hyperlinks, remote relations or attachments. A read needs only to not
-contradict the selected organization/project/team; a write's result and the
-read that settles an uncertain write still need positive scope in the original
-result, where a GUID URL alone cannot establish a project name.
 
 Re-run the same command to edit setup. All valid configuration updates are
 allowed, including context, checkout, organization and branch-user changes,
@@ -579,19 +563,22 @@ captured reply returns `wait` with `controller report` as its recovery. An
 invoked provider write whose result is unknown is read back, never created a
 second time.
 
-After explicit conversation selection, an invoked native mutation keeps its
-call, target, tool binding and result. `controller tool-state` and
-`tool-submit` recover that earlier effect; `run` cannot prepare another create
-for it. Use the returned pending-call instructions or `controller reconcile`
-to read the returned ID.
+Azure DevOps writes on work (PR create, autocomplete) work the same way: an
+`ado-write` reply names the call, and `controller report` records what it
+returned. The postToolUse hook keeps the reply of an issued call, so a lost turn
+does not lose its ID. A write whose outcome is unknown gets a `lookup` reply
+naming the read (the item tag, the PR source branch) instead of a second write.
+Autocomplete is not a merge: the merge is recorded when `controller check`
+reports the PR completed.
 
-`controller schedule` supports `prepare`, `inventory`, `reconcile`, `register`,
-`bind`, `observations`, `check`, `suspend` and `stop`. `observations` reads the
-selected watch's timer-hook payloads; pass one in `check`'s `timer`. Without a
-timer source, check manually (omit `timer`). A retired watch generation never
-acts, a timer is never a human answer, and an uncertain registration never
-leads to a duplicate. Supported JSON/MCP result shapes are documented in
-[the native transport reference](skills/controller/native-tools.md).
+`controller check` takes what the agent read in Azure DevOps (`signals.pr`, or
+`signals.workItem` and `signals.hld` comments) as given; approving votes and
+passing policies approve the PR gate and new feedback sends it to repair.
+`controller watch` prepares one fixed-interval timer for work that waits on
+other people (`prepare` returns the `manage_schedule` call, `bind` records
+its ID, `stop` retires it). Each tick's prompt names the reads and the check to
+run; a tick for a watch that has ended replies `stopped`, and a check after the
+work stops waiting returns `stopSchedule`. A timer is never a human answer.
 
 ### Local work foundation
 

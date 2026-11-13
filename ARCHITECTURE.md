@@ -353,8 +353,9 @@ request's durable UUID, without ADO or a synthetic parent. New enrollment carrie
 its exact `intakeRequestId`, making interrupted replay distinct from an existing
 legacy workflow. Existing work keeps its historical progress and profile.
 Selection uses the shared profile compiler and engine open/plan-revision owner;
-there is no second route/size classifier. `controller.ts` and `providerBridge.ts`
-provide bounded public/host invocation and capture. No HTTP client is present.
+there is no second route/size classifier. `controller start` builds the Create
+preview from configuration and the answers (`directPreview`); the agent makes the
+Azure DevOps calls (`adoDirect.ts`). No HTTP client is present.
 | [setupPrompt.ts](scripts/lib/setupPrompt.ts) | Line-oriented terminal IO, cancellation and concrete input examples. |
 | [setup.ts](scripts/lib/setup.ts) | Add/Edit/Remove collection loops, Add-another prompts and final review/save. |
 | [discovery.ts](scripts/lib/discovery.ts) | Escaped scoped discovery queries, independent assignment queries and paging validation. |
@@ -439,15 +440,14 @@ authoring-work engine journals and immutable adopted-rule sources.
 
 | Surface | Owner |
 |---|---|
-| [`controller.ts`](scripts/lib/controller.ts) | Canonical `asdf.js controller` prepare/run/report/respond/reconcile, worker/reviewer return capture, scope history, current-key fact classification, native association/handoff and local PR manual continuation. Worker replies and answers are reported as given. |
+| [`controller.ts`](scripts/lib/controller.ts) | Canonical `asdf.js controller` start/prepare/run/report/respond/reconcile/check/watch. `settle` runs every step that needs neither the person nor a worker and stops at a question, an Azure DevOps call, a worker or a wait. Worker/reviewer and write-reply capture, native association/handoff. Worker replies, answers and reads are taken as given. |
 | [`controllerReturn.ts`](scripts/lib/controllerReturn.ts) | Lenient parsing of stage/reviewer finals: JSON in prose or a fence, unknown fields ignored, paths fingerprinted, a missing failure source or question target filled in. Start acknowledgements are not terminal results. |
 | [`nativeHookInput.ts`](scripts/lib/nativeHookInput.ts) | Extensible host-envelope projection and nonblocking capture diagnostics. Engine command schemas remain strict; original capture bytes retain unconsumed metadata. |
 | [`engineNativeChat.ts`](scripts/lib/engineNativeChat.ts) | Conversation selection, scoped prompt/form observations and request-to-work association. No lifetime work/session lock or timestamp-based approval. |
-| [`providerBridge.ts`](scripts/lib/providerBridge.ts) | Checks the selected bridge's discovered arguments before start; keeps calls, create/link fields and ID-based reconciliation. Results are taken as returned; a result about another target is refused and an uncertain write is read back. No new native transport, HTTP client or hardcoded server prefix. |
-| [`nativeTools.ts`](scripts/lib/nativeTools.ts) | Public discovered-tool binding, host capture (large results read from the host's saved file) and the conductor's provider projection, taken as given. One decoder interprets direct JSON and coherent MCP structured/text lanes; failed/unknown outcomes and actual operation IDs survive normalization failure. Exact effect/call lineage prevents duplicate mutations across explicit selection and permits recovery of that earlier result without changing its session or target. |
-| [`nativeScheduleResult.ts`](scripts/lib/nativeScheduleResult.ts) | Bounded source-bound scheduler row/identity/completeness interpretation after that shared decoder. Diagnostics, contradictory/failed/truncated sources and invented projection facts remain unresolved; rejection does not freeze normalization. |
-| [`nativeScheduler.ts`](scripts/lib/nativeScheduler.ts) | Selected-session transport rotation/history, complete actual inventory and own retired-ID cancellation, original timer capture/read/check claims and fresh per-observation native reads. Numeric/local watch owners retain cadence/generation; unavailable tools remain truthful manual continuation. |
-| [`watchTimer.ts`](scripts/lib/watchTimer.ts) | Exact version-2 timer marker parsing and scoped prompt construction; timer observations are not human decisions. |
+| [`commandCatalog.ts`](scripts/lib/commandCatalog.ts) | The public commands in one table: per-command help, the `expected` input in argument errors, the field lists the parsers accept and the exact `next` command in every reply. `tests/skill-playbooks.test.ts` runs the skills' commands against it. |
+| [`adoDirect.ts`](scripts/lib/adoDirect.ts) | The exact MCP call for each Azure DevOps write (item/Feature create, parent link, PR create, autocomplete), the read that looks up a write whose reply was lost (item tag, PR source branch) and the reads a watch tick makes. ASDF never calls Azure DevOps itself. |
+| [`intakeCache.ts`](scripts/lib/intakeCache.ts), [`intakeContext.ts`](scripts/lib/intakeContext.ts) | What intake remembers (`cache/intake.json`: identity, last destination, Features per team, team defaults) and the `ASDF_INTAKE` line the session-start hook injects. Advisory: stale data never blocks. |
+| [`watchTimer.ts`](scripts/lib/watchTimer.ts) | Exact version-2 timer marker parsing and the tick prompt (the reads and the `controller check` to run); timer prompts are not human decisions. |
 | [`controller`](skills/controller/SKILL.md) | Positive next/start/selected-worker/report/next contract, stopping at real waits. |
 | [`stage-worker`](skills/stage-worker/SKILL.md) | Only declared stage outputs/indexes; domain claims are not human/check receipts. |
 | [`contract-requirements`](skills/contract-requirements/SKILL.md) | Affected boundaries, ownership and compatibility requirements. |

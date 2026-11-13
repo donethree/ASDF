@@ -37,7 +37,12 @@ function isFullyQualified(path: string): boolean {
   return isAbsolute(path);
 }
 
+// One command validates the same context folder many times; its ancestors do
+// not change while it runs, so an existing folder's answer is remembered.
+const validatedContexts = new Map<string, string>();
 export function validateContextPath(contextPath: string): string {
+  const known = validatedContexts.get(contextPath);
+  if (known !== undefined) return known;
   if (!isFullyQualified(contextPath)) fail('ASDF_CONTEXT_NOT_ABSOLUTE', contextPath);
   const full = resolve(contextPath);
   for (let dir = full; ; dir = dirname(dir)) {
@@ -50,6 +55,7 @@ export function validateContextPath(contextPath: string): string {
     if (existsSync(join(dir, '.git'))) fail('ASDF_CONTEXT_INSIDE_REPO', `${full} resolves inside the git work tree ${dir}`);
     if (dirname(dir) === dir) break;
   }
+  if (existing === full) validatedContexts.set(contextPath, full);
   return full;
 }
 

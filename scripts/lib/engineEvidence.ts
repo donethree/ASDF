@@ -18,7 +18,6 @@ import { DOCUMENT_SENSORS, TOOL_SENSORS, evaluateSensors, sensorDefinitionHash, 
 import { loadWorkflow, applyEngineEvent } from './engine.ts';
 import { captureAdapterSource, adapterEvent } from './engineAdapters.ts';
 import { readSnapshot, readTransition, transitions } from './engineStore.ts';
-import { creationPreview, existingPreview, intakeRoots, parseProcess, validateItemObservation } from './backlogIntake.ts';
 
 // Only a real in-process execution supplies this admission capability. The
 // committed journal makes its exact receipt reusable across later processes.
@@ -205,36 +204,17 @@ function ticketFromEvent(snapshot: WorkflowSnapshot, event: EngineEvent): Action
     kind: a?.question ? 'ask' : 'run-stage', inputs: a?.inputs ?? [], target: a?.question?.target ?? null, effect: null };
 }
 
-export function admitIntakePreview(location: EngineLocation, snapshot: WorkflowSnapshot, proof: FileProof, requireRoot: boolean) {
-  const value = record(proofValue(location, proof), ['schemaVersion', 'kind', 'subject', 'process', 'items', 'identity', 'draft'], 'intake preview source');
+// The preview is built by controller start from configuration and the person's
+// answers; it is taken as given. The person confirms it before any write.
+export function admitIntakePreview(location: EngineLocation, snapshot: WorkflowSnapshot, proof: FileProof, _requireRoot: boolean) {
+  const value = record(proofValue(location, proof), ['schemaVersion', 'kind', 'subject', 'preview'], 'intake preview source');
   if (value.schemaVersion !== 2 || value.kind !== 'intake-preview' || !sameValue(value.subject, snapshot.subject)) {
     fail('ASDF_INTAKE_REQUEST', 'preview must be bound to this exact request');
   }
-  const process = parseProcess(proofValue(location, parseProof(value.process)));
-  const selected = value.draft?.existing ?? value.draft?.parent;
-  if (selected) {
-    const items = validateItemObservation(proofValue(location, parseProof(value.items)), process);
-    if (!items.some(i => sameValue(i, selected))) fail('ASDF_INTAKE_SCOPE', 'parent/selection differs from the actual source-bound item read');
-  } else if (value.items !== undefined) fail('ASDF_INTAKE_INVALID', 'unexpected item read for a parentless creation');
-  // Identity is creation-only. Ordinary selection/history must not acquire a
-  // global current-user lookup or an eager unrelated provider prerequisite.
-  let identity: unknown;
-  if (!value.draft?.existing && value.identity !== undefined) {
-    const observation = proofValue(location, parseProof(value.identity)) as import('./backlogIntake.ts').CurrentUserObservation;
-    const capture = observation?.source?.capture;
-    identity = { observation, capture: capture === undefined ? undefined : proofValue(location, parseProof(capture)) };
-  }
-  const preview = value.draft?.existing
-    ? (record(value.draft, ['existing'], 'existing selection'), existingPreview(process, value.draft.existing))
-    : creationPreview(process, value.draft, identity);
-  if (requireRoot && !intakeRoots().destinations.some(d => d.id === preview.destination.id)) {
-    fail('ASDF_INTAKE_STALE', 'configured destination changed; choose a current root before mutation');
-  }
-  const selection = snapshot.plan.mode === 'request' ? snapshot.plan.selection : null;
-  if (preview.kind === 'task' && !(preview.existing?.parentId ?? preview.parent?.id)
-    && selection?.profile !== 'express' && selection?.options.variant !== 'small') {
-    fail('ASDF_INTAKE_PARENT', 'complex tracked Tasks/Bugs need their actual governing parent; local work does not');
-  }
+  const preview = value.preview as import('./backlogIntake.ts').IntakePreview;
+  if (!preview || typeof preview !== 'object' || !Array.isArray(preview.recipe) || !preview.recipe.length
+    || typeof preview.title !== 'string' || typeof preview.type !== 'string' || typeof preview.destination?.org !== 'string'
+    || typeof preview.destination?.project !== 'string') fail('ASDF_INTAKE_INVALID', 'the preview needs its destination, type, title and steps');
   return preview;
 }
 export function captureSensorResults(context: SensorContext, stage: import('./workflowTypes.ts').CompiledStage, inputs: SensorInputs): FileProof[] {

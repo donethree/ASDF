@@ -1,39 +1,41 @@
 // One bounded action per invocation. Routing and admission stay in the engine;
 // the host executes the selected instructions and returns its actual result.
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { isAbsolute, join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { runEngine, loadWorkflow } from './engine.ts';
+import { runEngine, loadWorkflow, requestIdFor } from './engine.ts';
 import { fingerprint, verifyProof, verifyArtifact, designReviewContext } from './engineEvidence.ts';
 import { requestLocation, workLocation, readSnapshot, readTransition, enginePath } from './engineStore.ts';
 import { atomicJson, atomicText, withDirectoryGuard } from './localState.ts';
-import { contextPath, getSettings } from './settings.ts';
+import { contextPath, getSettings, getConfig } from './settings.ts';
 import { workExecutionContext } from './execution.ts';
 import { resolveWork } from './work.ts';
-import { adoptIntake, executeLocalIntake, intakeRoots } from './backlogIntake.ts';
+import { adoptIntake, executeLocalIntake, directPreview, teamDestination, type StartAdo } from './backlogIntake.ts';
 import { canonical, hashContent } from './harness.ts';
-import { AsdfError, fail } from './util.ts';
+import { AsdfError, fail, isObject } from './util.ts';
 import { record, parseSubject, parseProof, string, type ActionTicket, type Directive,
   type EngineEvent, type FileProof, type Subject } from './engineTypes.ts';
 import type { WorkExecutionContext } from './execution.ts';
 import type { ResolvedBinding } from './workflowTypes.ts';
-import { intakeBridge, providerEffectBridge, preflightProviderEffect, argumentsFor, type McpRuntime } from './providerBridge.ts';
 import { FACT_NAMES } from './harness.ts';
 import { handoffSession, type SessionHost } from './sessionResume.ts';
-import { prepareLocalPRWait, readLocalPRWatch, localPRWatchActions, enterLocalPRCheck, finishLocalPRCheck,
-  validateLocalPRResume, type LocalPRTarget } from './localPRWatch.ts';
-import type { LiveKey } from './liveWatch.ts';
+import { prepareLocalPRWait, readLocalPRWatch, bindLocalPRSchedule, stopLocalPRWatch } from './localPRWatch.ts';
+import { readLiveWatch } from './liveWatch.ts';
+import { prepareLiveWait, bindLiveSchedule, stopLiveWatch } from './liveContinuation.ts';
 import { findRepoSkills } from './repoSkills.ts';
 import { graphHash } from './engineTransitions.ts';
 import { selectedConversation, publishConversationIndex, promptPayload, retainPrompt, retainSelectedPrompt, retainSelectionEntry,
   conversationIndexMatches, originalConversationEntry, retainFormResponse, originalPromptText, formAction } from './engineNativeChat.ts';
 import { parseHostReturn, nativeTaskReturn, backgroundAgentId, hasFinalResult } from './controllerReturn.ts';
-import { registerNativeTools, nativeRuntime, nativeTools, nativeJob, nativeNeeded, captureNativeTool,
-  startNativeTool, nativeToolState, submitNativeTool } from './nativeTools.ts';
-import { nativeSchedule, nativeRefresh, captureNativeTimer } from './nativeScheduler.ts';
-import { watchTimer } from './watchTimer.ts';
+import { timerPrompt, watchTimer } from './watchTimer.ts';
 import { hookPayload, toolPayload } from './nativeHookInput.ts';
+import { writeFor, lookupFor, writeResult, matchesWrite, readsFor, type AdoWrite } from './adoDirect.ts';
+import { readIntakeCache, updateIntakeCache, featureRows, teamKey } from './intakeCache.ts';
+import { itemPath } from './itemStore.ts';
+import { setItemRepo } from './items.ts';
+import { nextFor, helpFor, groupHelp, expectedFor, fieldsOf, ENTRY, type Next } from './commandCatalog.ts';
+import { jsonInput, wantsHelp } from './cliInput.ts';
 
 type RunDirective = Extract<Directive, { kind: 'run-stage' }>;
 export interface Invocation {
@@ -60,10 +62,7 @@ export interface StageReturn {
 }
 export interface ReviewReturn { verdict: 'pass' | 'fail'; findings: string[]; report: string }
 export interface ControllerHost {
-  provider?: McpRuntime;
   session?: SessionHost;
-  observation?: (subject: Subject) => Promise<{ original: unknown; observation: unknown; nativeCallId?: string }>;
-  readPR?: (workKey: string, key: LiveKey, target: LocalPRTarget) => Promise<{ engineObservation: unknown; watchObservation: unknown }>;
   executeInstructions?: (invocation: Invocation) => Promise<HostReturn>;
   workers?: Record<string, (invocation: Invocation) => Promise<HostReturn>>;
   skills?: Record<string, (invocation: Invocation) => Promise<void>>;
@@ -164,11 +163,14 @@ function workerExecutor(d: RunDirective, host: ControllerHost) {
   }
   return execute;
 }
+const DIRECT_WRITES = ['create-ado-work', 'link-ado-parent', 'create-pr', 'merge-pr'];
 function preflight(d: RunDirective, host?: ControllerHost, native?: NativeCapabilities) {
   const bindings = d.bindings, effect = d.ticket.effect;
   if (effect && ['create-local-work', 'adopt-ado-work'].includes(effect.operation)) return;
   if (effect) {
-    if (native) fail('ASDF_CONTROLLER_CAPABILITY', 'native effect transport requires its actual selected provider route; a task is not a replacement');
+    // The agent makes this Azure DevOps call itself and reports what it returned.
+    if (DIRECT_WRITES.includes(effect.operation) && !host?.effect && !host?.effects) return;
+    if (native) fail('ASDF_CONTROLLER_CAPABILITY', 'this step changes Azure DevOps or git; run it with controller run');
     effectExecutor(d, host ?? {});
     return;
   }
@@ -258,8 +260,7 @@ export function prepareController(subject: Subject, base?: string, host?: Contro
     const started = engine('start', subject, d.ticket);
     if (started.directive?.kind === 'reconcile') return { status: 'reconcile', directive: started.directive };
     presentQuestion(subject, d);
-    return { status: 'question', directive: d, ticket: started.ticket,
-      ...(d.stageId === 'tracking-choice' ? { roots: intakeRoots() } : {}) };
+    return { status: 'question', directive: d, ticket: started.ticket };
   }
   for (const path of execution ? [...execution.instructions.root, ...execution.instructions.scoped] : []) {
     context.push({ kind: execution!.instructions.scoped.includes(path) ? 'repository-scoped-candidate' : 'repository-instruction',
@@ -410,16 +411,30 @@ export async function completeController(invocation: Invocation, worker: FilePro
 }
 // The conductor hands in what the worker returned, for example when no hook
 // captured the task's reply. The stage moves on exactly as if it had been captured.
-export async function reportController(input: unknown): Promise<any> {
-  const v = record(input, ['subject', 'actionId', 'result'], 'worker result'), subject = parseSubject(v.subject);
+export async function reportController(input: unknown, native?: NativeCapabilities): Promise<any> {
+  const v = record(input, fieldsOf('report').filter(f => f !== 'native'), 'worker result'), subject = parseSubject(v.subject);
   const snapshot = readSnapshot(location(subject));
   const running = Object.values(snapshot?.stages ?? {}).find(a => a.state === 'running' && (v.actionId === undefined || a.actionId === v.actionId));
   const actionId = running?.actionId;
   if (!actionId || !existsSync(pathFor(subject, actionId, 'invocation.json'))) {
+    // A result for a step that already moved on changes nothing.
+    if (v.actionId !== undefined && Object.values(snapshot?.effects ?? {}).some(e => e.actionId === v.actionId && e.status === 'confirmed')) {
+      return settle(subject, native);
+    }
     fail('ASDF_CONTROLLER_REPORT', 'no prepared stage is running for this result; run engine next to see the current step');
   }
   const i = saved(subject, actionId);
-  if (i.ticket.effect) fail('ASDF_CONTROLLER_REPORT', 'this step changes Azure DevOps or git; run controller reconcile to read its actual outcome');
+  if (i.ticket.effect) {
+    if (!DIRECT_WRITES.includes(i.ticket.effect.operation)) fail('ASDF_CONTROLLER_REPORT', 'this step is ASDF\'s own; run controller reconcile to finish it');
+    const captured = pathFor(subject, actionId, 'write.return.json');
+    if (v.result === undefined || v.result === null) {
+      if (!existsSync(captured)) fail('ASDF_CONTROLLER_REPORT', 'give what the call returned as result, for example {"outcome":"confirmed","id":<id>}');
+      return reportWrite(subject, i, JSON.parse(readFileSync(captured, 'utf8')).result, native);
+    }
+    // Kept first, so an interrupted report is finished by reconcile, not redone.
+    if (!existsSync(captured)) atomicJson(captured, { schemaVersion: 2, kind: 'write-return', observedAt: new Date().toISOString(), result: v.result });
+    return reportWrite(subject, i, v.result, native);
+  }
   if (v.result === undefined || v.result === null) fail('ASDF_CONTROLLER_REPORT', 'give the worker\'s final reply as result');
   const text = typeof v.result === 'string' ? v.result : JSON.stringify(v.result);
   const path = pathFor(subject, actionId, `worker.return-${randomUUID()}.json`);
@@ -462,14 +477,6 @@ export function recoverNotInvoked(subject: Subject, actionId: string) {
 }
 export async function runController(subject: Subject, host: ControllerHost = {}, base?: string): Promise<any> {
   promoteRequestConversation(subject);
-  if (!host.effect && host.provider) {
-    const d: Directive = engine('next', subject);
-    if (d.kind === 'run-stage' && d.ticket.effect && !customizedEffect(d.bindings)
-      && !['create-local-work', 'adopt-ado-work'].includes(d.ticket.effect.operation)) {
-      await preflightProviderEffect(d.ticket.effect, host.provider);
-    }
-    host = { ...host, effect: (i, reconcile) => providerEffectBridge(i, reconcile, host.provider!) };
-  }
   const prepared = prepareController(subject, base, host);
   if (prepared.status !== 'prepared') return prepared;
   const i = prepared.invocation as Invocation, t = i.ticket;
@@ -500,7 +507,6 @@ function reportEffect(i: Invocation, proof: FileProof) {
 }
 export async function reconcileController(subject: Subject, host: ControllerHost = {}): Promise<any> {
   promoteRequestConversation(subject);
-  if (!host.effect && host.provider) host = { ...host, effect: (i, reconcile) => providerEffectBridge(i, reconcile, host.provider!) };
   let d: Directive = engine('next', subject);
   if (d.kind === 'reconcile' && d.operation === 'recover') {
     const recovered = engine('recover', subject);
@@ -544,6 +550,11 @@ export async function reconcileController(subject: Subject, host: ControllerHost
         { effectId: effect.effectId, outcome: value.outcome, returnedId: value.returnedId, source: proof }, `reconcile-${proof.sha256}`) });
       return { status: 'reported', mutation, directive: engine('next', subject) };
     }
+    if (DIRECT_WRITES.includes(effect.operation)) {
+      const captured = pathFor(subject, actionId, 'write.return.json');
+      if (existsSync(captured) && effect.status === 'prepared') return reportWrite(subject, i, JSON.parse(readFileSync(captured, 'utf8')).result);
+      return lookupReply(subject, i);
+    }
     return { status: 'reconcile', directive: d };
   }
   const capture = pathFor(subject, actionId, 'worker.return.json');
@@ -552,11 +563,12 @@ export async function reconcileController(subject: Subject, host: ControllerHost
     recovery: { operation: 'controller report', subject, actionId } };
 }
 export function captureUserPrompt(input: unknown): { proof: FileProof } | null {
-  if (watchTimer((input as any)?.prompt)) { captureNativeTimer(input); return null; }
+  // A timer is ASDF's own prompt, not the person's words.
+  if (watchTimer((input as any)?.prompt)) return null;
   return retainSelectedPrompt(input);
 }
 export function selectControllerConversation(input: unknown) {
-  const v = record(input, ['subject', 'observation', 'sessionStart', 'entry'], 'explicit ASDF conversation selection'), subject = parseSubject(v.subject);
+  const v = record(input, fieldsOf('select-session'), 'explicit ASDF conversation selection'), subject = parseSubject(v.subject);
   const l = location(subject), snapshot = readSnapshot(l);
   if (!snapshot) fail('ASDF_ENGINE_BINDING', 'select an existing opened ASDF request or work');
   const captured = v.observation !== undefined ? retainPrompt(l, promptPayload(v.observation)) : retainSelectionEntry(l, v.sessionStart, v.entry);
@@ -598,14 +610,14 @@ export function bindControllerSession(input: unknown) {
     stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow' } as ActionTicket;
   return engine('observe', subject, { ...bind(t, 'observation', { source: fingerprint(source) }, `session-${raw.observerId}`) });
 }
-export function captureToolResult(input: unknown): { proof: FileProof; kind?: 'user-response' | 'started' } | null {
+export function captureToolResult(input: unknown): { proof: FileProof; kind?: 'user-response' | 'started' | 'write'; next?: Next } | null {
   const v = toolPayload(input);
   if (v.toolName === 'ask_user') {
     const captured = retainFormResponse(input);
     return captured ? { ...captured, kind: 'user-response' } : null;
   }
   if (v.toolName === 'read_agent') return captureAgentReply(v, input);
-  if (v.toolName !== 'task') return captureNativeTool(input);
+  if (v.toolName !== 'task') return captureWriteReply(v, input);
   let args = v.toolArgs;
   if (typeof args === 'string') {
     try { args = JSON.parse(args); }
@@ -642,7 +654,7 @@ export function prepareControllerReview(subject: Subject, _native?: NativeCapabi
   return { status: 'captured', next: 'controller reconcile', subject };
 }
 export function respondController(input: unknown): any {
-  const v = record(input, ['subject', 'questionId', 'targetHash', 'decision', 'answer', 'capture'], 'controller response'),
+  const v = record(input, fieldsOf('respond').filter(f => f !== 'native'), 'controller response'),
     subject = parseSubject(v.subject), l = location(subject), snapshot = readSnapshot(l)!;
   // The person's answer is taken as given. A dismissed or cancelled form is not an answer.
   let raw: any = null;
@@ -732,284 +744,416 @@ export function userCaptures(sessionId: string) {
   }
   return captures;
 }
-export async function liveController(input: unknown, host: ControllerHost) {
-  const v = record(input, ['workKey', 'threadId', 'rootWorkKey', 'operation', 'key'], 'local PR continuation');
-  const work = resolveWork(v.workKey);
-  if (work.ref.kind !== 'local') fail('ASDF_WORK_REFERENCE', 'use the existing numeric live adapters for ADO work');
-  let watch = v.operation === 'prepare' ? prepareLocalPRWait(work, v.threadId, v.rootWorkKey) : readLocalPRWatch(work);
-  if (!watch) fail('ASDF_LIVE_STALE', 'prepare this actual PR wait first');
-  let scheduling: 'available' | 'unavailable' = 'unavailable';
-  if (loadWorkflow(work).snapshot.nativeConversation) {
+// Direct flow. `start` takes every intake answer at once; `settle` then runs
+// every step that needs neither the person nor a worker (local creation,
+// enrollment, the work's intake record, opening a question) and stops at the
+// first thing that does: a question, an Azure DevOps call, a worker or a wait.
+// Every reply names its exact next command.
+function reply(subject: Subject, status: string, directive: Directive | null, extra: Record<string, unknown> = {}) {
+  const next = 'next' in extra ? extra.next : nextFor(subject, directive);
+  return { status, subject, ...(subject.kind === 'work' ? { workKey: subject.key } : {}), ...extra, directive, next: next ?? null };
+}
+function workerNext(subject: Subject, prepared: any): Next {
+  return { command: 'task', input: { agent_type: prepared.invocation?.native?.agentType ?? 'general-purpose',
+    prompt: `<the stage instructions>\n${prepared.invocationMarker}\n${prepared.captureMarker}` },
+  say: `Run the worker with the task tool; keep the two ASDF_ lines in its prompt. When it returns, run ${ENTRY} controller reconcile -Json ${JSON.stringify(JSON.stringify({ subject }))}.` };
+}
+type RequestPlan = Extract<import('./engineTypes.ts').EnginePlan, { mode: 'request' }>;
+export async function settle(start: Subject, native?: NativeCapabilities): Promise<any> {
+  let subject = start, origin: RequestPlan | null = null;
+  const notes: string[] = [];
+  for (let step = 0; step < 16; step++) {
+    const d: Directive = nextController(subject);
+    if (d.kind === 'done' && subject.kind === 'request' && d.outcome === 'request-resolved') {
+      const plan = readSnapshot(location(subject))?.plan;
+      origin = plan?.mode === 'request' ? plan : null;
+      subject = { kind: 'work', key: d.workKey! };
+      const note = bindWorkspace(subject, origin);
+      if (note) notes.push(note);
+      continue;
+    }
+    const extra = notes.length ? { notes } : {};
+    if (d.kind === 'ask') {
+      const prepared = prepareController(subject);
+      if (prepared.status === 'question') return reply(subject, 'question', engine('next', subject), extra);
+      return reply(subject, prepared.status, prepared.directive, extra);
+    }
+    if (d.kind === 'run-stage' && d.ticket.effect) {
+      const op = d.ticket.effect.operation;
+      if (op === 'create-local-work' || op === 'adopt-ado-work') { await runController(subject); continue; }
+      if (DIRECT_WRITES.includes(op)) return { ...issueWrite(subject), ...extra };
+      return reply(subject, 'run-stage', d, extra);
+    }
+    // Work that start created has its request recorded already; other work's
+    // intake stage keeps its worker.
+    if (d.kind === 'run-stage' && subject.kind === 'work' && d.stageId === 'intake' && origin) { completeWorkIntake(subject, d, origin); continue; }
+    if (d.kind === 'run-stage' && native) {
+      const prepared = prepareController(subject, undefined, undefined, native);
+      return prepared.status === 'prepared' ? { ...prepared, subject, ...extra, next: workerNext(subject, prepared) }
+        : reply(subject, prepared.status, prepared.directive, extra);
+    }
+    if (d.kind === 'reconcile' && d.operation === 'observe-effect') {
+      const effect = readSnapshot(location(subject))!.effects[d.id!];
+      if (effect && ['create-local-work', 'adopt-ado-work'].includes(effect.operation)) { await reconcileController(subject); continue; }
+      if (effect && DIRECT_WRITES.includes(effect.operation)) return { ...(await reconcileController(subject)), ...extra };
+    }
+    return reply(subject, d.kind, d, extra);
+  }
+  fail('ASDF_CONTROLLER_LOOP', 'the work kept moving without a stop; run engine status to see where it stands');
+}
+// The work's own intake stage records what the person asked for; start already
+// has every answer, so it completes without a worker.
+function completeWorkIntake(subject: Subject, d: RunDirective, origin: RequestPlan | null) {
+  const work = resolveWork((subject as { key: string }).key), started = engine('start', subject, d.ticket);
+  const t: ActionTicket = started.ticket ?? d.ticket, intake = origin?.intake;
+  const value = { schemaVersion: 2, kind: 'scoped-request', workKey: work.key, title: work.title, scope: origin?.entry ?? work.title,
+    ...(origin?.entry ? { entry: origin.entry } : {}), tracking: work.ref.kind, profile: work.profile, delivery: work.delivery.mode,
+    ...(work.ref.kind === 'ado' ? { ado: { org: work.ref.org, id: work.ref.id, ...(intake ? { type: intake.preview.type,
+      parentId: intake.featureId ?? intake.preview.parent?.id ?? intake.preview.existing?.parentId ?? null } : {}) } } : {}),
+    recordedAt: new Date().toISOString() };
+  const outputs = d.outputs.map(o => {
+    if (!existsSync(o.path)) atomicJson(o.path, value);
+    return fingerprint(o.path);
+  });
+  const s = readSnapshot(location(subject))!;
+  engine('report', subject, { ...bind(t, 'stage-result', { outcome: 'complete', outputs, evidence: [], sensorInputs: { indexes: [] } },
+    'intake-recorded'), expectedRevision: s.revision });
+}
+const samePath = (a: string, b: string) => a.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase() === b.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+function bindWorkspace(subject: Subject, origin: RequestPlan | null): string | null {
+  if (subject.kind !== 'work' || !origin?.workspacePath || origin.tracking !== 'ado') return null;
+  const work = resolveWork(subject.key);
+  if (work.ref.kind !== 'ado' || work.repository) return null;
+  const found = ((getConfig()?.workspaces ?? []) as { path: string; repo?: string; name?: string; org?: string; project?: string }[])
+    .find(w => samePath(w.path, origin.workspacePath!));
+  if (!found) return `The repository at ${origin.workspacePath} is not a configured workspace; bind it before implementation.`;
+  try { setItemRepo(work.ref.id, found.repo ?? found.name ?? '', found.org, found.project); return null; }
+  catch (error) { return `The repository could not be bound yet (${(error as Error).message}).`; }
+}
+
+function writeIndex(subject: Subject, actionId: string) {
+  return join(contextPath(), 'host-captures', 'writes', `${hashContent(canonical({ subject, actionId })).slice(0, 32)}.json`);
+}
+function issueWrite(subject: Subject, options: { targetRefName?: string } = {}) {
+  const prepared = prepareController(subject);
+  if (prepared.status !== 'prepared') return reply(subject, prepared.status, prepared.directive);
+  const i = prepared.invocation as Invocation;
+  markInvoked(i);
+  const write = writeFor(subject, readSnapshot(location(subject))!, i.ticket.effect!, options);
+  atomicJson(writeIndex(subject, i.ticket.actionId), { schemaVersion: 2, kind: 'pending-write', subject, actionId: i.ticket.actionId, match: write.match });
+  return writeReply(subject, i.ticket.actionId, write);
+}
+function writeReply(subject: Subject, actionId: string, write: AdoWrite) {
+  return { status: 'ado-write', subject, ...(subject.kind === 'work' ? { workKey: subject.key } : {}), actionId,
+    tool: write.call.tool, arguments: write.call.arguments, ...(write.before ? { before: write.before } : {}),
+    ...(write.fill ? { fill: write.fill } : {}), say: write.say,
+    next: { command: `${ENTRY} controller report -Json`, input: { subject, actionId, result: { outcome: 'confirmed', id: '<the ID it returned>' } },
+      say: 'If the call failed, report {"outcome":"not-applied"} and it runs again; if you cannot tell whether it happened, report {"outcome":"uncertain"} and ASDF looks it up.' } };
+}
+function lookupReply(subject: Subject, i: Invocation) {
+  const look = lookupFor(subject, readSnapshot(location(subject))!, i.ticket.effect!);
+  return { status: 'lookup', subject, ...(subject.kind === 'work' ? { workKey: subject.key } : {}), actionId: i.ticket.actionId,
+    reads: look.reads, say: `This change may already have happened, so look before doing it again. ${look.say}`,
+    next: { command: `${ENTRY} controller report -Json`, input: { subject, actionId: i.ticket.actionId, result: { outcome: '<confirmed|not-applied>', id: '<the ID the read found>' } } } };
+}
+async function reportWrite(subject: Subject, i: Invocation, raw: unknown, native?: NativeCapabilities) {
+  const effect = i.ticket.effect!, op = effect.operation, r = writeResult(raw), s = readSnapshot(location(subject))!;
+  let outcome = r.outcome, id = r.id;
+  if (op === 'link-ado-parent' && id === null && s.plan.mode === 'request') id = s.plan.intake?.returnedId ?? null;
+  if (op === 'merge-pr') {
+    if (id === null && subject.kind === 'work') { const w = resolveWork(subject.key); id = w.delivery.mode === 'pr' ? w.delivery.prId : null; }
+    // Autocomplete is not a merge: the merge is recorded when a read shows it completed.
+    if (outcome === 'confirmed' && String(r.result.status ?? '').toLowerCase() !== 'completed') outcome = 'uncertain';
+  }
+  if (outcome === 'confirmed' && id === null) fail('ASDF_CONTROLLER_REPORT', 'give the ID the call returned, as {"outcome":"confirmed","id":<id>}; if it failed, {"outcome":"not-applied"}');
+  const path = pathFor(subject, i.ticket.actionId, `write-result-${randomUUID()}.json`);
+  atomicJson(path, { schemaVersion: 2, kind: 'effect-observation', subject, effectId: effect.effectId, operation: op, outcome, returnedId: id,
+    result: { ...r.result, ...(id !== null ? { id } : {}), ...(op === 'merge-pr' && outcome === 'confirmed' ? { status: 'completed' } : {}) },
+    observedAt: new Date().toISOString() });
+  const proof = fingerprint(path), a = s.stages[i.ticket.stageId];
+  engine('report', subject, { schemaVersion: 2, eventId: `${i.ticket.actionId}:write-${proof.sha256.slice(0, 16)}`, subject,
+    expectedRevision: s.revision, graphHash: graphHash(s.plan), stageId: i.ticket.stageId, attemptId: a.attemptId, actionId: a.actionId,
+    kind: 'effect-result', effectId: effect.effectId, outcome, returnedId: id, source: proof });
+  const index = writeIndex(subject, i.ticket.actionId);
+  if (existsSync(index)) rmSync(index, { force: true });
+  return settle(subject, native);
+}
+// The hook keeps the reply of an issued Azure DevOps call, so a lost turn never
+// loses the ID it returned.
+function captureWriteReply(v: ReturnType<typeof toolPayload>, input: unknown): { proof: FileProof; kind: 'write'; next: Next } | null {
+  if (!getSettings() || v.agentId || v.parentAgentId || typeof v.toolName !== 'string') return null;
+  const dir = join(contextPath(), 'host-captures', 'writes');
+  if (!existsSync(dir)) return null;
+  const text = v.toolResult?.textResultForLlm ?? v.toolResult ?? null;
+  for (const name of readdirSync(dir).filter(n => n.endsWith('.json'))) {
+    let pending: any;
+    try { pending = JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch { continue; }
+    if (!matchesWrite(pending.match, v.toolName, v.toolArgs)) continue;
+    const subject = parseSubject(pending.subject);
+    const effect = Object.values(readSnapshot(location(subject))?.effects ?? {}).find(e => e.actionId === pending.actionId);
+    if (effect?.status !== 'prepared' || writeResult(text).id === null) return null;
+    const path = pathFor(subject, pending.actionId, 'write.return.json');
+    if (!existsSync(path)) atomicJson(path, { schemaVersion: 2, kind: 'write-return', observedAt: new Date().toISOString(), tool: v.toolName,
+      result: text, original: { route: 'postToolUse', payload: input } });
+    return { proof: fingerprint(path), kind: 'write', next: { command: `${ENTRY} controller report -Json`, input: { subject, actionId: pending.actionId } } };
+  }
+  return null;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function asUuid(value: string) {
+  if (UUID.test(value)) return value.toLowerCase();
+  const h = hashContent(value);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+export interface StartInput {
+  intentId: string; title: string; entry?: string; sessionStart?: unknown; tracking: 'local' | 'ado';
+  profile: string; delivery?: 'local' | 'pr'; workspacePath?: string; ado?: StartAdo;
+  featureCache?: { team: string; items: unknown[] }; native?: NativeCapabilities;
+}
+// Opens the work from every intake answer at once. Local work is created
+// straight away; Azure DevOps work stops once, at the Create preview.
+export async function startController(input: unknown): Promise<any> {
+  const v = record(input, fieldsOf('start'), 'start') as StartInput;
+  const intentId = string(v.intentId, 'intentId (a new UUID for this piece of work)'), title = string(v.title, 'title');
+  if (!['local', 'ado'].includes(v.tracking)) fail('ASDF_CONTROLLER_ARGUMENT', 'tracking is local or ado');
+  if (v.entry !== undefined && typeof v.entry !== 'string') fail('ASDF_CONTROLLER_ARGUMENT', "entry is the person's whole message, as text");
+  const delivery = v.tracking === 'ado' ? 'pr' : v.delivery ?? 'local';
+  if (!['local', 'pr'].includes(delivery)) fail('ASDF_CONTROLLER_ARGUMENT', 'delivery is local or pr');
+  if (v.tracking === 'ado' && !isObject(v.ado)) fail('ASDF_CONTROLLER_ARGUMENT', 'Azure DevOps work needs ado: {team, type?, parent?|existing?}');
+  if (v.featureCache) {
+    const team = string(v.featureCache.team, 'featureCache.team'), key = teamCacheKey(team, v.ado?.project);
+    if (key) updateIntakeCache(c => ({ ...c, features: { ...c.features, [key]: { fetchedAt: new Date().toISOString(), items: featureRows(v.featureCache!.items) } } }));
+  }
+  if (v.ado?.existing) {
+    const dest = teamDestinationOrNull(v.ado.team, v.ado.project), id = Number(v.ado.existing.id);
+    if (dest && Number.isSafeInteger(id) && itemPath(id)) {
+      // Work ASDF already tracks just continues; nothing is created.
+      const subject: Subject = { kind: 'work', key: resolveWork(`ado:${dest.org}:${id}`).key };
+      if (v.sessionStart !== undefined) selectControllerConversation({ subject, sessionStart: v.sessionStart, entry: v.entry ?? title });
+      return settle(subject, v.native);
+    }
+  }
+  const eventId = `start-${intentId}`, subject: Subject = { kind: 'request', id: requestIdFor(eventId) };
+  const request = { title, tracking: v.tracking, selection: { profile: v.profile, options: { delivery } },
+    ...(v.workspacePath ? { workspacePath: v.workspacePath } : {}), ...(v.entry ? { entry: v.entry } : {}) };
+  if (!readSnapshot(location(subject))) engine('open', subject, { eventId, request });
+  if (v.sessionStart !== undefined && !readSnapshot(location(subject))?.nativeConversation) {
+    selectControllerConversation({ subject, sessionStart: v.sessionStart, entry: v.entry ?? title });
+  }
+  if (v.tracking === 'ado') {
+    let s = readSnapshot(location(subject))!;
+    // Until the person says Create, running start again with edited answers replaces the preview.
+    if (s.plan.mode === 'request' && !s.plan.intake?.authorized && !s.plan.resolvedWork && !s.plan.canceled) {
+      const selection = { profile: v.profile, options: { delivery } };
+      if (s.plan.selection && canonical({ profile: s.plan.selection.profile, options: { delivery: s.plan.selection.options.delivery } }) !== canonical(selection)) {
+        engine('compile', subject, { eventId: `start-selection-${hashContent(canonical({ intentId, selection, revision: s.revision })).slice(0, 32)}`,
+          request: subject.id, expectedRevision: s.revision, selection });
+        s = readSnapshot(location(subject))!;
+      }
+      const cache = readIntakeCache(), ado = v.ado!;
+      const key = teamCacheKey(ado.team, ado.project);
+      const known = { features: key ? cache.features?.[key]?.items ?? [] : [], teamDefaults: key ? cache.teamDefaults?.[key] : undefined,
+        adoIdentity: ado.assignee ?? (getConfig() as any)?.adoIdentity ?? cache.adoIdentity };
+      const preview = directPreview(intentId, title, v.entry, v.profile, ado, known);
+      if (s.plan.mode === 'request' && (!s.plan.intake || canonical(s.plan.intake.preview) !== canonical(preview))) {
+        const id = hashContent(canonical(preview)).slice(0, 32);
+        const path = enginePath(location(subject), 'engine', 'controller', `intake-preview-${id}.json`);
+        atomicJson(path, { schemaVersion: 2, kind: 'intake-preview', subject, preview });
+        engine('observe', subject, { schemaVersion: 2, eventId: `intake-preview-${id}-${s.revision}`, subject, expectedRevision: s.revision,
+          graphHash: graphHash(s.plan), stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow', kind: 'intake-preview', source: fingerprint(path) });
+      }
+      updateIntakeCache(c => ({ ...c, lastDestination: { team: ado.team, ...(ado.project ? { project: ado.project } : {}) },
+        ...(ado.assignee && !c.adoIdentity ? { adoIdentity: ado.assignee } : {}),
+        ...(key && (ado.areaPath || ado.iterationPath) ? { teamDefaults: { ...c.teamDefaults, [key]: { ...c.teamDefaults?.[key],
+          ...(ado.areaPath ? { areaPath: ado.areaPath } : {}), ...(ado.iterationPath ? { iterationPath: ado.iterationPath } : {}) } } } : {}) }));
+    }
+  } else updateIntakeCache(c => ({ ...c, lastDestination: { local: true } }));
+  return settle(subject, v.native);
+}
+function teamDestinationOrNull(team: string, project?: string) {
+  try { return teamDestination(team, project); } catch { return null; }
+}
+function teamCacheKey(team: string, project?: string): string | null {
+  const dest = teamDestinationOrNull(team, project);
+  return dest && dest.scope.kind === 'team' ? teamKey(dest.org, dest.project, dest.scope.team) : null;
+}
+
+function watchOf(work: import('./work.ts').WorkContext) {
+  return work.ref.kind === 'ado' ? readLiveWatch(work.legacyId!) : readLocalPRWatch(work);
+}
+function stopWatch(work: import('./work.ts').WorkContext): { tool: string; arguments: Record<string, unknown> } | null {
+  const w = watchOf(work);
+  if (!w || w.status === 'stopped') return null;
+  const key = { watchId: w.watchId, generation: w.generation }, scheduleId = w.scheduleId;
+  if (work.ref.kind === 'ado') stopLiveWatch(work.legacyId!, key, ''); else stopLocalPRWatch(work, key);
+  return scheduleId ? { tool: 'manage_schedule', arguments: { action: 'stop', id: scheduleId } } : null;
+}
+// What the agent read in Azure DevOps, taken as given.
+export async function checkController(input: unknown): Promise<any> {
+  const v = record(input, fieldsOf('check'), 'check'), subject = parseSubject(v.subject);
+  if (subject.kind !== 'work') fail('ASDF_CONTROLLER_ARGUMENT', 'a check belongs to work: give its work key');
+  const work = resolveWork(subject.key), watch = watchOf(work);
+  if (v.timer !== undefined) {
+    const t = record(v.timer, ['watchId', 'generation'], 'timer');
+    if (!watch || watch.status === 'stopped' || watch.watchId !== t.watchId || watch.generation !== t.generation) {
+      return { status: 'stopped', subject, workKey: work.key, say: 'This timer belongs to a watch that has ended. Stop its schedule (manage_schedule list, then stop the one with this watch).', next: null };
+    }
+  }
+  if (!isObject(v.signals)) fail('ASDF_CONTROLLER_ARGUMENT', 'give signals: what you read (pr, or workItem and hld comments)');
+  const signals = structuredClone(v.signals) as Record<string, any>;
+  if (signals.pr && signals.pr.id !== undefined && Number.isSafeInteger(Number(signals.pr.id))) signals.pr.id = Number(signals.pr.id);
+  if (signals.pr && typeof signals.pr.status === 'string') signals.pr.status = signals.pr.status.toLowerCase();
+  const target = work.ref.kind === 'ado' ? { org: work.ref.org, id: work.ref.id } : { prId: work.delivery.mode === 'pr' ? work.delivery.prId : null };
+  const l = location(subject), s = readSnapshot(l)!;
+  const path = enginePath(l, 'engine', 'controller', 'observations', `${randomUUID()}.json`);
+  atomicJson(path, { schemaVersion: 2, kind: 'provider-observation', subject, provider: 'ado', target, complete: v.complete !== false,
+    observedAt: new Date().toISOString(), signals });
+  const proof = fingerprint(path);
+  engine('observe', subject, { schemaVersion: 2, eventId: `check-${proof.sha256.slice(0, 32)}`, subject, expectedRevision: s.revision,
+    graphHash: graphHash(s.plan), stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow', kind: 'observation', source: proof });
+  const result = await settle(subject, v.native);
+  // A watch lasts only while the work waits on someone else.
+  if (!['question', 'wait', 'lookup'].includes(result.status)) {
+    const stop = stopWatch(resolveWork(work.key));
+    if (stop) return { ...result, stopSchedule: stop };
+  }
+  return result;
+}
+export function watchController(input: unknown) {
+  const v = record(input, fieldsOf('watch'), 'watch');
+  const work = resolveWork(string(v.workKey, 'work key')), subject: Subject = { kind: 'work', key: work.key };
+  if (v.operation === 'prepare') {
+    const sessionId = readSnapshot(location(subject))?.nativeConversation?.sessionId ?? null;
+    const threadId = asUuid(sessionId ?? work.key), root = resolveWork(v.rootWorkKey ?? work.key);
+    let w;
     try {
-      const bindings = nativeTools({ kind: 'work', key: work.key });
-      if (['schedule-list', 'schedule-create', 'schedule-stop'].every(op => bindings.filter(b => b.operation === op).length === 1)) scheduling = 'available';
-    } catch (e) { if ((e as any).code !== 'ASDF_PROVIDER_CAPABILITY') throw e; }
-  }
-  const key = v.key ?? { watchId: watch.watchId, generation: watch.generation };
-  if (v.operation === 'check') {
-    watch = enterLocalPRCheck(work, key);
-    if (!host.readPR) {
-      finishLocalPRCheck(work, key, null, undefined, true);
-      return { continuation: 'manual-only', reason: 'Actual PR read/scheduling capabilities are unavailable; continue manually.', mergeAuthorized: false };
+      w = work.ref.kind === 'ado' ? prepareLiveWait(work.legacyId!, '', threadId, root.legacyId ?? work.legacyId!)
+        : prepareLocalPRWait(work, threadId, root.key);
+    } catch (error) {
+      if (['ASDF_LIVE_NOT_WAITING', 'ASDF_LIVE_INVALID'].includes((error as any).code)) {
+        return { status: 'manual', subject, workKey: work.key, say: `Nothing to watch right now (${(error as Error).message}).`, next: null };
+      }
+      throw error;
     }
-    const actual = await host.readPR(work.key, key, watch.target);
-    const proof = pathFor({ kind: 'work', key: work.key }, `${key.watchId}:${key.generation}`, 'pr-read.json');
-    atomicJson(proof, actual.watchObservation);
-    validateLocalPRResume(work, key, fingerprint(proof));
-    const snapshot = loadWorkflow(work).snapshot;
-    const source = proof.replace(/\.json$/, '.engine.json');
-    atomicJson(source, actual.engineObservation);
-    const t = { schemaVersion: 2, eventId: randomUUID(), subject: snapshot.subject, expectedRevision: snapshot.revision,
-      graphHash: graphHash(snapshot.plan),
-      stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow' } as ActionTicket;
-    engine('observe', snapshot.subject, bind(t, 'observation', { source: fingerprint(source) }, `live-${fingerprint(source).sha256}`));
-    watch = finishLocalPRCheck(resolveWork(work.key), key, fingerprint(proof), undefined, scheduling === 'unavailable');
-  } else if (v.operation !== 'prepare') fail('ASDF_LIVE_INVALID', 'choose bounded prepare or check');
-  return { watch, ...localPRWatchActions(resolveWork(work.key), { watchId: watch.watchId, generation: watch.generation }, { scheduling }),
-    directive: engine('next', { kind: 'work', key: work.key }) };
+    if (w.status === 'armed' && w.scheduleId) return { status: 'scheduled', subject, workKey: work.key, watch: w, next: null };
+    const minutes = Number.isSafeInteger(v.intervalMinutes) && v.intervalMinutes > 0 ? v.intervalMinutes : 15;
+    const marker = { schemaVersion: 2 as const, kind: 'asdf-watch-tick' as const, workKey: work.key, sessionId: sessionId ?? 'unselected',
+      watchId: w.watchId, generation: w.generation, nonce: randomUUID() };
+    return { status: 'schedule', subject, workKey: work.key, tool: 'manage_schedule',
+      arguments: { action: 'create', interval: `${minutes}m`, prompt: timerPrompt(marker, readsFor(work)) },
+      next: { command: `${ENTRY} controller watch -Json`, input: { workKey: work.key, operation: 'bind', scheduleId: '<the schedule ID manage_schedule returned>' } } };
+  }
+  const w = watchOf(work);
+  if (v.operation === 'bind') {
+    const id = Number(v.scheduleId);
+    if (!w || w.status === 'stopped') fail('ASDF_LIVE_STALE', 'prepare the watch first');
+    const key = { watchId: w.watchId, generation: w.generation };
+    const bound = work.ref.kind === 'ado' ? bindLiveSchedule(work.legacyId!, '', key, id) : bindLocalPRSchedule(work, key, id);
+    return { status: 'scheduled', subject, workKey: work.key, watch: bound, next: null };
+  }
+  if (v.operation === 'stop') {
+    const stop = stopWatch(work);
+    return { status: 'stopped', subject, workKey: work.key, ...(stop ? { tool: stop.tool, arguments: stop.arguments } : {}), next: null };
+  }
+  fail('ASDF_CONTROLLER_ARGUMENT', 'operation is prepare, bind or stop');
 }
-export async function refreshController(subject: Subject, host: ControllerHost) {
-  if (!host.observation) fail('ASDF_CONTROLLER_CAPABILITY', 'actual selected-work/provider observation capability is unavailable; no assignment, approval or PR state was inferred');
-  const l = location(subject), returned = await host.observation(subject), observerId = randomUUID();
-  record(returned, ['original', 'observation', 'nativeCallId'], 'original provider return');
-  const original = enginePath(l, 'engine', 'controller', 'observations', `${observerId}.original.json`);
-  atomicJson(original, { schemaVersion: 2, kind: 'controller-provider-return', observerId,
-    callId: returned.nativeCallId ?? observerId, callIdSource: returned.nativeCallId ? 'native' : 'observer', result: returned.original });
-  const source = original.replace('.original.json', '.observation.json');
-  atomicJson(source, returned.observation);
-  immutableJson(original.replace('.original.json', '.normalization.json'), { schemaVersion: 2, kind: 'provider-normalization',
-    original: fingerprint(original), observation: fingerprint(source) });
-  const snapshot = readSnapshot(l)!;
-  const event = { schemaVersion: 2, eventId: `provider-${observerId}`, subject, expectedRevision: snapshot.revision,
-    graphHash: graphHash(snapshot.plan), stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow',
-    kind: 'observation', source: fingerprint(source) };
-  return { mutation: engine('observe', subject, event), directive: engine('next', subject) };
+
+export const CONTROLLER_HELP = `Every reply carries "next": the exact command (and JSON) to run after it.
+Input: -Json '<json>', -File <path>, or -File - to read stdin. An Adapter module (-Adapter <absolute path>) is only for tests and custom hosts.`;
+const ROUTINE_SUBJECT_OPS = ['prepare', 'run', 'reconcile', 'review-prepare'];
+// Whether the next step needs neither the person's answer nor a worker the
+// caller has not offered to run.
+function automatic(subject: Subject, native?: NativeCapabilities): boolean {
+  const d: Directive = engine('next', subject);
+  return d.kind === 'ask' || d.kind === 'done' && subject.kind === 'request' && d.outcome === 'request-resolved'
+    || d.kind === 'run-stage' && (!!d.ticket.effect || !!native);
 }
-async function nativeIntake(input: any) {
-  const subject: Subject = { kind: 'request', id: input.requestId };
-  const jobId = `intake:${hashContent(canonical(input))}`, path = nativeJob(subject, jobId);
-  if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8')).result;
-  const result = await intakeBridge(input, nativeRuntime(subject, jobId));
-  atomicJson(path, { schemaVersion: 2, kind: 'native-job-result', subject, jobId, result });
-  return result;
-}
-async function nativeEffect(subject: Subject, reconcile: boolean, base?: string) {
-  const l = location(subject);
-  let d: Directive = engine('next', subject), s = readSnapshot(l)!;
-  let effect = d.kind === 'run-stage' ? d.ticket.effect : d.kind === 'reconcile' ? s.effects[d.id] : null;
-  if (!effect || ['create-local-work', 'adopt-ado-work'].includes(effect.operation)) {
-    return reconcile ? reconcileController(subject) : runController(subject, {}, base);
-  }
-  if (subject.kind === 'work' && d.kind === 'run-stage' && ['create-pr', 'merge-pr'].includes(effect.operation)) {
-    await preflightProviderEffect(effect, nativeRuntime(subject, `pr-capability:${effect.effectId}`));
-    const marker = pathFor(subject, effect.actionId, `pr-preflight-${hashContent(s.nativeConversation!.selectionId)}.json`);
-    if (!existsSync(marker)) {
-      await nativePRTarget({ subject, targetRefName: s.prTarget!.targetRefName, refresh: true });
-      d = engine('next', subject); s = readSnapshot(l)!;
-      if (d.kind !== 'run-stage' || !d.ticket.effect) return { status: d.kind, directive: d };
-      effect = d.ticket.effect;
-      immutableJson(marker, { schemaVersion: 2, kind: 'native-pr-preflight', subject, actionId: effect.actionId,
-        selectionId: s.nativeConversation!.selectionId, binding: s.prTarget, observedRevision: s.revision });
-    }
-  }
-  const jobId = `${reconcile ? 'reconcile' : 'effect'}:${effect.effectId}${reconcile ? `:${s.revision}` : ''}`;
-  const runtime = nativeRuntime(subject, jobId, effect), resultPath = nativeJob(subject, jobId);
-  if (existsSync(resultPath)) return JSON.parse(readFileSync(resultPath, 'utf8')).result;
-  let i: Invocation;
-  if (d.kind === 'run-stage') {
-    await preflightProviderEffect(effect, runtime, true);
-    const prepared = prepareController(subject, base, { effect: async () => { throw new Error('native host executes the prepared tool, not this callback'); } });
-    if (prepared.status !== 'prepared') return prepared;
-    i = prepared.invocation;
-    markInvoked(i);
-  } else {
-    i = saved(subject, effect.actionId);
-    const dispatch = JSON.parse(readFileSync(pathFor(subject, effect.actionId, 'dispatch.json'), 'utf8'));
-    if (dispatch.state === 'not-invoked') return { status: 'not-invoked',
-      recovery: { operation: 'controller recover-not-invoked', subject, actionId: effect.actionId } };
-    if (!reconcile && existsSync(pathFor(subject, effect.actionId, 'report.json'))) return { status: 'reconcile', directive: d };
-  }
-  const proof = await providerEffectBridge(i, reconcile, runtime);
-  // This is a fresh observation after original ID retention, never a rewritten
-  // persisted report. The original invocation and exact effect stay unchanged.
-  i = { ...i, ticket: { ...i.ticket, expectedRevision: readSnapshot(l)!.revision } };
-  let result;
-  if (reconcile) {
-    const value = JSON.parse(readFileSync(verifyProof(l, proof), 'utf8'));
-    result = { status: 'reported', mutation: engine('report', subject, bind(i.ticket, 'effect-result',
-      { effectId: effect.effectId, outcome: value.outcome, returnedId: value.returnedId, source: proof }, `reconcile-${proof.sha256}`)),
-      directive: engine('next', subject) };
-  } else result = reportEffect(i, proof);
-  atomicJson(resultPath, { schemaVersion: 2, kind: 'native-job-result', subject, jobId, result });
-  return result;
-}
-async function nativePRTarget(input: unknown) {
-  const v = record(input, ['subject', 'targetRefName', 'refresh'], 'actual native PR target selection'), subject = parseSubject(v.subject);
-  if (subject.kind !== 'work') fail('ASDF_WORK_REFERENCE', 'PR delivery belongs to actual selected work');
-  const work = resolveWork(subject.key), execution = workExecutionContext(work);
-  if (typeof v.targetRefName === 'string' && /^[^\s/][^\s]*$/.test(v.targetRefName) && !v.targetRefName.startsWith('refs/')) v.targetRefName = `refs/heads/${v.targetRefName}`;
-  if (work.delivery.mode !== 'pr' || !/^refs\/heads\/[^\s]+$/.test(v.targetRefName)) {
-    fail('ASDF_PROVIDER_CAPABILITY', 'name the branch the PR targets, for example main');
-  }
-  const candidates = nativeTools(subject).filter(t => t.operation === 'pr-target');
-  if (candidates.length !== 1) fail('ASDF_PROVIDER_CAPABILITY', 'actual source/target/repository read capability is unavailable');
-  const tool = candidates[0], sourceRef = `refs/heads/${execution.branch}`;
-  if (!tool.parameters.targetRef && !tool.reads?.some(r => Object.values(r.arguments).includes(v.targetRefName))) {
-    fail('ASDF_PROVIDER_CAPABILITY', 'the discovered read recipe does not include this exact target branch');
-  }
-  if (v.refresh !== undefined && typeof v.refresh !== 'boolean') fail('ASDF_CONTROLLER_ARGUMENT', 'refresh is a boolean, not approval or a caller timestamp');
-  const refreshPath = pathFor(subject, 'native-pr-target-refresh', 'pending.json');
-  const request = { subject, head: execution.head, targetRefName: v.targetRefName,
-    selectionId: readSnapshot(location(subject))?.nativeConversation?.selectionId ?? null };
-  let jobId = `pr-target:${hashContent(canonical(request))}`;
-  if (v.refresh) {
-    const prior = existsSync(refreshPath) ? JSON.parse(readFileSync(refreshPath, 'utf8')) : null;
-    const same = prior?.pending && canonical(prior.request) === canonical(request);
-    jobId = same ? prior.jobId : `pr-target-refresh:${randomUUID()}`;
-    if (!same) atomicJson(refreshPath, { schemaVersion: 2, kind: 'native-pr-target-refresh', request, jobId, pending: true });
-  }
-  const runtime = nativeRuntime(subject, jobId), l = location(subject);
-  const args = argumentsFor(tool as any, { org: work.delivery.repository.org, project: work.delivery.repository.project,
-    repository: work.delivery.repository.name, sourceRef, ...(tool.parameters.targetRef ? { targetRef: v.targetRefName } : {}) });
-  runtime.validate?.(tool as any, args);
-  const actual = await runtime.call(tool as any, args, l.root), b = actual.result as Record<string, any>;
-  // A read of another branch is the wrong target; a moved head is just the branch as it is now.
-  if (b?.sourceRefName !== sourceRef || b?.targetRefName !== v.targetRefName) fail('ASDF_PROVIDER_TARGET', `the read returned ${b?.sourceRefName} -> ${b?.targetRefName}, not ${sourceRef} -> ${v.targetRefName}`);
-  const original = pathFor(subject, jobId, 'pr-target.original.json');
-  immutableJson(original, { schemaVersion: 2, kind: 'native-pr-target-source', subject, call: actual.original,
-    connection: actual.connection, scope: actual.scope });
-  const source = pathFor(subject, jobId, 'pr-target.json');
-  immutableJson(source, { schemaVersion: 2, kind: 'pr-target-binding', subject, ...b,
-    observedAt: actual.observedAt, connectionId: actual.connection.id, original: fingerprint(original) });
-  const eventPath = pathFor(subject, jobId, 'pr-target.event.json'), s = readSnapshot(l)!;
-  const event = existsSync(eventPath) ? JSON.parse(readFileSync(eventPath, 'utf8')) : {
-    schemaVersion: 2, eventId: `pr-target-${fingerprint(source).sha256}`, subject, expectedRevision: s.revision,
-    graphHash: graphHash(s.plan), stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow',
-    kind: 'observation', source: fingerprint(source) };
-  immutableJson(eventPath, event);
-  const result = { mutation: engine('observe', subject, event), binding: b, directive: engine('next', subject) };
-  if (v.refresh) atomicJson(refreshPath, { schemaVersion: 2, kind: 'native-pr-target-refresh', request, jobId, pending: false,
-    original: fingerprint(original), observation: fingerprint(source) });
-  return result;
-}
-export const CONTROLLER_HELP = `ASDF bounded controller
-  controller roots -File <{}>
-  controller prepare -File <{subject,base?,native?}> [-Adapter <absolute-module>]
-  controller run|reconcile -File <{subject,base?}> [-Adapter <absolute-module>]
-  controller select-session -File <{subject,observation:<actual-userPromptSubmitted-payload>}>
-  controller select-session -File <{subject,sessionStart:<original-bootstrap-payload>,entry:<whole-user-entry>}>
-  controller recover-not-invoked -File <{subject,actionId}>
-  controller respond -File <{subject,questionId,decision,answer?,capture?}>
-  controller report -File <{subject,actionId?,result:<the worker's final reply>}>
-  controller capture-user -File <documented-userPromptSubmitted-payload>
-  controller capture-timer -File <original-userPromptSubmitted-timer-payload>
-  controller capture-tool -File <documented-postToolUse-payload>
-  controller capture-session -File <documented-sessionStart-payload>
-  controller tools -File <{subject,tools:[actual-tool/schema/binding...]}>
-  controller tool-start|tool-state -File <{subject,callId}>
-  controller tool-submit -File <{subject,callId,capture,value:{connection,scope,result}}>
-  controller pr-target -File <{subject,targetRefName,refresh?:boolean}>
-  controller bind-session -File <{subject,threadId:null|uuid,capture}>
-  controller review-prepare -File <{subject}>  (no-op: reviews are their own stages)
-  controller intake -File <{requestId,operation:"browse"|"preview",scope,levelId,...}> [-Adapter <module>]
-  controller classify -File <{subject:{kind:"work",key},values:{fact:boolean},capture}>
-  controller enroll -File <{requestId,workKey,values:{fact:boolean},capture}>
-  controller user-captures -File <{sessionId}>
-  controller session-handoff -File <{selection}> [-Adapter <actual-native-host-module>]
-  controller live -File <{workKey,operation:"prepare"|"check",threadId?,rootWorkKey?,key?}> [-Adapter <module>]
-  controller schedule -File <{workKey,operation:"prepare"|"inventory"|"reconcile"|"register"|"bind"|"observations"|"check"|"suspend"|"stop",threadId?,rootWorkKey?,key?,timer?:original-timer-proof}>
-  controller refresh -File <{subject}> [-Adapter <actual-observation-module>]
-Adapter modules export default ControllerHost. run performs exactly one engine-selected action.
-No Adapter is needed for native provider/scheduler calls: register the actually discovered schemas,
-follow tool-needed with tool-start, invoke those exact host arguments, retain the original postToolUse
-capture, then tool-submit the actual typed provider projection and continue the same operation.
-tool-state exposes original captures and returned IDs. An invoked write missing its result is uncertain, not retryable;
-a failed or lost read is simply prepared again. Supporting reads need no tool-submit.
-PR run preflights fresh actual source/target reads; autocomplete is not proof of merge.
-schedule uses actual complete inventories and IDs; missing capabilities mean manual continuation.
-Workers use native prepare with the session's agents, skills and instructionExecutor; a worker
-the session lacks runs on its instructionExecutor. prepare returns invocation/result markers.
-Capture returned tool results, not subagentStop for general-purpose workers. If no hook captured a
-worker's reply, hand it in with controller report. Worker results and answers are taken as given.
-Use engine next/open/observe/compile for intake facts and exact route selection; engine --help has schemas.`;
 export async function runControllerCli(args: string[]) {
-  let selectedSubject: Subject | null = null;
+  let selectedSubject: Subject | null = null, operation = args[0] ?? '';
   try {
-    if (!args.length || args[0] === '--help') return { exitCode: 0, output: CONTROLLER_HELP };
-    const [operation, ...tail] = args, p: Record<string, string> = {};
-    for (let n = 0; n < tail.length; n += 2) {
-      if (!['-File', '-Adapter'].includes(tail[n]) || p[tail[n]] || !tail[n + 1]) fail('ASDF_CONTROLLER_ARGUMENT', 'use exact -File and optional -Adapter');
-      p[tail[n]] = tail[n + 1];
+    if (!args.length || args.length === 1 && ['--help', 'help', '-h'].includes(args[0])) return { exitCode: 0, output: `${groupHelp('controller')}\n${CONTROLLER_HELP}` };
+    if (wantsHelp(args)) return { exitCode: 0, output: helpFor('controller', operation) ?? `${groupHelp('controller')}\n${CONTROLLER_HELP}` };
+    const p: Record<string, string> = {};
+    for (let n = 1; n < args.length; n += 2) {
+      const flag = args[n].replace(/^-+/, '').toLowerCase();
+      if (!['json', 'file', 'adapter'].includes(flag) || p[flag] !== undefined || args[n + 1] === undefined) fail('ASDF_CONTROLLER_ARGUMENT', 'use -Json <json> or -File <path|->, and optionally -Adapter <module>');
+      p[flag] = args[n + 1];
     }
-    if (!p['-File']) fail('ASDF_CONTROLLER_ARGUMENT', 'a JSON input file is required');
-    const input = JSON.parse(readFileSync(p['-File'], 'utf8'));
+    if (p.json !== undefined && p.file !== undefined) fail('ASDF_CONTROLLER_ARGUMENT', 'give the input once, with -Json or -File');
+    if (p.json === undefined && p.file === undefined) fail('ASDF_CONTROLLER_ARGUMENT', 'this command takes JSON input: -Json <json> or -File <path|->');
+    const input = jsonInput({ json: p.json, file: p.file }, `controller ${operation}`) as any;
+    if (!isObject(input)) fail('ASDF_CONTROLLER_ARGUMENT', 'the input is a JSON object');
     if (input.subject !== undefined) selectedSubject = parseSubject(input.subject);
     else if (input.requestId !== undefined) selectedSubject = parseSubject({ kind: 'request', id: input.requestId });
+    else if (typeof input.workKey === 'string') selectedSubject = { kind: 'work', key: input.workKey };
     let host: ControllerHost = {};
-    if (p['-Adapter']) {
-      if (!isAbsolute(p['-Adapter'])) fail('ASDF_CONTROLLER_ARGUMENT', 'adapter path must be absolute');
-      host = (await import(pathToFileURL(p['-Adapter']).href)).default;
+    if (p.adapter) {
+      if (!isAbsolute(p.adapter)) fail('ASDF_CONTROLLER_ARGUMENT', 'adapter path must be absolute');
+      host = (await import(pathToFileURL(p.adapter).href)).default;
       if (!host || typeof host !== 'object') fail('ASDF_CONTROLLER_CAPABILITY', 'adapter must export default ControllerHost');
     }
-    let value;
-    if (operation === 'roots') { record(input, [], 'roots query'); value = intakeRoots(); }
+    let value: any;
+    if (operation === 'start') value = await startController(input);
     else if (operation === 'capture-user') value = captureUserPrompt(input);
-    else if (operation === 'capture-timer') value = captureNativeTimer(input);
     else if (operation === 'capture-session') value = captureSessionStart(input);
     else if (operation === 'bind-session') value = bindControllerSession(input);
     else if (operation === 'capture-tool') value = captureToolResult(input);
-    else if (operation === 'tools') value = registerNativeTools(input);
-    else if (operation === 'tool-start') value = startNativeTool(input);
-    else if (operation === 'tool-state') value = nativeToolState(input);
-    else if (operation === 'tool-submit') value = submitNativeTool(input);
-    else if (operation === 'schedule') value = await nativeSchedule(input);
-    else if (operation === 'pr-target') value = await nativePRTarget(input);
-    else if (operation === 'select-session') value = selectControllerConversation(input);
-    else if (operation === 'recover-not-invoked') {
-      record(input, ['subject', 'actionId'], 'uninvoked recovery');
-      value = recoverNotInvoked(parseSubject(input.subject), string(input.actionId, 'selected action'));
+    else if (operation === 'select-session') {
+      const selected = selectControllerConversation(input);
+      value = { status: 'selected', subject: selectedSubject, ...selected, next: nextFor(selectedSubject!, selected.directive) };
     }
-    else if (operation === 'intake') {
-      value = host.provider ? await intakeBridge(input, host.provider) : await nativeIntake(input);
+    else if (operation === 'recover-not-invoked') {
+      record(input, fieldsOf('recover-not-invoked'), 'uninvoked recovery');
+      value = recoverNotInvoked(parseSubject(input.subject), string(input.actionId, 'action ID'));
     }
     else if (operation === 'classify') value = classifyController(input);
     else if (operation === 'enroll') value = enrollController(input);
     else if (operation === 'user-captures') {
-      record(input, ['sessionId'], 'capture selection'); value = userCaptures(string(input.sessionId, 'actual native session identity'));
+      record(input, ['sessionId'], 'capture selection'); value = userCaptures(string(input.sessionId, 'session ID'));
     }
     else if (operation === 'session-handoff') {
-      record(input, ['selection'], 'native selection'); value = await handoffSession(input.selection, host.session ?? { kind: 'in-session' });
+      record(input, ['selection'], 'session selection'); value = await handoffSession(input.selection, host.session ?? { kind: 'in-session' });
     }
-    else if (operation === 'live') value = p['-Adapter'] ? await liveController(input, host) : await nativeSchedule(input);
-    else if (operation === 'respond') value = respondController(input);
-    else if (operation === 'report') value = await reportController(input);
-    else {
-      record(input, ['subject', 'base', ...(['prepare', 'review-prepare'].includes(operation) ? ['native'] : [])], 'controller request');
-      const subject = parseSubject(input.subject);
-      if (operation === 'prepare') value = prepareController(subject, input.base, host, input.native);
-      else if (operation === 'refresh') {
-        if (p['-Adapter']) value = await refreshController(subject, host);
-        else {
-          if (subject.kind !== 'work') fail('ASDF_WORK_REFERENCE', 'refresh only the selected actual work');
-          const bindings = nativeTools(subject).filter(t => ['observation', 'read-pr'].includes(t.operation));
-          if (bindings.length !== 1) fail('ASDF_CONTROLLER_CAPABILITY', 'actual selected-work provider observation capability is unavailable');
-          const work = resolveWork(subject.key), revision = loadWorkflow(work).snapshot.revision;
-          value = await nativeRefresh(work, bindings[0], `refresh:${revision}`);
-        }
-      }
-      else if (operation === 'review-prepare') value = prepareControllerReview(subject, input.native);
-      else if (operation === 'run') value = p['-Adapter'] ? await runController(subject, host, input.base) : await nativeEffect(subject, false, input.base);
+    else if (operation === 'respond') {
+      const { native, ...answer } = input;
+      const recorded = respondController(answer);
+      value = { ...(await settle(selectedSubject!, native)), mutation: recorded.mutation };
+    }
+    else if (operation === 'report') {
+      const { native, ...result } = input;
+      value = await reportController(result, native);
+      if (native && value?.status === 'reported' && selectedSubject) value = { ...(await settle(selectedSubject, native)), mutation: value.mutation };
+    }
+    else if (operation === 'check') value = await checkController(input);
+    else if (operation === 'watch') value = watchController(input);
+    else if (ROUTINE_SUBJECT_OPS.includes(operation)) {
+      record(input, fieldsOf(operation), `controller ${operation}`);
+      if (p.adapter && input.native !== undefined) fail('ASDF_CONTROLLER_ARGUMENT', 'native and -Adapter choose different runners; give one');
+      const subject = parseSubject(input.subject), d: Directive = engine('next', subject);
+      const effect = d.kind === 'run-stage' ? d.ticket.effect : null;
+      if (operation === 'review-prepare') value = prepareControllerReview(subject, input.native);
+      else if (p.adapter && operation === 'run') value = await runController(subject, host, input.base);
+      else if (p.adapter && operation === 'reconcile') value = await reconcileController(subject, host);
       else if (operation === 'reconcile') {
-        const d = engine('next', subject);
-        value = !p['-Adapter'] && d.kind === 'reconcile' && d.operation !== 'recover'
-          ? await nativeEffect(subject, true) : await reconcileController(subject, host);
+        const reconciled = await reconcileController(subject);
+        // Keep what reconcile found; carry on only into steps that need nobody.
+        value = ['reported', 'recovered'].includes(reconciled.status) && automatic(subject, input.native)
+          ? { ...reconciled, ...(await settle(subject, input.native)) } : reconciled;
       }
-      else fail('ASDF_CONTROLLER_ARGUMENT', 'unknown bounded controller operation');
+      else if (effect && DIRECT_WRITES.includes(effect.operation)) value = issueWrite(subject, { targetRefName: input.target });
+      else if (operation === 'run' || effect || d.kind !== 'run-stage') value = await settle(subject, input.native);
+      else {
+        const prepared = prepareController(subject, input.base, host, input.native);
+        value = prepared.status === 'prepared' ? { ...prepared, subject, next: workerNext(subject, prepared) } : prepared;
+      }
     }
-    return { exitCode: 0, output: JSON.stringify(value) };
+    else fail('ASDF_CONTROLLER_ARGUMENT', `unknown controller command ${operation}`);
+    if (value && typeof value === 'object' && !('next' in value) && value.directive && (value.subject || selectedSubject)) {
+      value = { ...value, next: nextFor(value.subject ?? selectedSubject, value.directive) };
+    }
+    return { exitCode: 0, output: JSON.stringify(value ?? null) };
   } catch (error) {
-    const pending = nativeNeeded(error);
-    if (pending) return { exitCode: 0, output: JSON.stringify(pending) };
     const e = error as any;
     const applied = e.operationApplied === true;
     // Inspect owner state, never repeat an applied approval/create/dispatch.
@@ -1020,7 +1164,9 @@ export async function runControllerCli(args: string[]) {
       catch (readError) { ownerObservation = { error: (readError as any).code, message: (readError as Error).message }; }
       recovery = { operation: 'controller reconcile', committedRevision: e.result.revision, ownerObservation };
     }
-    return { exitCode: 1, output: JSON.stringify({ error: e.code ?? e.error ?? 'ASDF_CONTROLLER_INTERNAL', message: e.message,
-      ...(applied ? { operationApplied: true, result: e.result, recovery } : {}) }) };
+    const code = e.code ?? e.error ?? 'ASDF_CONTROLLER_INTERNAL';
+    const expected = ['ASDF_CONTROLLER_ARGUMENT', 'ASDF_ARGUMENT_JSON', 'ASDF_ENGINE_INVALID'].includes(code) ? expectedFor('controller', operation) : undefined;
+    return { exitCode: 1, output: JSON.stringify({ error: code, message: e.message,
+      ...(expected ? { expected } : {}), ...(applied ? { operationApplied: true, result: e.result, recovery } : {}) }) };
   }
 }

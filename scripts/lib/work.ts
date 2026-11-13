@@ -91,14 +91,25 @@ function localRecordRecovery(file: string): string {
   return `Restore the complete record at ${file} from a backup. If abandoning this entry, first confirm it has no checkout reservation or retained work, then manually move ${dirname(file)} outside ${dirname(dirname(file))}; ASDF has not removed it`;
 }
 
+// The context folder itself does not move while one command runs.
+const physicalContexts = new Map<string, string>();
+function physicalContext(): string {
+  const configured = validateContextPath(contextPath()), known = physicalContexts.get(configured);
+  if (known !== undefined) return known;
+  const actual = physical(configured, 'ASDF_ARTIFACT_PATH');
+  if (stat(configured)) physicalContexts.set(configured, actual);
+  return actual;
+}
 function localRoot(key: string): string {
   const ref = parseWorkRef(key);
   if (ref.kind !== 'local') fail('ASDF_WORK_REFERENCE', 'a local record needs a local key');
-  const context = physical(validateContextPath(contextPath()), 'ASDF_ARTIFACT_PATH');
+  const context = physicalContext();
   const root = join(context, 'local', ref.uuid);
   // Record paths are not aliases: a link to another work must never route writes.
+  // The context is already physical, so a chain below it with no link (junctions
+  // included) stays inside it; lstat alone proves that, without a realpath each.
   for (const path of [join(context, 'local'), root, join(root, 'work.json')]) {
-    checkLocalPath(path, context);
+    if (stat(path)?.isSymbolicLink()) checkLocalPath(path, context);
   }
   return root;
 }

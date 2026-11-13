@@ -46,7 +46,20 @@ function bootstrap(): string {
   }
 }
 
+// What intake already knows, so the first form needs no lookups.
+async function intakeLine(cwd: unknown): Promise<string | null> {
+  try {
+    const { getSettings } = await import('../scripts/lib/settings.ts');
+    if (!getSettings()) return null;
+    const { intakeContext } = await import('../scripts/lib/intakeContext.ts');
+    return `ASDF_INTAKE=${JSON.stringify(intakeContext(typeof cwd === 'string' && cwd ? cwd : process.cwd()))}`;
+  } catch {
+    return null;
+  }
+}
+
 const nativeCapture = await captureInput();
+const intake = await intakeLine((nativeCapture?.observation as { cwd?: unknown } | undefined)?.cwd);
 const lines = [
   'ASDF is active.',
   `ASDF plugin root: ${root}`,
@@ -56,6 +69,7 @@ const lines = [
   await contextLine(),
   ...(nativeCapture ? [`ASDF_NATIVE_SESSION_START=${JSON.stringify(nativeCapture.observation)}`] : []),
   ...(nativeCapture?.capture ? [`ASDF native sessionStart capture: ${nativeCapture.capture} (bind only the explicitly selected work)`] : []),
+  ...(intake ? [intake] : []),
   '',
   bootstrap(),
 ];

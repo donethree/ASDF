@@ -123,7 +123,7 @@ it('repair A fix 1 worker failure accepts a genuine native retry and preserves p
   assert.equal(state.stages.intake.history[0].state, 'revising');
 });
 
-it('repair A fix 1 confirmed effect-not-applied accepts native engine retry without repeating an uncertain effect', async () => {
+it('repair A fix 1 an effect confirmed not applied runs again without a retry and without repeating an uncertain effect', async () => {
   const f = fixture(true);
   const prepared = controller.prepareController(f.subject), t = prepared.invocation.ticket;
   const owner = requestLocation(f.subject.id);
@@ -136,23 +136,10 @@ it('repair A fix 1 confirmed effect-not-applied accepts native engine retry with
     expectedRevision: t.expectedRevision, graphHash: t.graphHash, stageId: t.stageId, attemptId: t.attemptId,
     actionId: t.actionId, kind: 'effect-result', effectId: t.effect.effectId, outcome: 'not-applied', returnedId: null, source: actual }));
   assert.equal(reported.operationApplied, true);
-  const state = readSnapshot(owner)!;
-  const capture = observed(f.root, 'Retry the confirmed not-applied creation.');
-  const input = responseInput(f, state, t.stageId, actual, capture);
-  const receipt = proofFixture(owner.root, 'retry-receipt.json', {
-    schemaVersion: 2, kind: 'human-decision', subject: f.subject, questionId: input.questionId,
-    targetHash: input.targetHash, decision: 'retry', answer: input.answer,
-    source: { kind: 'host-message', role: 'user', sessionId: 'fix-1-session',
-      messageId: JSON.parse(readFileSync(capture.path, 'utf8')).observerId, messageIdSource: 'observer',
-      text: 'Retry the confirmed not-applied creation.', observedAt: JSON.parse(readFileSync(capture.path, 'utf8')).observedAt, capture },
-  });
-  const resumed = ok(cli(f.root, 'engine', 'decide', { schemaVersion: 2, eventId: `retry-${++sequence}`, subject: f.subject,
-    expectedRevision: state.revision, graphHash: graphHash(state.plan), stageId: t.stageId, attemptId: t.attemptId,
-    actionId: t.actionId, kind: 'decision', decision: 'retry', source: receipt }));
-  assert.equal(resumed.operationApplied, true);
   const next = JSON.parse(runEngine(['next', '-Request', f.subject.id]).output);
   assert.equal(next.kind, 'run-stage');
   assert.equal(next.operation, 'create-local-work');
+  assert.notEqual(next.ticket.actionId, t.actionId);
   const created = await controller.runController(f.subject);
   assert.ok(created.workKey.startsWith('local:'));
 });
@@ -385,8 +372,12 @@ it('repair A fix 1 a malformed final cannot silently resume an explicitly paused
 it('repair A fix 1 a genuine retained v2 adapter final recovers without new optional dispatch metadata', async () => {
   const f = fixture();
   const recovered = git('-C', REPO, 'show', 'fceba0d79349ef1c57afa21aeb656ef58c480845:scripts/lib/controller.ts');
+  // The provider bridge it imported is gone; this adapter run never reaches it.
+  const bridge = proofFixture(f.root, 'retired-provider-bridge.ts',
+    "export const intakeBridge = () => { throw new Error('retired'); };\nexport const providerEffectBridge = () => { throw new Error('retired'); };\n");
   const script = recovered.replace(/from '(\.\/[^']+)'/g,
-    (_match, relative: string) => `from '${pathToFileURL(join(REPO, 'scripts', 'lib', relative)).href}'`)
+    (_match, relative: string) => `from '${relative === './providerBridge.ts' ? pathToFileURL(bridge.path).href
+      : pathToFileURL(join(REPO, 'scripts', 'lib', relative)).href}'`)
     .replace("new URL('../../asdf.js', import.meta.url)", `new URL('${pathToFileURL(join(REPO, 'asdf.js')).href}')`);
   const module = proofFixture(f.root, 'recovered-v2-controller.ts', script);
   const legacy = await import(pathToFileURL(module.path).href);
