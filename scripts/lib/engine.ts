@@ -218,7 +218,8 @@ function projectedLifecycle(snapshot: WorkflowSnapshot, context: WorkContext): s
   if (snapshot.approvals['design-approval'] && current.id === 'planning') return 'approved';
   if (current.id === 'self-review' || current.id === 'delivery') return 'self-review';
   if (current.id === 'pr-review') return 'pr-open';
-  if (current.id === 'merge') return 'pr-ready';
+  // Autocomplete is set and the PR has not completed yet.
+  if (current.id === 'merge') return Object.values(snapshot.effects).some(e => e.operation === 'merge-pr' && e.status === 'uncertain') ? 'merging' : 'pr-ready';
   if (['checkout', 'implementation', 'verification'].includes(current.id)) return 'implementing';
   if (snapshot.plan.mode === 'legacy') return context.lifecycle.stage;
   return 'new';

@@ -19,6 +19,11 @@ export default {
       return { text: JSON.stringify({ verdict: 'pass', findings: [],
         report: '# Controlled selected review\nNo unresolved findings in these exact fixture inputs.\n' }) };
     }
+    // The PR gate's repair worker: keep what it was handed, then hand the PR back to its votes.
+    if (d.stageId === 'pr-review') {
+      proofFixture(root, 'fixture-pr-repair-context.json', { prFeedback: invocation.context.find((c: any) => c.kind === 'pr-feedback')?.text ?? null });
+      return { text: JSON.stringify({ outcome: 'ready-for-approval', outputs: [], evidence: [], indexes: [] }) };
+    }
     const sections: Record<string, string> = {
       scope: '## Scope\nReturn the bounded answer.\n## Acceptance criteria\nR-answer: Answer remains 42.\n',
       hld: '## Intent\nBounded answer.\n## Requirements\nR-answer.\n## Design\nKeep the answer.\n## Compatibility\nExisting callers.\n## Verification\nActual acceptance test.\n',

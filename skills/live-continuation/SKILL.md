@@ -8,14 +8,20 @@ description: Use when a selected ASDF session receives design answers, approval,
 Use the "Waiting on a PR or a design answer" playbook in `asdf:controller`.
 
 - A chat answer to an open question is recorded with `controller respond`.
-- While work waits on other people (PR review, a design answer in Azure DevOps),
-  `controller watch` prepares one timer for it; you create it with
-  `manage_schedule` and bind its ID. Each tick's prompt starts
-  `ASDF_WATCH_TICK=` and names the reads and the `controller check` to run. It is
-  the timer, not the person, and never an answer or an approval.
-- `controller check` reports what you read, taken as given. The reply says what
-  is next; when the work no longer waits, it returns `stopSchedule`, and you stop
-  that schedule. A tick for a watch that has ended replies `stopped`.
+- When work starts waiting on Azure DevOps (PR review, the merge after
+  autocomplete, a design answer posted there), the reply that says so carries
+  its timer as `next`: the `manage_schedule` call. Create it and bind its ID with
+  `controller watch`. Each tick's prompt starts `ASDF_WATCH_TICK=` and names the
+  reads (the PR, its active threads and its builds; or the work item and its
+  comments) and the `controller check` to run. It is the timer, not the person,
+  and never an answer or an approval.
+- `controller check` reports what you read, taken as given. A new comment, a
+  failed build or test, or a merge conflict sends the PR to its repair worker,
+  with the errors and comments; the PR's next wait arms a new timer. When the
+  work no longer waits, the reply returns `stopSchedule`, and you stop that
+  schedule. A tick for a watch that has ended replies `stopped`. A reply with
+  `attention` (a merge held by a failed build, comments or conflicts) is said to
+  the person.
 - Local design waits are answered in chat; there is nothing remote to poll.
 - Without `manage_schedule` in this host, say the person checks back manually
   (`controller check` when they ask). No daemon or polling loop is started.

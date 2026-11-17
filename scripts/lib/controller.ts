@@ -32,7 +32,9 @@ import { timerPrompt, watchTimer } from './watchTimer.ts';
 import { hookPayload, toolPayload } from './nativeHookInput.ts';
 import { writeFor, lookupFor, writeResult, matchesWrite, readsFor, type AdoWrite } from './adoDirect.ts';
 import { readIntakeCache, updateIntakeCache, featureRows, teamKey } from './intakeCache.ts';
-import { itemPath } from './itemStore.ts';
+import { itemPath, getItem } from './itemStore.ts';
+import { designTarget } from './approval.ts';
+import { isMarkedComment } from './signalRules.ts';
 import { setItemRepo } from './items.ts';
 import { nextFor, helpFor, groupHelp, expectedFor, fieldsOf, ENTRY, type Next } from './commandCatalog.ts';
 import { jsonInput, wantsHelp } from './cliInput.ts';
@@ -266,6 +268,8 @@ export function prepareController(subject: Subject, base?: string, host?: Contro
     context.push({ kind: execution!.instructions.scoped.includes(path) ? 'repository-scoped-candidate' : 'repository-instruction',
       name: path, ...fingerprint(path), text: readFileSync(path, 'utf8') });
   }
+  const feedback = d.stageId === 'pr-review' ? prFeedback(subject, d.ticket.actionId) : null;
+  if (feedback) context.push(feedback);
   const invocation: Invocation = { schemaVersion: 2, kind: 'controller-invocation', directive: d, ticket: d.ticket,
     cli: { executable: process.execPath, script: join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'asdf.js') },
     context, execution, base: base ?? execution?.head ?? reviewSource?.head ?? null,
@@ -989,6 +993,80 @@ function stopWatch(work: import('./work.ts').WorkContext): { tool: string; argum
   if (work.ref.kind === 'ado') stopLiveWatch(work.legacyId!, key, ''); else stopLocalPRWatch(work, key);
   return scheduleId ? { tool: 'manage_schedule', arguments: { action: 'stop', id: scheduleId } } : null;
 }
+const WATCH_MINUTES = 15;
+// What the work waits on that only Azure DevOps shows: the PR's reviewers and
+// builds, the merge autocomplete makes, or answers to a design posted there.
+// `merge-write` is the autocomplete call itself, which the timer outlasts.
+type RemoteWait = { kind: 'pr' | 'merge' | 'merge-write' | 'design'; d: Directive };
+function remoteWait(subject: Subject): RemoteWait | null {
+  if (subject.kind !== 'work') return null;
+  const d: Directive = engine('next', subject);
+  if (d.kind === 'wait' && d.question && d.stageId === 'pr-review') return { kind: 'pr', d };
+  const effect = d.kind === 'reconcile' && d.operation === 'observe-effect' ? readSnapshot(location(subject))?.effects[d.id!]
+    : d.kind === 'run-stage' ? d.ticket.effect : null;
+  if (effect?.operation === 'merge-pr') return { kind: (effect as { status?: string }).status === 'uncertain' ? 'merge' : 'merge-write', d };
+  const work = resolveWork(subject.key);
+  if (d.kind === 'wait' && d.question && work.ref.kind === 'ado' && work.legacyId) {
+    const target = designTarget(getItem(work.legacyId));
+    if (target && (target.roundPostedAt || target.requestedAt)) return { kind: 'design', d };
+  }
+  return null;
+}
+function waitSay(work: import('./work.ts').WorkContext, wait: RemoteWait): string {
+  const pr = work.delivery.mode === 'pr' ? work.delivery.prId : null, every = `every ${WATCH_MINUTES} minutes`;
+  if (wait.kind === 'merge') return `PR ${pr} completes automatically when its policies pass. ASDF checks it on its timer (${every}) and records the merge when it completes.`;
+  if (wait.kind === 'design') return `The design waits for answers in Azure DevOps. ASDF checks it on its timer (${every}); answers given here are recorded with controller respond.`;
+  const q = wait.d.kind === 'wait' ? wait.d.question : null;
+  return `PR ${pr} waits on its reviewers and builds. ASDF checks it on its timer (${every}) and acts on new comments, failed builds and approval; nothing to run until then.`
+    + (q ? ` If the person asks for changes: ${ENTRY} controller respond -Json '${JSON.stringify({ subject: { kind: 'work', key: work.key }, questionId: q.id, decision: 'change', answer: "<the person's words>" })}'` : '');
+}
+// Work that waits on Azure DevOps gets its timer in the same reply, so polling
+// never depends on the agent remembering to set one. The command's own change
+// is already recorded, so a timer that cannot be set never fails the reply.
+function withWatch(result: any): any {
+  try { return armWatch(result); }
+  catch (error) {
+    return { ...result, timer: 'unavailable', timerNote: `No timer was set (${(error as Error).message}). Run controller check when the person asks.` };
+  }
+}
+function armWatch(result: any): any {
+  const subject: Subject | undefined = result?.subject;
+  if (!subject || subject.kind !== 'work' || result.timer || result.status === 'stopped') return result;
+  const wait = remoteWait(subject);
+  if (!wait || wait.kind === 'merge-write') return result;
+  const work = resolveWork(subject.key), say = waitSay(work, wait);
+  const { reads: _reads, ...rest } = result;
+  const shown = wait.kind === 'merge' && result.status === 'lookup' ? rest : result;
+  // A timer lives in one conversation: one armed from another needs a new one here.
+  const sessionId = readSnapshot(location(subject))?.nativeConversation?.sessionId ?? null, w = watchOf(work);
+  if (w && w.status === 'armed' && w.scheduleId && w.threadId === asUuid(sessionId ?? work.key)) return { ...shown, timer: 'armed', say, next: null };
+  const prepared = watchController({ workKey: work.key, operation: 'prepare', intervalMinutes: WATCH_MINUTES });
+  if (prepared.status === 'scheduled') return { ...shown, timer: 'armed', say, next: null };
+  if (prepared.status !== 'schedule') return result;
+  const bind = { workKey: work.key, operation: 'bind', scheduleId: '<the schedule ID manage_schedule returned>' };
+  return { ...shown, timer: 'schedule', say, next: { command: 'manage_schedule', input: prepared.arguments,
+    say: `Create this timer, then bind its ID: ${ENTRY} controller watch -Json '${JSON.stringify(bind)}'` } };
+}
+// What sent the PR back, for its repair worker: failed builds with their
+// errors, threads with their last comment, conflicts. Kept for one repair attempt.
+const prFeedbackPath = (subject: Subject) => enginePath(location(subject), 'engine', 'controller', 'pr-feedback.json');
+function prFeedback(subject: Subject, actionId: string): Invocation['context'][number] | null {
+  const path = prFeedbackPath(subject);
+  if (!existsSync(path)) return null;
+  const text = readFileSync(path, 'utf8');
+  try { if (JSON.parse(text).actionId !== actionId) return null; } catch { return null; }
+  return { kind: 'pr-feedback', name: 'pr-feedback', ...fingerprint(path), text };
+}
+// Why a PR with autocomplete set has not completed, from what the check read.
+function mergeHeld(pr: unknown): string[] {
+  if (!isObject(pr)) return [];
+  const threads = Array.isArray(pr.threads) ? pr.threads : [];
+  return [
+    ...(String(pr.build ?? '').toLowerCase() === 'failed' ? ['a failed build'] : []),
+    ...(threads.some((t: any) => String(t?.status ?? '').toLowerCase() === 'active' && !isMarkedComment(t?.lastComment?.text)) ? ['new review comments'] : []),
+    ...(pr.mergeConflicts === true ? ['merge conflicts'] : []),
+  ];
+}
 // What the agent read in Azure DevOps, taken as given.
 export async function checkController(input: unknown): Promise<any> {
   const v = record(input, fieldsOf('check'), 'check'), subject = parseSubject(v.subject);
@@ -1012,12 +1090,22 @@ export async function checkController(input: unknown): Promise<any> {
   const proof = fingerprint(path);
   engine('observe', subject, { schemaVersion: 2, eventId: `check-${proof.sha256.slice(0, 32)}`, subject, expectedRevision: s.revision,
     graphHash: graphHash(s.plan), stageId: 'workflow', attemptId: 'workflow', actionId: 'workflow', kind: 'observation', source: proof });
+  // Kept before settle, which may prepare the repair worker straight away.
+  const after: Directive = engine('next', subject);
+  if (isObject(v.signals.pr) && after.kind === 'run-stage' && after.stageId === 'pr-review') {
+    atomicJson(prFeedbackPath(subject), { schemaVersion: 2, kind: 'pr-feedback', actionId: after.ticket.actionId, observedAt: new Date().toISOString(), pr: v.signals.pr });
+  }
   const result = await settle(subject, v.native);
-  // A watch lasts only while the work waits on someone else.
-  if (!['question', 'wait', 'lookup'].includes(result.status)) {
+  // A watch lasts while the work waits on Azure DevOps, through the autocomplete call into the merge.
+  let wait: RemoteWait | null;
+  try { wait = remoteWait(subject); } catch { return result; }
+  if (!wait) {
     const stop = stopWatch(resolveWork(work.key));
     if (stop) return { ...result, stopSchedule: stop };
+    return result;
   }
+  const held = wait.kind === 'merge' ? mergeHeld(v.signals.pr) : [];
+  if (held.length) return { ...withWatch(result), attention: `PR ${(v.signals.pr as any).id} has autocomplete set but will not complete until ${held.join(', ')} ${held.length > 1 ? 'are' : 'is'} resolved. Tell the person.` };
   return result;
 }
 export function watchController(input: unknown) {
@@ -1037,7 +1125,7 @@ export function watchController(input: unknown) {
       throw error;
     }
     if (w.status === 'armed' && w.scheduleId) return { status: 'scheduled', subject, workKey: work.key, watch: w, next: null };
-    const minutes = Number.isSafeInteger(v.intervalMinutes) && v.intervalMinutes > 0 ? v.intervalMinutes : 15;
+    const minutes = Number.isSafeInteger(v.intervalMinutes) && v.intervalMinutes > 0 ? v.intervalMinutes : WATCH_MINUTES;
     const marker = { schemaVersion: 2 as const, kind: 'asdf-watch-tick' as const, workKey: work.key, sessionId: sessionId ?? 'unselected',
       watchId: w.watchId, generation: w.generation, nonce: randomUUID() };
     return { status: 'schedule', subject, workKey: work.key, tool: 'manage_schedule',
@@ -1050,7 +1138,8 @@ export function watchController(input: unknown) {
     if (!w || w.status === 'stopped') fail('ASDF_LIVE_STALE', 'prepare the watch first');
     const key = { watchId: w.watchId, generation: w.generation };
     const bound = work.ref.kind === 'ado' ? bindLiveSchedule(work.legacyId!, '', key, id) : bindLocalPRSchedule(work, key, id);
-    return { status: 'scheduled', subject, workKey: work.key, watch: bound, next: null };
+    return { status: 'scheduled', subject, workKey: work.key, watch: bound, next: null,
+      say: 'Timer set. Each tick checks this work; say nothing to the person until something changes.' };
   }
   if (v.operation === 'stop') {
     const stop = stopWatch(work);
@@ -1062,6 +1151,7 @@ export function watchController(input: unknown) {
 export const CONTROLLER_HELP = `Every reply carries "next": the exact command (and JSON) to run after it.
 Input: -Json '<json>', -File <path>, or -File - to read stdin. An Adapter module (-Adapter <absolute path>) is only for tests and custom hosts.`;
 const ROUTINE_SUBJECT_OPS = ['prepare', 'run', 'reconcile', 'review-prepare'];
+const TIMED_OPS = ['start', 'select-session', 'respond', 'report', 'check', 'prepare', 'run', 'reconcile', 'recover-not-invoked'];
 // Whether the next step needs neither the person's answer nor a worker the
 // caller has not offered to run.
 function automatic(subject: Subject, native?: NativeCapabilities): boolean {
@@ -1152,6 +1242,9 @@ export async function runControllerCli(args: string[]) {
     if (value && typeof value === 'object' && !('next' in value) && value.directive && (value.subject || selectedSubject)) {
       value = { ...value, next: nextFor(value.subject ?? selectedSubject, value.directive) };
     }
+    // Work this command leaves waiting on Azure DevOps carries its timer.
+    const shown: Subject | null = value?.subject ?? selectedSubject;
+    if (TIMED_OPS.includes(operation) && value && typeof value === 'object' && shown?.kind === 'work') value = withWatch({ ...value, subject: shown });
     return { exitCode: 0, output: JSON.stringify(value ?? null) };
   } catch (error) {
     const e = error as any;

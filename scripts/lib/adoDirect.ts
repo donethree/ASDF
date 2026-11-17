@@ -103,14 +103,21 @@ export function lookupFor(subject: Subject, snapshot: WorkflowSnapshot, effect: 
 }
 
 export interface WriteResult { outcome: 'confirmed' | 'uncertain' | 'not-applied'; id: number | null; result: Record<string, unknown> }
-// What a watch reads on each tick: the PR and its threads while a PR is open,
-// otherwise the work item and its comments.
+// What a watch reads on each tick: the PR, its threads and its builds while a
+// PR is open, otherwise the work item and its comments.
 export function readsFor(work: WorkContext): { reads: AdoCall[]; report: string } {
   if (work.delivery.mode === 'pr' && work.delivery.prId) {
     const repo = work.delivery.repository, server = mcpServer(repo.org), args = { repositoryId: repo.name, project: repo.project, pullRequestId: work.delivery.prId };
     return { reads: [{ tool: toolName(server, 'repo_pull_request'), arguments: { action: 'get', ...args } },
-      { tool: toolName(server, 'repo_pull_request_thread'), arguments: { action: 'list', ...args, status: 'Active' } }],
-    report: 'signals.pr: {id, status, reviewers:[{vote,isRequired}], build, mergeConflicts, threads:[{id,status,lastComment:{author,text}}], head, mergeCommit}' };
+      { tool: toolName(server, 'repo_pull_request_thread'), arguments: { action: 'list', ...args, status: 'Active' } },
+      // PR builds run on the PR's merge branch, one per pipeline.
+      { tool: toolName(server, 'pipelines_build'), arguments: { action: 'list', project: repo.project, repositoryId: repo.name,
+        branchName: `refs/pull/${work.delivery.prId}/merge`, queryOrder: 'QueueTimeDescending', top: 20 } }],
+    report: 'signals.pr: {id, status, reviewers:[{vote,isRequired}], build, buildFailures, mergeConflicts, threads:[{id,status,lastComment:{author,text}}], head, mergeCommit}.'
+      + ' build is from the newest build of each pipeline: failed if any failed or partially succeeded, running if any has not finished,'
+      + ' succeeded if all succeeded, none if there are no builds. For each failed build read'
+      + ` ${toolName(server, 'pipelines_build')} {"action":"get_status","project":${JSON.stringify(repo.project)},"buildId":<its id>}`
+      + ' and add {buildId, pipeline, errors:[<its error and failed test messages>]} to buildFailures' };
   }
   if (work.ref.kind === 'ado') {
     const server = mcpServer(work.ref.org), project = work.delivery.mode === 'pr' ? work.delivery.repository.project : undefined;

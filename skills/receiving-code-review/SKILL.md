@@ -19,7 +19,11 @@ Retain actual comment/thread/build IDs; stale or incomplete reads are unknown.
 At PR review this is the gate's own repair worker. ASDF selects it after the
 person asks for a change (their directions are in the directive's `answers`)
 or after the PR shows a new human thread, a failed build or a merge conflict.
-Fix or reply to each, push, then return `outcome: "ready-for-approval"` with
+The invocation's `pr-feedback` context holds what that check read: failed
+builds with their errors and failing tests, threads with their last comment,
+and conflicts. Fix failed builds and tests first; when an error is cut short,
+read the build's log with `pipelines_build_log`. Fix or reply to each thread,
+push, then return `outcome: "ready-for-approval"` with
 no outputs. ASDF then waits for the PR's own votes and policies on the new
 head and re-runs the repository checks itself before merge. If the same
 problem fails twice, return `failed` with its actual reason and source.

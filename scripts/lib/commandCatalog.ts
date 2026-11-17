@@ -121,8 +121,8 @@ export function nextFor(subject: Subject, d: Directive | null | undefined): Next
       return { command: json('controller', 'prepare'), input: { subject, native: NATIVE }, say: 'This opens the question to ask the person.' };
     case 'wait': {
       const q = d.question;
-      if (q && d.stageId === 'pr-review') return { command: json('controller', 'check'), input: { subject, signals: { pr: '<what the PR read returned>' } },
-        say: 'Read the PR (and its threads) in Azure DevOps and report it; set a timer with controller watch prepare to re-check. If the person asks for changes, controller respond with decision change.' };
+      if (q && d.stageId === 'pr-review') return { command: json('controller', 'check'), input: { subject, signals: { pr: '<what the PR, its threads and its builds read>' } },
+        say: 'The PR waits on its reviewers and builds. To look now, read the PR, its active threads and its builds (pipelines_build on refs/pull/<id>/merge) and report them; the controller reply also sets its timer if it has none. If the person asks for changes, controller respond with decision change.' };
       if (q) return { command: json('controller', 'respond'), input: { subject, questionId: q.id, decision: `<${q.choices.join('|')}>`, answer: "<the person's words>" },
         ask: { prompt: q.prompt, choices: q.choices } };
       return { command: json('controller', 'reconcile'), input: { subject }, say: 'When the running worker returns.' };

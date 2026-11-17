@@ -334,38 +334,65 @@ it('the selected checkout worker can record a real checkout and baseline before 
 it('public ADO PR delivery takes the PR read at face value and records the merge only when a read shows it completed', () => {
   const f = fixture('express', false, false, 'pr'), subject = { kind: 'work', key: f.work.key };
   const adapter = join(REPO, 'tests', 'fixtures', 'controller-pr-host.ts');
-  let done = false, merged = false;
-  for (let count = 0; count < 20; count++) {
+  const check = (pr: Record<string, unknown>) => cli(f.root, ['controller', 'check'], { subject, signals: { pr: { id: 404, ...pr } } });
+  let done = false, reviews = 0, scheduleId = 0;
+  for (let count = 0; count < 30 && !done; count++) {
     const result = cli(f.root, ['controller', 'run', '-Adapter', adapter], { subject, base: f.base });
     assert.equal(result.code, 0, JSON.stringify(result));
     assert.notEqual(result.json.directive?.kind, 'error', JSON.stringify(result.json.directive));
     if (result.json.status === 'done') {
       assert.equal(result.json.directive.outcome, 'merged'); done = true; break;
     }
-    if (result.json.status === 'question') {
-      assert.equal(result.json.directive.stageId, 'pr-review');
-      const watch = cli(f.root, ['controller', 'watch'], { workKey: f.work.key, operation: 'prepare' });
-      assert.equal(watch.code, 0, JSON.stringify(watch));
-      assert.equal(watch.json.status, 'schedule');
-      assert.equal(watch.json.arguments.action, 'create');
-      assert.match(watch.json.arguments.prompt, /^ASDF_WATCH_TICK=/);
-      const head = JSON.parse(readFileSync(join(f.work.artifactRoot, 'fixture-pr.json'), 'utf8')).sourceHead;
-      const approved = cli(f.root, ['controller', 'check'], { subject, signals: { pr: { id: '404', status: 'Active', head,
-        reviewers: [{ vote: 10, isRequired: true }], policies: [{ required: true, status: 'approved' }], build: 'succeeded', threads: [], mergeConflicts: false } } });
-      assert.equal(approved.code, 0, JSON.stringify(approved));
-      assert.equal(approved.json.status, 'ado-write');
-      assert.equal(approved.json.arguments.autoComplete, true);
-      const pending = cli(f.root, ['controller', 'report'], { subject, actionId: approved.json.actionId, result: { outcome: 'confirmed', id: 404 } });
-      assert.equal(pending.code, 0, JSON.stringify(pending));
-      assert.equal(pending.json.status, 'lookup', 'autocomplete is not a merge');
-      const completed = cli(f.root, ['controller', 'check'], { subject, signals: { pr: { id: 404, status: 'completed', head, mergeCommit: head } } });
-      assert.equal(completed.code, 0, JSON.stringify(completed));
-      assert.equal(completed.json.directive.stageId, 'close-out');
-      merged = true;
+    if (result.json.status !== 'question') continue;
+    assert.equal(result.json.directive.stageId, 'pr-review');
+    reviews++;
+    // The reply that opens the PR wait carries its timer; each tick reads the PR, its threads and its builds.
+    const timer = result.json.next;
+    assert.equal(timer?.command, 'manage_schedule', JSON.stringify(timer));
+    assert.equal(timer.input.action, 'create');
+    assert.equal(timer.input.interval, '15m');
+    assert.match(timer.input.prompt, /^ASDF_WATCH_TICK=/);
+    assert.match(timer.input.prompt, /pipelines_build .*refs\/pull\/404\/merge/);
+    scheduleId = 6 + reviews;
+    const bound = cli(f.root, ['controller', 'watch'], { workKey: f.work.key, operation: 'bind', scheduleId });
+    assert.equal(bound.json.status, 'scheduled', JSON.stringify(bound.json));
+    const head = JSON.parse(readFileSync(join(f.work.artifactRoot, 'fixture-pr.json'), 'utf8')).sourceHead;
+    if (reviews === 1) {
+      // A failed build sends the PR to its repair worker, with the build's errors, and ends this wait's timer.
+      const failed = check({ status: 'active', head, reviewers: [], build: 'failed', threads: [], mergeConflicts: false,
+        buildFailures: [{ buildId: 77, pipeline: 'CI', errors: ['acceptance.test.js: expected 42, got 41'] }] });
+      assert.equal(failed.code, 0, JSON.stringify(failed));
+      assert.equal(failed.json.status, 'run-stage', JSON.stringify(failed.json));
+      assert.equal(failed.json.directive.stageId, 'pr-review');
+      assert.deepEqual(failed.json.stopSchedule, { tool: 'manage_schedule', arguments: { action: 'stop', id: scheduleId } });
+      continue;
     }
+    assert.match(JSON.parse(readFileSync(join(f.work.artifactRoot, 'fixture-pr-repair-context.json'), 'utf8')).prFeedback ?? '', /expected 42, got 41/);
+    // Votes without a build result are not a passing build; the armed timer leaves nothing to run.
+    const unknown = check({ status: 'active', head, reviewers: [{ vote: 10, isRequired: true }], threads: [], mergeConflicts: false });
+    assert.equal(unknown.code, 0, JSON.stringify(unknown));
+    assert.equal(unknown.json.status, 'wait', JSON.stringify(unknown.json));
+    assert.equal(unknown.json.next, null);
+    assert.equal(unknown.json.stopSchedule, undefined);
+    const approved = check({ id: '404', status: 'Active', head, reviewers: [{ vote: 10, isRequired: true }],
+      policies: [{ required: true, status: 'approved' }], build: 'succeeded', threads: [], mergeConflicts: false });
+    assert.equal(approved.code, 0, JSON.stringify(approved));
+    assert.equal(approved.json.status, 'ado-write');
+    assert.equal(approved.json.arguments.autoComplete, true);
+    assert.equal(approved.json.stopSchedule, undefined, 'the timer carries on into the merge');
+    const pending = cli(f.root, ['controller', 'report'], { subject, actionId: approved.json.actionId, result: { outcome: 'confirmed', id: 404 } });
+    assert.equal(pending.code, 0, JSON.stringify(pending));
+    assert.equal(pending.json.status, 'lookup', 'autocomplete is not a merge');
+    assert.equal(pending.json.next, null, JSON.stringify(pending.json));
+    assert.match(pending.json.say, /timer/);
+    assert.equal(resolveWork(f.work.key).lifecycle.stage, 'merging');
+    const completed = check({ status: 'completed', head, mergeCommit: head });
+    assert.equal(completed.code, 0, JSON.stringify(completed));
+    assert.equal(completed.json.directive.stageId, 'close-out');
+    assert.deepEqual(completed.json.stopSchedule, { tool: 'manage_schedule', arguments: { action: 'stop', id: scheduleId } });
   }
   assert.equal(done, true);
-  assert.equal(merged, true);
+  assert.equal(reviews, 2);
   const work = resolveWork(f.work.key);
   assert.equal(work.legacyId, undefined);
   assert.equal(work.delivery.mode, 'pr');

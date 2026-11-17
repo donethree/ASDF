@@ -572,13 +572,19 @@ Autocomplete is not a merge: the merge is recorded when `controller check`
 reports the PR completed.
 
 `controller check` takes what the agent read in Azure DevOps (`signals.pr`, or
-`signals.workItem` and `signals.hld` comments) as given; approving votes and
-passing policies approve the PR gate and new feedback sends it to repair.
-`controller watch` prepares one fixed-interval timer for work that waits on
-other people (`prepare` returns the `manage_schedule` call, `bind` records
-its ID, `stop` retires it). Each tick's prompt names the reads and the check to
-run; a tick for a watch that has ended replies `stopped`, and a check after the
-work stops waiting returns `stopSchedule`. A timer is never a human answer.
+`signals.workItem` and `signals.hld` comments) as given; approving votes,
+passing policies and a passing build approve the PR gate, and a new comment, a
+failed build or a conflict sends it to repair with the build errors and
+comments. A read without a build result is unknown, never passing.
+A reply that leaves work waiting on Azure DevOps (PR review, the merge after
+autocomplete, a design answer posted there) carries the `manage_schedule`
+call for its fixed-interval timer (15 minutes) as `next`, unless one is
+already armed in this conversation; `controller watch` binds its ID (`prepare`
+and `stop` are there for manual use). The timer carries on from review into
+the merge. Each tick's prompt names the reads (the PR, its active threads and
+its builds on `refs/pull/<id>/merge`) and the check to run; a tick for a watch
+that has ended replies `stopped`, and a check after the work stops waiting
+returns `stopSchedule`. A timer is never a human answer.
 
 ### Local work foundation
 

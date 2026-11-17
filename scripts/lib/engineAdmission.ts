@@ -68,7 +68,8 @@ function prReady(pr: any, threads: { status: string }[]): boolean {
   const approved = reviewers.some(r => Number(r?.vote) >= 5);
   const denied = reviewers.some(r => Number(r?.vote) < 0 || r?.isRequired === true && !(Number(r.vote) >= 5));
   const policiesPass = policies.every(p => p?.required !== true || p.status === 'approved');
-  return pr.status === 'active' && approved && !denied && policiesPass && ['succeeded', 'none'].includes(pr.build ?? 'none')
+  // A read with no build result has not shown a passing build.
+  return pr.status === 'active' && approved && !denied && policiesPass && ['succeeded', 'none'].includes(pr.build ?? 'unknown')
     && !pr.mergeConflicts && !threads.some(t => t.status === 'active');
 }
 // Advisory checks: run what applies to the stage's outputs and record the
@@ -360,7 +361,7 @@ function admitObservation(location: EngineLocation, snapshot: WorkflowSnapshot, 
     const threads = (Array.isArray(p.threads) ? p.threads : []).map((t: any) => ({ id: t?.id, status: t?.status ?? 'unknown',
       lastCommentIsAsdf: t?.lastComment ? isMarkedComment(t.lastComment.text) : false }));
     const ready = prReady(p, threads);
-    signals.pr = { status: p.status, approved: ready, build: p.build ?? 'none', threads, mergeConflicts: !!p.mergeConflicts };
+    signals.pr = { status: p.status, approved: ready, build: p.build ?? 'unknown', threads, mergeConflicts: !!p.mergeConflicts };
     const gate = snapshot.stages['pr-review'];
     if (ready && gate?.state === 'awaiting-approval') {
       admitted.approvedTarget = currentPRTarget(work, snapshot, admitted.execution);

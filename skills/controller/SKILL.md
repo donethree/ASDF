@@ -70,23 +70,33 @@ or `{"outcome":"not-applied"}` when they find nothing. Never repeat the write fi
 
 ## Waiting on a PR or a design answer: checks and the timer
 
-To see where it stands, read the PR (or the work item and its comments) and report:
-`node "<root>\asdf.js" controller check -Json '{"subject":<subject>,"signals":{"pr":{"id":<pr id>,"status":"<active|completed|abandoned>","reviewers":[{"vote":<10|5|0|-5|-10>,"isRequired":<true|false>}],"build":"<succeeded|failed|running|none>","mergeConflicts":<true|false>,"threads":[{"id":<id>,"status":"<active|fixed|closed>","lastComment":{"author":"<name>","text":"<text>"}}],"head":"<source commit>","mergeCommit":"<commit or null>"}}}'`
-For a design wait on an Azure DevOps item, `signals` is
-`{"workItem":{"stateCategory":"<state>"},"hld":{"comments":[{"author":"<name>","text":"<text>","createdAt":"<iso>"}]}}`.
-Approving votes and passing policies approve the PR gate; new feedback sends the
-PR to its repair worker.
+When work starts waiting on Azure DevOps (the PR's reviewers and builds, the
+merge after autocomplete, or answers to a design posted there), that reply's
+`next` is the `manage_schedule` call that creates its timer. Make it, then bind
+the ID it returned:
+`node "<root>\asdf.js" controller watch -Json '{"workKey":"<key>","operation":"bind","scheduleId":<the ID manage_schedule returned>}'`
+While the timer is armed, a waiting reply has `next: null` and a `say` with what
+it waits on: there is nothing to run, so tell the person once and stop.
 
-To re-check on a timer while it waits:
-1. `node "<root>\asdf.js" controller watch -Json '{"workKey":"<key>","operation":"prepare"}'`
-   Reply `schedule`: call `manage_schedule` with its `arguments`.
-2. `node "<root>\asdf.js" controller watch -Json '{"workKey":"<key>","operation":"bind","scheduleId":<the ID manage_schedule returned>}'`
-3. A prompt starting `ASDF_WATCH_TICK=` is the timer, not the person: it names
-   the reads and the `controller check` to run, with its `timer`. Say nothing to
-   the person unless something changed.
-4. A check reply with `stopSchedule`, or `status: "stopped"`, means the wait is
-   over: stop that schedule with `manage_schedule`. To stop it yourself:
-   `node "<root>\asdf.js" controller watch -Json '{"workKey":"<key>","operation":"stop"}'`
+A prompt starting `ASDF_WATCH_TICK=` is the timer, not the person. It names the
+reads (the PR, its active threads and its builds, or the work item and its
+comments) and the `controller check` to run with its `timer`. Say nothing to
+the person unless the reply changes something or carries `attention`.
+
+To see where it stands now, read the same things and report them:
+`node "<root>\asdf.js" controller check -Json '{"subject":<subject>,"signals":{"pr":{"id":<pr id>,"status":"<active|completed|abandoned>","reviewers":[{"vote":<10|5|0|-5|-10>,"isRequired":<true|false>}],"build":"<succeeded|failed|running|none>","buildFailures":[{"buildId":<id>,"pipeline":"<name>","errors":["<error or failed test>"]}],"mergeConflicts":<true|false>,"threads":[{"id":<id>,"status":"<active|fixed|closed>","lastComment":{"author":"<name>","text":"<text>"}}],"head":"<source commit>","mergeCommit":"<commit or null>"}}}'`
+`build` comes from the newest build of each pipeline on `refs/pull/<pr id>/merge`;
+leave it out only when you did not read the builds (then it is unknown, never
+passing). For a design wait on an Azure DevOps item, `signals` is
+`{"workItem":{"stateCategory":"<state>"},"hld":{"comments":[{"author":"<name>","text":"<text>","createdAt":"<iso>"}]}}`.
+Approving votes, passing policies and a passing build approve the PR gate. A
+new comment, a failed build or a conflict sends the PR to its repair worker,
+which gets the build errors and comments; the PR's next wait gets a new timer.
+
+A check reply with `stopSchedule`, or `status: "stopped"`, means that timer is
+over: stop it with `manage_schedule`. To stop it yourself:
+`node "<root>\asdf.js" controller watch -Json '{"workKey":"<key>","operation":"stop"}'`
+To set a timer by hand: `controller watch` with `"operation":"prepare"`, then bind.
 
 Local design waits are answered in chat; there is nothing to poll.
 
