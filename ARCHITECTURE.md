@@ -76,6 +76,9 @@ exist only for PR delivery. Express rejects an explicit route variant.
 Compile options carry recorded boolean facts with evidence references.
 Applicability uses only the closed `always`, `never`, `fact`, `all`, `any`,
 `not` predicates: absent facts remain conditional, not a fabricated skip.
+When no fact records `breakdownRequired`, the engine takes it from the
+work-item type: an ADO Feature is broken down into child items; a PBI, Bug,
+Task or local work is one deliverable and skips breakdown.
 The compiled eligibility policy always requires runtime evidence before
 product edits; compilation is not implementation authorization or proof that
 any check ran.

@@ -1063,6 +1063,18 @@ it('an ADO Feature container approves breakdown once and waits for actual childr
   assert.equal(existsSync(join(work.artifactRoot, 'hld.md')), false);
   assert.equal(a.loadWorkflow(work).snapshot.stages.implementation, undefined);
 });
+it('with no recorded breakdown fact, a PBI goes from intake to investigation and an ADO Feature to its breakdown', async () => {
+  const a = await api(); newContext();
+  newItem({ org: 'contoso', project: 'Storage', id: 481, kind: 'parent', type: 'Product Backlog Item', title: 'One deliverable' });
+  newItem({ org: 'contoso', project: 'Storage', id: 482, kind: 'feature', type: 'Feature', title: 'Several deliverables' });
+  for (const [id, first] of [[481, 'investigation'], [482, 'breakdown']] as const) {
+    const work = resolveWork(`ado:contoso:${id}`), f = { a, root: newFolder(), work };
+    const opened = cli(f.root, 'open', { eventId: `type-open-${id}`, work: work.key, selection: { profile: 'feature', options: { delivery: 'pr' } } });
+    assert.equal(opened.code, 0, JSON.stringify(opened));
+    await complete(f);
+    assert.equal(next(f).stageId, first);
+  }
+});
 it('a new ADO request needs no process reads and prepares no Azure DevOps write when it opens', async () => {
   await api(); newContext(); const root = newFolder();
   const adoTarget = { org: 'contoso', project: 'Storage', kind: 'parent', type: 'User Story', parentId: null,
@@ -1287,7 +1299,7 @@ for (const historical of [false, true]) for (const change of ['rebuild', 'delete
       const candidate = cli(f.root, 'compile', { eventId: 'cache-candidate', work: f.work.key,
         selection: { profile: 'express', options: { delivery: 'local' } } });
       assert.equal(candidate.code, 0); assert.equal(candidate.json.operationApplied, false);
-      assert.deepEqual(candidate.json.plan.compiled.facts, {});
+      assert.deepEqual(candidate.json.plan.compiled.facts, { breakdownRequired: { value: false, evidence: ['local-work'] } });
     } else rmSync(cache);
     assert.equal(next(f).kind, 'reconcile');
     const recovered = cli(f.root, 'recover', undefined, ['-Work', f.work.key]);
@@ -1319,7 +1331,7 @@ it('no-selection cache rebuild preserves the admitted facts and candidate compil
   const candidate = cli(f.root, 'compile', { eventId: 'unadopted-cache', work: f.work.key,
     selection: { profile: 'express', options: { delivery: 'local' } } });
   assert.equal(candidate.code, 0); assert.equal(candidate.json.operationApplied, false);
-  assert.deepEqual(candidate.json.plan.compiled.facts, {});
+  assert.deepEqual(candidate.json.plan.compiled.facts, { breakdownRequired: { value: false, evidence: ['local-work'] } });
   assert.deepEqual(f.a.readSnapshot(location), before); assert.deepEqual(next(f), directive);
 });
 it('derived cache failure after approval retains the committed receipt without replay', async () => {

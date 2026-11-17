@@ -37,7 +37,7 @@ it('starts local work in one call and records the intake stage without a worker'
   assert.equal(r.subject.kind, 'work');
   assert.match(r.workKey, /^local:/);
   assert.equal(r.status, 'run-stage');
-  assert.notEqual(r.directive.stageId, 'intake');
+  assert.equal(r.directive.stageId, 'investigation');
   assert.match(r.next.command, /controller prepare -Json$/);
   const work = resolveWork(r.workKey);
   const request = JSON.parse(readFileSync(join(work.artifactRoot, 'request.json'), 'utf8'));

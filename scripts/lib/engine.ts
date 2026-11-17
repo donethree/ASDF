@@ -32,8 +32,12 @@ function defaultPlan(work: WorkContext): EnginePlan {
 }
 function compiled(selection: Selection, work: WorkContext): EnginePlan {
   if (selection.options.delivery !== work.delivery.mode) fail('ASDF_ENGINE_DELIVERY', 'selected delivery differs from the actual work delivery record');
-  const container = work.ref.kind === 'ado' && getItem(work.legacyId!).kind === 'feature';
-  const plan = compilePlan(selection.profile, selection.options);
+  const item = work.ref.kind === 'ado' ? getItem(work.legacyId!) : null, container = item?.kind === 'feature';
+  // Unless a recorded fact says otherwise, the work-item type decides breakdown:
+  // an ADO Feature delivers through child items, anything else is one deliverable.
+  const facts = selection.options.facts?.breakdownRequired ? selection.options.facts : { ...selection.options.facts,
+    breakdownRequired: { value: container, evidence: [item ? `work-item-type:${item.type ?? item.kind}` : 'local-work'] } };
+  const plan = compilePlan(selection.profile, { ...selection.options, facts });
   if (container && (selection.profile === 'express' || plan.stages.find(s => s.id === 'breakdown')?.decision.value !== 'true')) fail('ASDF_ENGINE_CONTAINER', 'an ADO Feature container requires evidence-backed breakdown and child deliveries, never parent implementation');
   return { mode: 'profile', selection, compiled: plan, ...(container ? { executionMode: 'container' } : {}) };
 }
