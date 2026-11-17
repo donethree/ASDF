@@ -7,6 +7,7 @@ import { physical, atomicJson, stat } from './localState.ts';
 import { workArtifactPath, resolveWorkRepository, type WorkContext } from './work.ts';
 import { workExecutionContext, requireBaseline, type WorkExecutionContext } from './execution.ts';
 import { inspectDesignFeedback } from './liveContinuation.ts';
+import { resolveGitWorkspace, sameGitIdentity } from './workspaces.ts';
 import { fail, git } from './util.ts';
 import { bodyText, parseProof, parseTarget, record, string, type ActionTicket, type EngineEvent,
   type FileProof, type WorkflowSnapshot, type MutationResult } from './engineTypes.ts';
@@ -74,7 +75,10 @@ function currentRange(context: Pick<WorkExecutionContext, 'head' | 'codeRoot'>, 
 export function designReviewContext(work: WorkContext, location?: EngineLocation): { head: string | null; codeRoot: string | null } {
   if (!work.repository) return { head: null, codeRoot: null };
   const actual = resolveWorkRepository(work.repository.workspacePath);
-  if (!sameValue(actual.identity, work.repository.identity) || actual.workspacePhysicalPath !== work.repository.workspacePhysicalPath) fail('ASDF_ENGINE_SOURCE', 'registered design source identity changed');
+  // A legacy ADO record never stored its origin (origin: null); it is matched
+  // by organization/project/repository, as execution does.
+  if (!sameGitIdentity(work.repository.identity, resolveGitWorkspace(actual.workspacePath))
+    || actual.workspacePhysicalPath !== work.repository.workspacePhysicalPath) fail('ASDF_ENGINE_SOURCE', 'registered design source identity changed');
   const root = actual.workspacePath, head = git(root, ['rev-parse', '--verify', 'HEAD']).out.trim();
   if (!/^[0-9a-f]{40,64}$/.test(head)) fail('ASDF_ENGINE_SOURCE', 'actual registered design source commit is unavailable');
   if (location) {

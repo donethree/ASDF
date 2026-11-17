@@ -11,6 +11,8 @@ import { findRepoSkills } from '../scripts/lib/repoSkills.ts';
 import { reviewPackage } from '../scripts/lib/sdd.ts';
 import { getConfig, setConfig } from '../scripts/lib/settings.ts';
 import { getTransition } from '../scripts/lib/signals.ts';
+import { resolveWork } from '../scripts/lib/work.ts';
+import { designReviewContext } from '../scripts/lib/engineEvidence.ts';
 import { git, newContext, newFolder, newItemWorktree, newWorkspace, runCli, providerSnapshotFixture } from './helpers.ts';
 
 const parent = (id: number, org = 'contoso') =>
@@ -217,4 +219,18 @@ describe('multiline skill descriptions', () => {
       assert.match(found[0].description, /repository conventions/);
     });
   }
+});
+
+describe('legacy ADO design source', () => {
+  it('matches a registered repository whose origin was never stored', () => {
+    const ctx = newContext();
+    git('-C', ctx.workspace, '-c', 'user.email=test@example.com', '-c', 'user.name=Test', '-c', 'commit.gpgsign=false',
+      'commit', '-q', '--allow-empty', '-m', 'base');
+    parent(100);
+    setItemRepo(100, 'Storage');
+    const work = resolveWork('ado:contoso:100');
+    assert.equal((work.repository!.identity as { origin: string | null }).origin, null);
+    const source = designReviewContext(work);
+    assert.match(source.head!, /^[0-9a-f]{40,64}$/);
+  });
 });
