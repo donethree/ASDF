@@ -650,12 +650,15 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         }
         else if (event.decision === 'change') {
           a.state = 'revising'; snapshot.state = 'active'; delete snapshot.approvals[event.stageId];
+          const said = admitted.answer ? { questionId: a.question.id, answer: admitted.answer, source: event.source, at: admitted.approvalAt ?? at } : null;
           if (stagesOf(snapshot.plan).find(s => s.id === event.stageId)?.approval === 'pr') {
             // The open PR is repaired in place, never by reopening its delivery.
-            if (admitted.answer) a.answers.push({ questionId: a.question.id, answer: admitted.answer, source: event.source, at: admitted.approvalAt ?? at });
+            if (said) a.answers.push(said);
           } else {
             const producer = stagesOf(snapshot.plan).find(s => s.produces.some(o => a.question!.target.artifacts.some(x => x.path === snapshot.artifacts[o.id]?.path)));
             if (producer) snapshot.stages[producer.id].state = 'revising';
+            // The stage that rewrites the document gets the person's words with its next run.
+            if (said) (producer ? snapshot.stages[producer.id] : a).answers.push(said);
           }
         }
       }

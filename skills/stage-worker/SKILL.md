@@ -38,6 +38,9 @@ return neither receipts nor human approvals.
 
 When a domain stage needs the person's input, return `input-required` with a
 `question` (`{"prompt", "choices"?}`; no choices means a free-text answer).
+The directive's `answers` are what the person said for this stage: answers to
+its questions, or the changes they asked for when it reached their review.
+Apply every one; on a revision, change the existing document to meet them.
 For a failure, return `failed` with a `reason` (or `failure:{kind,reason}`).
 Reviews include missing information in their findings. Preserve prior
 artifacts/history. The controller reports and asks the engine for next; this

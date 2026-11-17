@@ -93,3 +93,27 @@ it('reopen leaves work alone when a later stage already changed Azure DevOps or 
   s.effects.pr = { stageId: 'investigation', status: 'confirmed' } as any;
   assert.throws(() => reduceEvent(work, s, { event: event(s, 'reopen', { reason: 'Redo.' }), at: '2026-11-07T08:00:00Z' }), { code: 'ASDF_ENGINE_REOPEN' });
 });
+it('a design change asked for in chat sends the HLD back with the person\'s words for its worker', () => {
+  const feature = compilePlan('feature', { delivery: 'local' }), featureWork = { ...work, profile: 'feature' } as WorkContext;
+  const s = initialSnapshot({ kind: 'work', key: work.key }, { mode: 'profile', compiled: feature, selection: { profile: 'feature', options: { delivery: 'local' } } });
+  const proof = (id: string, path: string) => ({ id, type: 'markdown', path: `${work.artifactRoot}\\${path}`, sha256: id.padEnd(64, '0').slice(0, 64) });
+  const hld = proof('hld', 'hld.md'), review = proof('design-review', 'design-review.md');
+  for (const stage of feature.stages) {
+    if (stage.id === 'design-approval') break;
+    Object.assign(s.stages[stage.id], { state: 'completed', number: 1, attemptId: stage.id, actionId: stage.id });
+  }
+  Object.assign(s.artifacts, { hld, 'design-review': review });
+  const gate = s.stages['design-approval'];
+  Object.assign(gate, { state: 'awaiting-approval', number: 1, attemptId: 'gate', actionId: 'gate',
+    question: { id: 'gate-q', prompt: 'Decide on the design.', choices: ['approve', 'change'], target: { hash: 'c'.repeat(64), artifacts: [hld, review] } } });
+  s.state = 'waiting';
+  const decision = { schemaVersion: 2, eventId: 'change', subject: s.subject, expectedRevision: s.revision, graphHash: feature.graphHash,
+    stageId: 'design-approval', attemptId: 'gate', actionId: 'gate', kind: 'decision', decision: 'change',
+    source: { path: 'decision.json', sha256: 'd'.repeat(64) } } as EngineEvent;
+  const r = reduceEvent(featureWork, s, { event: decision, at: '2026-11-16T16:54:31Z', answer: 'Follow the P1 schema and its PR comments.' });
+  assert.equal(r.stages['hld-synthesis'].state, 'revising');
+  const d = nextAction(featureWork, feature, r);
+  assert.equal(d.kind === 'run-stage' && d.stageId, 'hld-synthesis');
+  if (d.kind !== 'run-stage') assert.fail('the HLD is revised next');
+  assert.deepEqual(d.answers.map(x => [x.questionId, x.answer]), [['gate-q', 'Follow the P1 schema and its PR comments.']]);
+});
