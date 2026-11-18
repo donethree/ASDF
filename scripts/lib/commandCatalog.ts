@@ -35,6 +35,9 @@ export const COMMANDS: CommandSpec[] = [
     input: { subject: WORK, actionId: '<action id>', result: "<the worker's final reply, or {\"outcome\":\"confirmed\",\"id\":<returned id>}>" } },
   { group: 'controller', op: 'respond', fields: ['subject', 'questionId', 'targetHash', 'decision', 'answer', 'capture', 'native'], routine: true, summary: "Record the person's answer to an open question.",
     input: { subject: WORK, questionId: '<question id>', decision: '<one of the question choices>', answer: "<the person's words>" } },
+  { group: 'controller', op: 'verify', fields: ['subject', 'native'], routine: true, summary: "Run ASDF's own verification: the work's recorded build and test commands.",
+    input: { subject: WORK },
+    replies: 'The next step. A pass, or a check that could not run (noted), moves on to self-review; a real failure goes back to implementation.' },
   { group: 'controller', op: 'run', fields: ['subject', 'base', 'native', 'target'], routine: true, summary: 'Run the step that changes Azure DevOps, git or the local work folder.',
     input: { subject: WORK }, replies: 'ado-write: call its tool with its arguments, then controller report.' },
   { group: 'controller', op: 'check', fields: ['subject', 'signals', 'complete', 'timer', 'native'], routine: true, summary: 'Report what you read in Azure DevOps (PR state, work item state, comments).',
@@ -108,12 +111,15 @@ export interface Next { command: string; input?: Record<string, unknown>; ask?: 
 const json = (group: 'engine' | 'controller', op: string) => `${ENTRY} ${group} ${op} -Json`;
 const flagsOf = (subject: Subject) => subject.kind === 'work' ? `-Work ${subject.key}` : `-Request ${subject.id}`;
 
+const VERIFY = (subject: Subject, say: string): Next => ({ command: json('controller', 'verify'), input: { subject },
+  say: `${say} It runs the build and tests recorded for this work, so give the command a wait as long as the build.` });
 // The exact next command for a directive. null means nothing to run: the work
 // is done, or it waits on a person or a timer with nothing to ask.
 export function nextFor(subject: Subject, d: Directive | null | undefined): Next | null {
   if (!d) return null;
   switch (d.kind) {
     case 'run-stage':
+      if (d.stageId === 'verification' && !d.ticket.effect) return VERIFY(subject, 'Verification is ASDF\'s own step; no worker runs it.');
       return d.ticket.effect ? { command: json('controller', 'run'), input: { subject } }
         : { command: json('controller', 'prepare'), input: { subject, native: NATIVE },
           say: 'Then run the task tool with the reply\'s agent and prompt, and controller reconcile when it returns.' };
@@ -125,6 +131,7 @@ export function nextFor(subject: Subject, d: Directive | null | undefined): Next
         say: 'The PR waits on its reviewers and builds. To look now, read the PR, its active threads and its builds (pipelines_build on refs/pull/<id>/merge) and report them; the controller reply also sets its timer if it has none. If the person asks for changes, controller respond with decision change.' };
       if (q) return { command: json('controller', 'respond'), input: { subject, questionId: q.id, decision: `<${q.choices.join('|')}>`, answer: "<the person's words>" },
         ask: { prompt: q.prompt, choices: q.choices } };
+      if (d.stageId === 'verification') return VERIFY(subject, 'A verification run was interrupted or is still going; this finishes it.');
       return { command: json('controller', 'reconcile'), input: { subject }, say: 'When the running worker returns.' };
     }
     case 'reconcile':

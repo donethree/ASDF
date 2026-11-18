@@ -31,7 +31,7 @@ export interface StageAttempt {
   inputs: ArtifactProof[]; outputs: ArtifactProof[]; evidence: FileProof[];
   question: Question | null; history: { attemptId: string; state: AttemptState; evidence: FileProof[] }[];
   retryQuestion?: Question;
-  answers: { questionId: string; answer: string; source: FileProof; at: string }[];
+  answers: { questionId: string; answer: string; source?: FileProof; at: string }[];
   checks?: FileProof[];
   checkResults?: import('./sensors.ts').SensorResult[];
 }
@@ -328,6 +328,6 @@ export function parseEvent(value: unknown): EngineEvent {
   }
   else if (v.kind === 'workspace-binding') { string(v.workspacePath, 'configured workspace path'); parseProof(v.source); }
   else if (v.kind === 'feedback-reconcile') parseProof(v.receipt);
-  else if (v.kind === 'reopen') string(v.reason, 'reopen reason');
+  else if (v.kind === 'reopen') bodyText(v.reason, 'reopen reason');
   return v as EngineEvent;
 }

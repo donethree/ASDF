@@ -93,7 +93,7 @@ export function designReviewContext(work: WorkContext, location?: EngineLocation
 }
 function testReceipt(location: EngineLocation, proof: FileProof, ticket: ActionTicket, scope: 'task' | 'final'): void {
   const v = record(proofValue(location, proof), ['schemaVersion', 'kind', 'runId', 'subject', 'stageId', 'attemptId', 'actionId', 'scope',
-    'head', 'base', 'codeRoot', 'branch', 'taskNumber', 'policy', 'runs', 'sources', 'outcome', 'source', 'inputs', 'reason', 'pathBindings', 'absentGitMetadata'], 'test receipt');
+    'head', 'base', 'codeRoot', 'branch', 'clean', 'taskNumber', 'policy', 'runs', 'sources', 'outcome', 'source', 'inputs', 'reason', 'pathBindings', 'absentGitMetadata'], 'test receipt');
   const context = verifyExecution(location.work!);
   string(v.runId, 'actual test run identity');
   if (v.schemaVersion !== 2 || v.kind !== 'test-execution' || v.scope !== scope || !sameValue(v.subject, ticket.subject)

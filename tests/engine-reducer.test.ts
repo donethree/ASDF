@@ -4,6 +4,7 @@ import { it } from 'node:test';
 import { compilePlan } from '../scripts/lib/profiles.ts';
 import { initialSnapshot, nextAction, reduceEvent } from '../scripts/lib/engineTransitions.ts';
 import type { EngineEvent, WorkflowSnapshot } from '../scripts/lib/engineTypes.ts';
+import { parseEvent } from '../scripts/lib/engineTypes.ts';
 import type { WorkContext } from '../scripts/lib/work.ts';
 import { newFolder } from './helpers.ts';
 const work: WorkContext = { key: 'local:11111111-1111-4111-a111-111111111111', ref: { kind: 'local', uuid: '11111111-1111-4111-a111-111111111111' },
@@ -86,6 +87,27 @@ it('reopen sends a finished stage and the stages after it back, keeping their hi
   assert.deepEqual(r.completedTasks, [1]);
   const d = nextAction(work, plan, r);
   assert.equal(d.kind === 'run-stage' && d.stageId, 'intake');
+});
+it('reopen hands its reason to the reopened stage\'s worker', () => {
+  const s = snapshot('completed');
+  const r = reduceEvent(work, s, { event: event(s, 'reopen', { reason: 'Verification failed: expected 42, got 41.' }), at: '2026-11-07T08:00:00Z' });
+  const d = nextAction(work, plan, r);
+  assert.equal(d.kind, 'run-stage'); if (d.kind !== 'run-stage') assert.fail('action required');
+  assert.deepEqual(d.answers.map(a => a.answer), ['Verification failed: expected 42, got 41.']);
+});
+it('a reopen reason may span lines, as the person\'s words and a failing log do', () => {
+  const s = snapshot('completed'), reason = 'Fix the failing test:\nexpected 42, got 41.';
+  assert.equal((parseEvent(event(s, 'reopen', { reason })) as any).reason, reason);
+});
+it('a check that could not run stays on record but reaches the next worker only when it failed', () => {
+  const s = snapshot('completed');
+  const result = (outcome: 'fail' | 'could-not-run') => ({ schemaVersion: 2 as const, checkId: 'traceability', definitionHash: 'a'.repeat(64),
+    outcome, findings: [], coverage: [], reason: `The check reported ${outcome}.` });
+  s.stages.intake.checkResults = [result('could-not-run'), result('fail')];
+  s.stages.intake.checks = [{ path: 'check-1.json', sha256: 'a'.repeat(64) }, { path: 'check-2.json', sha256: 'b'.repeat(64) }];
+  const d = nextAction(work, plan, s);
+  assert.equal(d.kind, 'run-stage'); if (d.kind !== 'run-stage') assert.fail('action required');
+  assert.deepEqual(d.advisories?.map(a => a.outcome), ['fail']);
 });
 it('reopen leaves work alone when a later stage already changed Azure DevOps or git', () => {
   const s = snapshot('completed');

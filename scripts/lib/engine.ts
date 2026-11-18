@@ -16,7 +16,7 @@ import { admitEvent } from './engineAdmission.ts';
 import { commitTransition, enginePath, guarded, image, jsonBytes, preparedTransitions, projectionPath, readBytes,
   readSnapshot, readTransition, recoverPrepared, requestLocation, snapshotPath, workflowConflict, workLocation, writeCompiledPlan, textImage, type EngineLocation, type EngineStorageIO, type FileImage } from './engineStore.ts';
 import { emptyAttempt, gateRecord, graphHash, initialSnapshot, nextFromSnapshot, reduceEvent, sameValue, stagesOf } from './engineTransitions.ts';
-import { integer, invalid, parseEvent, parseSelection, parseSubject, record, string, type ActionTicket,
+import { bodyText, integer, invalid, parseEvent, parseSelection, parseSubject, record, string, type ActionTicket,
   type EngineEvent, type EnginePlan, type MutationResult, type Selection, type WorkflowSnapshot, type DecisionTarget, type FileProof } from './engineTypes.ts';
 import type { CompiledStage } from './workflowTypes.ts';
 import { resolveRules } from './rules.ts';
@@ -658,7 +658,7 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
       const input = record(readInput(p.file), ['stageId', 'reason'], 'reopen request');
       const snapshot = load(location!), stageId = string(input.stageId, 'stage to reopen');
       const eventId = `reopen-${hashContent(canonical({ subject: snapshot.subject, revision: snapshot.revision, stageId }))}`;
-      value = applyEngineEvent(location!.work, { ...binding(snapshot, 'reopen', eventId, stageId), reason: string(input.reason, 'reason') } as EngineEvent);
+      value = applyEngineEvent(location!.work, { ...binding(snapshot, 'reopen', eventId, stageId), reason: bodyText(input.reason, 'reason') } as EngineEvent);
     } else if (operation === 'compile') {
       const v = record(readInput(p.file), ['eventId', 'work', 'request', 'expectedRevision', 'selection'], 'compile');
       string(v.eventId, 'compile event ID');

@@ -7,7 +7,7 @@ import { atomicJson, atomicText, stat, physical, inside } from './localState.ts'
 import { workExecutionContext, shellWorkingDirectory, type WorkExecutionContext } from './execution.ts';
 import { resolveWork, workArtifactPath, type WorkContext } from './work.ts';
 import { string, bodyText, type FileProof, type ActionTicket } from './engineTypes.ts';
-import { fail, isObject } from './util.ts';
+import { fail, git, isObject } from './util.ts';
 
 export type CheckOutcome = 'pass' | 'fail' | 'could-not-run' | 'not-applicable';
 export type CheckCommand = { executable: string; args: string[] } | { shell: string };
@@ -74,12 +74,27 @@ export function verificationPolicy(context: WorkExecutionContext, absent?: Set<s
   }
   absent?.add(own);
   const path = repositoryFile(context, 'package.json');
-  if (!stat(path)) return { source: { path, sha256: '0'.repeat(64) }, commands: [], checks: [] };
-  let v: any;
-  try { v = JSON.parse(readFileSync(path, 'utf8')); } catch { fail('ASDF_ENGINE_CHECK_POLICY', 'package.json is not readable JSON; fix it or check the work manually'); }
-  const names = ['build', 'test', 'lint', 'typecheck'].filter(k => typeof v.scripts?.[k] === 'string' && v.scripts[k].trim());
-  return { source: proofOf(path), commands: names.map(k => k === 'test' ? 'npm test' : `npm run ${k}`) };
+  let v: any = null;
+  if (stat(path)) {
+    try { v = JSON.parse(readFileSync(path, 'utf8')); } catch { fail('ASDF_ENGINE_CHECK_POLICY', 'package.json is not readable JSON; fix it or check the work manually'); }
+  }
+  const names = ['build', 'test', 'lint', 'typecheck'].filter(k => typeof v?.scripts?.[k] === 'string' && v.scripts[k].trim());
+  if (names.length) return { source: proofOf(path), commands: names.map(k => k === 'test' ? 'npm test' : `npm run ${k}`) };
+  return baselinePolicy(work) ?? (v ? { source: proofOf(path), commands: [] } : { source: { path, sha256: '0'.repeat(64) }, commands: [], checks: [] });
 }
+// With nothing else configured, the build and test commands the checkout's
+// baseline already ran are the work's recorded commands. The baseline ran them
+// with no limit, so they get an hour each here.
+function baselinePolicy(work: WorkContext): VerificationPolicy | null {
+  const file = workArtifactPath(work, 'baseline.json');
+  let b: any;
+  try { b = JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
+  const commands = [['build', b?.buildCommand], ['test', b?.testCommand]].filter(([, c]) => typeof c === 'string' && c.trim()) as [ConfiguredCheck['id'], string][];
+  if (!commands.some(([id]) => id === 'build')) return null;
+  return { source: proofOf(file), commands: commands.map(([, c]) => c),
+    checks: commands.map(([id, c]) => ({ id, command: { shell: c }, timeoutMs: BASELINE_TIMEOUT_MS, result: 'exit-code' as const })) };
+}
+const BASELINE_TIMEOUT_MS = 3600000;
 export function policyChecks(policy: VerificationPolicy): ConfiguredCheck[] {
   return policy.checks ?? policy.commands.map(command => ({ id: command === 'npm test' ? 'test' : command.slice(8) as ConfiguredCheck['id'],
     command: { shell: command }, timeoutMs: 600000, result: 'exit-code' }));
@@ -111,6 +126,8 @@ export function executeVerification(work: WorkContext, ticket: ActionTicket, sco
     return proofOf(path);
   }
   const checks = policyChecks(policy).filter(c => scope === 'final' || c.id === 'test');
+  // Whether tracked files matched HEAD, so a later run at the same HEAD can reuse this one.
+  const status = git(context.codeRoot, ['status', '--porcelain', '--untracked-files=no']), clean = status.code === 0 && !status.out.trim();
   const sources = verificationSources(work, checks), runs: any[] = [];
   for (const check of checks) {
     if (check.notApplicable) {
@@ -143,7 +160,7 @@ export function executeVerification(work: WorkContext, ticket: ActionTicket, sco
   const outcome = !runs.length || runs.some(r => r.outcome === 'could-not-run') ? 'could-not-run' : runs.some(r => r.outcome === 'fail') ? 'fail' : 'pass';
   const reason = runs.length ? 'Repository checks completed.' : 'No checks are configured for this scope; check manually or continue with the next step.';
   const receipt = { schemaVersion: 2, kind: 'test-execution', runId, subject: ticket.subject, inputs: ticket.inputs, stageId: ticket.stageId, attemptId: ticket.attemptId,
-    actionId: ticket.actionId, scope, head: context.head, base, codeRoot: context.codeRoot, branch: context.branch, taskNumber, policy, sources: sources.files,
+    actionId: ticket.actionId, scope, head: context.head, base, codeRoot: context.codeRoot, branch: context.branch, clean, taskNumber, policy, sources: sources.files,
     pathBindings: sources.bindings, absentGitMetadata: sources.absentGitMetadata, runs, outcome, reason };
   const capture = workArtifactPath(work, 'engine', 'sources', `verification-${runId}.json`);
   atomicJson(capture, { schemaVersion: 2, kind: 'verification-capture', result: receipt });

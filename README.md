@@ -1001,6 +1001,36 @@ Items started before the engine existed carry on from where they are:
 
 ## Deterministic sensors and scoped rules
 
+### The verification stage
+
+Verification is ASDF's own step: `controller verify` runs the work's recorded
+build and test commands (the configured verification below), so no worker
+prompt adds checks or drops them, and the person is not asked to retry checks
+the agent invented.
+
+- **Commands.** The work's configured verification below; with none, the
+  build and test commands the checkout's baseline ran (`baseline.json`), an
+  hour each.
+- **Reuse.** A passing final run at the same commit with a clean tree and the
+  same commands is reused; nothing is rebuilt.
+- **Could not run.** A command that cannot start here (missing tool, no result)
+  is tried once more; one that timed out, or no command at all, is not. If it
+  still cannot run, the stage completes with the note "Not verified locally:
+  ...", which goes in the PR description; the PR's own builds decide.
+- **Real failure.** A failing build or test goes straight back to
+  implementation with the failing command and the end of its log. A failure the
+  checkout's baseline already had, or one matching the check's `knownFailure`,
+  is noted, not sent back. After two repair rounds the person is asked.
+- **Repository checks.** The lines the branch adds, against its merge base, are
+  checked for whitespace errors (`git diff --check`), non-ASCII bytes, BOM
+  changes and likely secrets. Only a likely secret sends the work back; the
+  rest are notes. A secret's value is never printed.
+
+The result is `verification.json` in the work folder: outcome
+(`pass`, `not-verified` or `fail`), summary, commit, notes, each command's exit
+code and log, and the repository findings. A worker that was already running
+verification when this changed finishes as before.
+
 ### Configured verification
 
 Put the repository's existing commands in `.asdf-verification.json` when it
@@ -1041,7 +1071,9 @@ The outer synchronous deadline is that exact budget plus 15000 ms of cleanup
 grace (at most 2147498647 ms); it does not use the same JavaScript timer.
 Invalid, nonfinite, fractional or unrepresentable budgets fail rather than
 being clamped. Package-script fallback retains a 600000 ms default per check;
-that default is not an explicit-policy maximum.
+that default is not an explicit-policy maximum. With neither a configuration
+nor package scripts, the build and test commands recorded in the work's
+`baseline.json` run as shell commands with 3600000 ms each.
 Large output never fails a check: each stream keeps its first 128 KiB and last
 384 KiB with a note of how much was omitted, and the command's own exit code
 decides the outcome.

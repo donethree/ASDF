@@ -239,8 +239,9 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
       worker: stage.worker, bindings: stage.bindings, checks: stage.sensors.filter(c => !gateCheck(stage, c)),
       context, answers: a.answers, completedTasks: [...new Set([...(snapshot.plan.mode === 'legacy' ? snapshot.plan.completedTasks : []), ...(snapshot.completedTasks ?? [])])].sort((x, y) => x - y),
       ...(snapshot.rules ? { rules: rulesForStage(snapshot.rules, stage.id) } : {}),
+      // A check that could not run stays on record; only a failure reaches the worker.
       advisories: Object.entries(snapshot.stages).flatMap(([stageId, attempt]) => (attempt.checkResults ?? []).flatMap((r, index) =>
-        ['fail', 'could-not-run'].includes(r.outcome) && attempt.checks?.[index]
+        r.outcome === 'fail' && attempt.checks?.[index]
           ? [{ stageId, checkId: r.checkId, outcome: r.outcome, reason: r.reason, findings: r.findings, proof: attempt.checks[index] }] : [])),
       policy: snapshot.plan.mode === 'profile' ? snapshot.plan.compiled.policy : null,
       outputs: stage.produces.filter(o => !gateRecord(stage, o)).map(o => ({ ...o, relativePath: o.path, path: join(context!.artifactRoot, o.path) })),
@@ -409,6 +410,8 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         history: [...prior.history, ...(prior.attemptId ? [{ attemptId: prior.attemptId, state: prior.state, evidence: prior.evidence }] : [])] };
       delete snapshot.approvals[id];
     }
+    // The reopened stage's worker is told why it runs again.
+    snapshot.stages[stage.id].answers.push({ questionId: event.eventId, answer: event.reason, at });
     if (admitted.taskProgress) snapshot.completedTasks = admitted.taskProgress.completed;
     if (snapshot.state !== 'paused') snapshot.state = 'active';
     snapshot.error = null; snapshot.blocker = null;

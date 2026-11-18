@@ -290,13 +290,14 @@ it('public root help and scripts entry expose strict engine operations', async (
   const bad = cli(newFolder(), 'next', undefined, ['-Work', 'local:missing', '-Anything', 'yes']);
   assert.equal(bad.code, 1);
 });
-it('advisory sensor failures reach the next worker and review context without an extra approval gate', async () => {
+it('an advisory check that could not run stays on record but is not handed to the next worker as a finding', async () => {
   const f = await fixture();
   await complete(f); await complete(f);
   const d = next(f);
   assert.equal(d.kind, 'run-stage');
-  assert.ok(d.advisories?.some((r: any) => r.checkId === 'claim-sources' && r.outcome === 'could-not-run' && r.proof.sha256),
-    'the controller and reviewer must receive the actual recorded advisory, not infer that an unavailable check passed');
+  const recorded = Object.values(f.a.loadWorkflow(f.work).snapshot.stages).flatMap((a: any) => a.checkResults ?? []);
+  assert.ok(recorded.some((r: any) => r.checkId === 'claim-sources' && r.outcome === 'could-not-run'), 'the result stays on record');
+  assert.ok(!d.advisories?.some((r: any) => r.outcome === 'could-not-run'), 'only a failed check reaches the worker');
 });
 it('repeated CLI and reducer next/status are byte-identical and never write', async () => {
   const f = await fixture(), before = tree(f.work.artifactRoot);

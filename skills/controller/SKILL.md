@@ -45,6 +45,27 @@ Then follow its `next`.
 Passing `"native"` to `respond`, `report`, `check` or `run` prepares the next
 worker in the same call when one is next.
 
+## Verification
+
+Verification is ASDF's own step, not a worker. When `next` names it (the stage
+is `verification`), run it and wait for it to finish; it runs the build and
+tests, which can take as long as they do in this repository:
+`node "<root>\asdf.js" controller verify -Json '{"subject":<subject>}'`
+If the shell moves it to the background, wait for it; never start a second one.
+ASDF runs the work's recorded build and test commands, reuses a passing run at
+the same commit, retries once a check that could not start (not one that timed
+out), and checks the added lines (whitespace, non-ASCII, BOM, secrets). Do not
+start a worker for it, write it a prompt, or add checks of your own. The reply's
+`verification` gives the outcome, summary and `notes`:
+- `pass`, or `not-verified` (a check could not run here): the work moves on to
+  self-review. Put the notes ("Not verified locally: ...") in the PR description;
+  the PR's own builds are the gate.
+- `fail`: a build or a test that passed before fails, or a secret was added.
+  The work goes back to implementation with the output; keep looping. After two
+  repair rounds the person is asked.
+If the reply is `wait`, a verification run is already going; wait for it to end,
+then run the same command again to read its result.
+
 ## A question
 
 Reply `question` (or `next.ask`): ask the person with `ask_user`, using its

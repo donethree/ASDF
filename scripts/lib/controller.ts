@@ -5,15 +5,15 @@ import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, rmSync
 import { isAbsolute, join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { runEngine, loadWorkflow, requestIdFor } from './engine.ts';
-import { fingerprint, verifyProof, verifyArtifact, designReviewContext } from './engineEvidence.ts';
+import { fingerprint, verifyProof, verifyArtifact, designReviewContext, executeTestEvidence, checkPolicy } from './engineEvidence.ts';
 import { requestLocation, workLocation, readSnapshot, readTransition, enginePath } from './engineStore.ts';
 import { atomicJson, atomicText, withDirectoryGuard } from './localState.ts';
 import { contextPath, getSettings, getConfig } from './settings.ts';
 import { workExecutionContext } from './execution.ts';
-import { resolveWork } from './work.ts';
+import { resolveWork, workArtifactPath } from './work.ts';
 import { adoptIntake, executeLocalIntake, directPreview, teamDestination, type StartAdo } from './backlogIntake.ts';
 import { canonical, hashContent } from './harness.ts';
-import { AsdfError, fail, isObject } from './util.ts';
+import { AsdfError, fail, git, isObject } from './util.ts';
 import { record, parseSubject, parseProof, string, type ActionTicket, type Directive,
   type EngineEvent, type FileProof, type Subject } from './engineTypes.ts';
 import type { WorkExecutionContext } from './execution.ts';
@@ -24,7 +24,8 @@ import { prepareLocalPRWait, readLocalPRWatch, bindLocalPRSchedule, stopLocalPRW
 import { readLiveWatch } from './liveWatch.ts';
 import { prepareLiveWait, bindLiveSchedule, stopLiveWatch } from './liveContinuation.ts';
 import { findRepoSkills } from './repoSkills.ts';
-import { graphHash } from './engineTransitions.ts';
+import { graphHash, sameValue, stagesOf } from './engineTransitions.ts';
+import { checkRepoRules, diffBase } from './repoRules.ts';
 import { selectedConversation, publishConversationIndex, promptPayload, retainPrompt, retainSelectedPrompt, retainSelectionEntry,
   conversationIndexMatches, originalConversationEntry, retainFormResponse, originalPromptText, formAction } from './engineNativeChat.ts';
 import { parseHostReturn, nativeTaskReturn, backgroundAgentId, hasFinalResult } from './controllerReturn.ts';
@@ -80,7 +81,8 @@ function flags(subject: Subject): string[] { return subject.kind === 'work' ? ['
 function engine(operation: string, subject: Subject, input?: unknown): any {
   const file = input === undefined ? null : enginePath(location(subject), 'engine', 'controller', `command-${randomUUID()}.json`);
   if (file) atomicJson(file, input);
-  const r = runEngine([operation, ...(file ? ['-File', file] : flags(subject))]);
+  // Reopen names its work and takes its input from the file.
+  const r = runEngine([operation, ...(file ? ['-File', file, ...(operation === 'reopen' ? flags(subject) : [])] : flags(subject))]);
   const value = JSON.parse(r.output);
   if (r.exitCode) throw Object.assign(new AsdfError(value.error, value.message), value);
   return value;
@@ -236,6 +238,8 @@ export function prepareController(subject: Subject, base?: string, host?: Contro
     presentQuestion(subject, d);
     return { status: 'question', directive: engine('next', subject) };
   }
+  // Verification is ASDF's own step; controller verify runs it, never a worker.
+  if (d.kind === 'run-stage' && d.stageId === 'verification' && !d.ticket.effect) return { status: 'run-stage', directive: d };
   if (d.kind !== 'run-stage' && d.kind !== 'ask') return { status: d.kind, directive: d };
   if (d.kind === 'run-stage') preflight(d, host, native);
   // Load before start so unreadable context never leaves an unobserved worker.
@@ -481,6 +485,11 @@ export function recoverNotInvoked(subject: Subject, actionId: string) {
 }
 export async function runController(subject: Subject, host: ControllerHost = {}, base?: string): Promise<any> {
   promoteRequestConversation(subject);
+  if (verifying(engine('next', subject)) && !workerVerifying(subject)) {
+    const verification = guardedVerify(subject);
+    return verification === 'busy' ? { status: 'wait', directive: engine('next', subject) }
+      : { status: 'reported', stageId: 'verification', verification, directive: engine('next', subject) };
+  }
   const prepared = prepareController(subject, base, host);
   if (prepared.status !== 'prepared') return prepared;
   const i = prepared.invocation as Invocation, t = i.ticket;
@@ -523,6 +532,8 @@ export async function reconcileController(subject: Subject, host: ControllerHost
   const effect = d.kind === 'reconcile' ? snapshot.effects[d.id] : null;
   const actionId = effect?.actionId ?? running?.actionId;
   if (!actionId) return { status: d.kind, directive: d };
+  // ASDF's own verification has no worker to reconcile; controller verify finishes it.
+  if (!effect && verifying(d) && !existsSync(pathFor(subject, actionId, 'invocation.json'))) return { status: 'wait', directive: d };
   const i = saved(subject, actionId), report = pathFor(subject, actionId, 'report.json');
   if (existsSync(report)) {
     const previous = JSON.parse(readFileSync(report, 'utf8')), committed = readTransition(l, previous.eventId)?.status === 'committed';
@@ -822,6 +833,131 @@ function completeWorkIntake(subject: Subject, d: RunDirective, origin: RequestPl
   const s = readSnapshot(location(subject))!;
   engine('report', subject, { ...bind(t, 'stage-result', { outcome: 'complete', outputs, evidence: [], sensorInputs: { indexes: [] } },
     'intake-recorded'), expectedRevision: s.revision });
+}
+// Verification is ASDF's own step, not a worker's: it runs the build and test
+// commands recorded for the work, so no worker prompt can add checks or drop
+// them. A passing run at the same clean HEAD is reused. A check that cannot run
+// is tried once more and then noted, and the PR's own builds decide. A real
+// failure goes back to implementation with its output, at most twice before
+// the person decides.
+const REPAIR_ROUNDS = 2;
+type Verified = { outcome: 'pass' | 'not-verified' | 'fail'; summary: string; notes: string[] };
+function verifying(d: Directive): boolean {
+  return d.kind === 'run-stage' && d.stageId === 'verification' && !d.ticket.effect
+    || d.kind === 'wait' && d.stageId === 'verification' && !d.question;
+}
+// A worker started before verification became ASDF's own step finishes on its own.
+function workerVerifying(subject: Subject): boolean {
+  const a = readSnapshot(location(subject))?.stages.verification;
+  return a?.state === 'running' && !!a.actionId && existsSync(pathFor(subject, a.actionId, 'invocation.json'));
+}
+function guardedVerify(subject: Subject): Verified | null | 'busy' {
+  try { return withDirectoryGuard(enginePath(location(subject), 'engine', 'controller', '.verify-guard'), () => verifyNow(subject)); }
+  catch (error) {
+    if ((error as AsdfError).code === 'ASDF_LOCK_BUSY') return 'busy';
+    throw error;
+  }
+}
+export async function verifyController(subject: Subject, native?: NativeCapabilities): Promise<any> {
+  if (subject.kind !== 'work') fail('ASDF_CONTROLLER_ARGUMENT', 'verification belongs to work; give its work subject');
+  const d: Directive = engine('next', subject);
+  if (!verifying(d)) return settle(subject, native);
+  if (workerVerifying(subject)) return reply(subject, 'wait', d, { next: { command: `${ENTRY} controller reconcile -Json`, input: { subject },
+    say: 'A worker is verifying this work; reconcile when it returns.' } });
+  const verified = guardedVerify(subject);
+  if (verified === 'busy') return reply(subject, 'wait', d, { reason: 'Another command is running this verification; run this again when it finishes.' });
+  return { ...(await settle(subject, native)), ...(verified ? { verification: verified } : {}) };
+}
+function verifyNow(subject: Subject): Verified | null {
+  const d: Directive = engine('next', subject);
+  if (subject.kind !== 'work' || !verifying(d) || workerVerifying(subject)) return null;
+  if (d.kind === 'run-stage' && engine('start', subject, d.ticket).directive?.kind === 'reconcile') return null;
+  const work = resolveWork(subject.key), l = location(subject), s = readSnapshot(l)!, a = s.stages.verification;
+  const ticket: ActionTicket = { schemaVersion: 2, eventId: `${a.actionId}:verify`, subject, expectedRevision: s.revision, graphHash: graphHash(s.plan),
+    directiveId: a.actionId!, stageId: 'verification', attemptId: a.attemptId!, actionId: a.actionId!, kind: 'run-stage', inputs: a.inputs, target: null, effect: null };
+  const read = (p: FileProof) => JSON.parse(readFileSync(p.path, 'utf8'));
+  const baseline = (() => { try { return read({ path: workArtifactPath(work, 'baseline.json'), sha256: '' }); } catch { return null; } })();
+  const notes: string[] = [], receipts: FileProof[] = [];
+  let context: WorkExecutionContext | null = null, receipt: any = null, reused: string | null = null, base: string | null = null, clean = false;
+  let rules: ReturnType<typeof checkRepoRules> = { base: null, findings: [], blocking: [] };
+  try { context = workExecutionContext(work); } catch (error) { notes.push(`Not verified locally: ${(error as Error).message}. The PR's own builds decide.`); }
+  // A failure the baseline at checkout already had, or a configured known failure, is not new.
+  const preexisting = (r: any) => baseline?.passed === false
+    || !!r.knownFailure && !!r.log?.path && existsSync(r.log.path) && readFileSync(r.log.path, 'utf8').includes(r.knownFailure);
+  const failures = (r: any) => (r?.runs ?? []).filter((x: any) => x.outcome === 'fail' && !preexisting(x));
+  const unrun = (r: any) => !r || r.kind === 'verification-unavailable' || !r.runs?.length || r.runs.some((x: any) => x.outcome === 'could-not-run');
+  if (context) {
+    const codeRoot = context.codeRoot, head = context.head;
+    base = diffBase(codeRoot, s.prTarget?.targetRefName ?? null, [work.repository?.checkout?.head ?? null, baseline?.head ?? null]);
+    const status = git(codeRoot, ['status', '--porcelain', '--untracked-files=no']);
+    clean = status.code === 0 && !status.out.trim();
+    let policy: unknown = null;
+    try { policy = checkPolicy(context); } catch { /* the run records why it could not read its commands */ }
+    const prior = clean && policy ? Object.values(s.checkRuns ?? {}).reverse().map(p => {
+      try { return { proof: p, value: read(p) }; } catch { return null; }
+    }).find(r => r && r.value.kind === 'test-execution' && r.value.scope === 'final' && r.value.outcome === 'pass'
+      && r.value.clean === true && r.value.head === head && sameValue(r.value.policy, policy)) : null;
+    const run = () => {
+      try {
+        const proof = executeTestEvidence(work, { ...ticket, expectedRevision: readSnapshot(l)!.revision }, 'final', 1, base ?? head);
+        receipts.push(proof);
+        return read(proof);
+      } catch (error) { return { kind: 'verification-unavailable', reason: (error as Error).message, runs: [] }; }
+    };
+    if (prior) { receipt = prior.value; reused = prior.value.runId; receipts.push(prior.proof); notes.push(`Reused the passing run at ${head.slice(0, 8)}; nothing changed since.`); }
+    else {
+      receipt = run();
+      // A check that could not start may start next time; a timeout would only make the person wait through it again.
+      const retryable = receipt.kind === 'test-execution' && receipt.runs.some((x: any) => x.outcome === 'could-not-run' && !x.process?.timedOut);
+      if (retryable && !failures(receipt).length) receipt = run();
+    }
+    rules = checkRepoRules(codeRoot, base);
+  }
+  for (const r of receipt?.runs ?? []) if (r.outcome === 'fail' && preexisting(r)) notes.push(`${r.id} failed as it did at the baseline, so it is not treated as new: ${r.command}`);
+  if (context && unrun(receipt)) {
+    const why = [...(receipt?.runs ?? []).filter((r: any) => r.outcome === 'could-not-run').map((r: any) => `${r.id}: ${r.reason}`),
+      ...(receipt?.kind === 'verification-unavailable' || !receipt?.runs?.length ? [receipt?.reason ?? 'no commands are recorded for this work'] : [])];
+    notes.push(`Not verified locally (${why.join('; ')}). The PR's own builds decide.`);
+  }
+  const listed = (rule: string) => rules.findings.filter(f => f.rule === rule).slice(0, 10).map(f => `${f.path}${f.line ? `:${f.line}` : ''}`).join(', ');
+  if (context && !base) notes.push('Repository checks did not run: no commit to diff the branch from was found.');
+  if (listed('non-ascii')) notes.push(`Added lines with non-ASCII bytes: ${listed('non-ascii')}.`);
+  if (listed('whitespace')) notes.push(`Whitespace errors (git diff --check): ${listed('whitespace')}.`);
+  if (listed('bom')) notes.push(`BOM changes: ${listed('bom')}.`);
+  for (const f of rules.blocking) notes.push(`Possible secret at ${f.path}:${f.line} (${f.detail}).`);
+  const failed = failures(receipt);
+  const outcome: Verified['outcome'] = failed.length || rules.blocking.length ? 'fail' : !context || unrun(receipt) ? 'not-verified' : 'pass';
+  const known = (receipt?.runs ?? []).filter((r: any) => r.outcome === 'fail' && preexisting(r)).length;
+  const summary = outcome === 'pass' ? known ? `Ran at ${context!.head.slice(0, 8)}; nothing new fails, and the failures the baseline already had remain.`
+    : `Build and tests passed at ${context!.head.slice(0, 8)}.`
+    : outcome === 'not-verified' ? 'Not verified locally; the PR\'s own builds decide.'
+    : `Verification failed: ${[...failed.map((r: any) => `${r.id} exited ${r.exitCode}`), ...rules.blocking.map(f => `possible secret at ${f.path}:${f.line}`)].join('; ')}.`;
+  const stage = stagesOf(s.plan).find(x => x.id === 'verification');
+  const out = workArtifactPath(work, stage?.produces.find(o => o.id === 'verification')?.path ?? 'verification.json');
+  atomicJson(out, { schemaVersion: 2, kind: 'asdf-verification', outcome, summary, head: context?.head ?? null, branch: context?.branch ?? null,
+    clean, policy: receipt?.policy?.source?.path ?? null, reused, notes,
+    commands: (receipt?.runs ?? []).map((r: any) => ({ id: r.id, command: r.command ?? null, outcome: r.outcome, exitCode: r.exitCode ?? null,
+      reason: r.reason, log: r.log?.path ?? null })),
+    repositoryChecks: { base, findings: rules.findings }, receipts: receipts.map(p => p.path), recordedAt: new Date().toISOString() });
+  const output = fingerprint(out), t: ActionTicket = { ...ticket, expectedRevision: readSnapshot(l)!.revision };
+  if (outcome !== 'fail') {
+    engine('report', subject, bind(t, 'stage-result', { outcome: 'complete', outputs: [output], evidence: receipts, sensorInputs: { indexes: [] } },
+      `verified-${output.sha256.slice(0, 16)}`));
+    return { outcome, summary, notes };
+  }
+  engine('report', subject, bind(t, 'stage-result', { outcome: 'failed', outputs: [], evidence: receipts,
+    failure: { kind: 'check', reason: summary, source: output } }, `verify-failed-${output.sha256.slice(0, 16)}`));
+  if (a.history.filter(h => h.state === 'failed').length < REPAIR_ROUNDS && stagesOf(s.plan).some(x => x.id === 'implementation')) {
+    const logs = failed.map((r: any) => {
+      const text = r.log?.path && existsSync(r.log.path) ? readFileSync(r.log.path, 'utf8') : '';
+      return `${r.id}: \`${r.command}\` exited ${r.exitCode}. Log: ${r.log?.path ?? 'none'}\n${text.split(/\r?\n/).filter(Boolean).slice(-40).join('\n')}`;
+    });
+    const secrets = rules.blocking.map(f => `Possible secret at ${f.path}:${f.line} (${f.detail}); remove it and keep it out of the repository.`);
+    engine('reopen', subject, { stageId: 'implementation', reason: [
+      'Verification found problems to fix before the PR. The planned tasks stay done: fix these, rerun the failing command, commit, and report complete.',
+      ...logs, ...secrets].join('\n\n').slice(0, 6000) });
+  }
+  return { outcome, summary, notes };
 }
 const samePath = (a: string, b: string) => a.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase() === b.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
 function bindWorkspace(subject: Subject, origin: RequestPlan | null): string | null {
@@ -1150,8 +1286,8 @@ export function watchController(input: unknown) {
 
 export const CONTROLLER_HELP = `Every reply carries "next": the exact command (and JSON) to run after it.
 Input: -Json '<json>', -File <path>, or -File - to read stdin. An Adapter module (-Adapter <absolute path>) is only for tests and custom hosts.`;
-const ROUTINE_SUBJECT_OPS = ['prepare', 'run', 'reconcile', 'review-prepare'];
-const TIMED_OPS = ['start', 'select-session', 'respond', 'report', 'check', 'prepare', 'run', 'reconcile', 'recover-not-invoked'];
+const ROUTINE_SUBJECT_OPS = ['prepare', 'run', 'reconcile', 'review-prepare', 'verify'];
+const TIMED_OPS = ['start', 'select-session', 'respond', 'report', 'check', 'prepare', 'run', 'reconcile', 'recover-not-invoked', 'verify'];
 // Whether the next step needs neither the person's answer nor a worker the
 // caller has not offered to run.
 function automatic(subject: Subject, native?: NativeCapabilities): boolean {
@@ -1223,6 +1359,7 @@ export async function runControllerCli(args: string[]) {
       const subject = parseSubject(input.subject), d: Directive = engine('next', subject);
       const effect = d.kind === 'run-stage' ? d.ticket.effect : null;
       if (operation === 'review-prepare') value = prepareControllerReview(subject, input.native);
+      else if (operation === 'verify') value = await verifyController(subject, input.native);
       else if (p.adapter && operation === 'run') value = await runController(subject, host, input.base);
       else if (p.adapter && operation === 'reconcile') value = await reconcileController(subject, host);
       else if (operation === 'reconcile') {

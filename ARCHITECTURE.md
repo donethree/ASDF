@@ -443,7 +443,7 @@ authoring-work engine journals and immutable adopted-rule sources.
 
 | Surface | Owner |
 |---|---|
-| [`controller.ts`](scripts/lib/controller.ts) | Canonical `asdf.js controller` start/prepare/run/report/respond/reconcile/check/watch. `settle` runs every step that needs neither the person nor a worker and stops at a question, an Azure DevOps call, a worker or a wait. A reply that leaves work waiting on Azure DevOps carries its timer (`withWatch`); a check keeps it from review through the merge and hands the PR repair worker what the check read (`pr-feedback`). Worker/reviewer and write-reply capture, native association/handoff. Worker replies, answers and reads are taken as given. |
+| [`controller.ts`](scripts/lib/controller.ts) | Canonical `asdf.js controller` start/prepare/run/report/respond/reconcile/check/watch/verify. `settle` runs every step that needs neither the person nor a worker and stops at a question, an Azure DevOps call, a worker or a wait. `verify` runs the verification stage itself (no worker). A reply that leaves work waiting on Azure DevOps carries its timer (`withWatch`); a check keeps it from review through the merge and hands the PR repair worker what the check read (`pr-feedback`). Worker/reviewer and write-reply capture, native association/handoff. Worker replies, answers and reads are taken as given. |
 | [`controllerReturn.ts`](scripts/lib/controllerReturn.ts) | Lenient parsing of stage/reviewer finals: JSON in prose or a fence, unknown fields ignored, paths fingerprinted, a missing failure source or question target filled in. Start acknowledgements are not terminal results. |
 | [`nativeHookInput.ts`](scripts/lib/nativeHookInput.ts) | Extensible host-envelope projection and nonblocking capture diagnostics. Engine command schemas remain strict; original capture bytes retain unconsumed metadata. |
 | [`engineNativeChat.ts`](scripts/lib/engineNativeChat.ts) | Conversation selection, scoped prompt/form observations and request-to-work association. No lifetime work/session lock or timestamp-based approval. |
@@ -992,6 +992,10 @@ The implementation is split into:
   [`verificationProcess.ts`](scripts/lib/verificationProcess.ts): explicit
   repository policies, real bounded command supervision, source/path/log
   fingerprints and truthful pass/fail/could-not-run/not-applicable results.
+- [`repoRules.ts`](scripts/lib/repoRules.ts): the branch's diff base and
+  added-line repository checks (whitespace, non-ASCII, BOM, likely secrets) for
+  the verification stage; only a likely secret blocks, and its value is never
+  echoed.
 - [`sensors.ts`](scripts/lib/sensors.ts): the bounded section interpreter,
   structured sources, authoritative upstream ID coverage and active-route
   design/plan/code/test traces. No Markdown dependency or semantic-review parity.
@@ -1080,6 +1084,17 @@ Derived compiled-plan cache remains outside authority and recovery participants.
 `engine verify -File` runs the configured tools and records the run as a
 `check-execution` in `checkRuns`. The record informs the verification and
 review stages; nothing waits on it, and no stage refuses for want of one.
+The verification stage itself is not a worker: `controller verify` starts its
+attempt, runs final-scope `executeTestEvidence` (or reuses a passing run at the
+same clean HEAD and policy), retries once when a check could not start (never
+after a timeout), runs
+`repoRules.ts` over the branch's added lines, writes `verification.json` and
+reports the attempt. A could-not-run result completes with a note. A real
+failure, or a likely secret, fails the attempt and reopens implementation with
+the failure as the reopen reason, which reaches the worker as an answer; after
+two failed attempts the failure question goes to the person. A directory guard
+keeps a second caller from running the same verification. Advisory sensor
+results that could not run stay recorded but are not handed to the next worker.
 Commands run outside guards. Failed, malformed or unavailable checks keep their
 logs and outcomes; a known failure is never relabelled a pass. Explicit
 budgets are positive integer milliseconds through Node's supervisor timer limit

@@ -27,3 +27,8 @@ reports your final reply to the engine as given and runs no extra lanes.
 
 Return after implementation. Verification, self-review, delivery and close-out
 are later engine-selected stations, not branches in this worker.
+
+When verification sends the work back, every plan task is already done and the
+directive's `answers` carry the failing command and its output. Fix those
+failures, rerun the failing command in codeRoot, commit, and report `complete`
+with the same `tasks`.
