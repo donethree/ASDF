@@ -19,13 +19,15 @@ const WORK = { kind: 'work', key: '<work key>' };
 const NATIVE = { agents: ['<agent types this session has>'], skills: ['<skill names this session has>'], instructionExecutor: 'general-purpose' };
 
 export const COMMANDS: CommandSpec[] = [
-  { group: 'controller', op: 'start', fields: ['intentId', 'title', 'entry', 'sessionStart', 'tracking', 'profile', 'delivery', 'workspacePath', 'ado', 'featureCache', 'native'], routine: true, summary: 'Start new work from the intake answers, in one step.',
-    input: { intentId: '<new uuid>', title: '<title>', entry: "<the person's whole message>", sessionStart: '<the ASDF_NATIVE_SESSION_START object>',
+  { group: 'controller', op: 'start', fields: ['intentId', 'title', 'entry', 'description', 'acceptanceCriteria', 'sessionStart', 'tracking', 'profile', 'delivery', 'workspacePath', 'ado', 'featureCache', 'native'], routine: true, summary: 'Start new work from the intake answers, in one step.',
+    input: { intentId: '<new uuid>', title: '<title>', entry: "<the person's whole message>", description: '<human-readable scope>', acceptanceCriteria: '<acceptance criteria, optional>', sessionStart: '<the ASDF_NATIVE_SESSION_START object>',
       tracking: '<local|ado>', profile: '<feature|bugfix|refactor|express>', delivery: '<local|pr>', workspacePath: '<repository folder, optional>',
       ado: { team: '<team>', type: '<work item type>', parent: { id: '<feature id>' } }, featureCache: { team: '<team>', items: ['<features you read, optional>'] } },
     replies: 'local: started, with the first stage. Azure DevOps: question, the Create preview to ask the person.' },
   { group: 'controller', op: 'select-session', fields: ['subject', 'observation', 'sessionStart', 'entry'], routine: true, summary: 'Tie existing work to this conversation.',
     input: { subject: WORK, sessionStart: '<the ASDF_NATIVE_SESSION_START object>', entry: "<the person's whole message>" } },
+  { group: 'controller', op: 'children', fields: ['subject', 'children', 'native'], routine: true, summary: 'Create or reconcile the approved Feature children using intake.',
+    input: { subject: WORK, children: '<optional creation list from the approved breakdown>' } },
   { group: 'controller', op: 'prepare', fields: ['subject', 'base', 'native', 'target'], routine: true, summary: 'Start the next stage and get its worker.',
     input: { subject: WORK, native: NATIVE },
     replies: 'prepared: run the task tool with its agent and prompt (keep the ASDF_INVOCATION= and ASDF_RESULT_CAPTURE= lines).' },
@@ -62,7 +64,7 @@ export const COMMANDS: CommandSpec[] = [
   { group: 'engine', op: 'next', routine: true, summary: 'Where the work stands and what comes next (read-only).', args: '-Work <key> | -Request <id>', input: null },
   { group: 'engine', op: 'status', routine: true, summary: 'The full state of the work (read-only).', args: '-Work <key> | -Request <id>', input: null },
   { group: 'engine', op: 'resume', routine: true, summary: 'Continue paused or blocked work.', args: '-Work <key>', input: null },
-  { group: 'engine', op: 'adopt', routine: true, summary: "Take the person's edits to the recorded documents.", args: '-Work <key>', input: null },
+  { group: 'engine', op: 'adopt', summary: 'Compatibility no-op: documents are always read as edited.', args: '-Work <key>', input: null },
   { group: 'engine', op: 'recover', summary: 'Finish an interrupted engine update.', args: '-Work <key> | -Request <id>', input: null },
   { group: 'engine', op: 'reopen', routine: true, summary: 'Run a finished stage again, keeping its work.', args: '-Work <key>', input: { stageId: '<stage>', reason: "<the person's words>" } },
   { group: 'engine', op: 'open', summary: 'Open existing work in the engine.', input: { eventId: '<new uuid>', work: '<work key>' } },
@@ -118,6 +120,7 @@ const VERIFY = (subject: Subject, say: string): Next => ({ command: json('contro
 export function nextFor(subject: Subject, d: Directive | null | undefined): Next | null {
   if (!d) return null;
   switch (d.kind) {
+    case 'create-children': return { command: json('controller', 'children'), input: { subject } };
     case 'run-stage':
       if (d.stageId === 'verification' && !d.ticket.effect) return VERIFY(subject, 'Verification is ASDF\'s own step; no worker runs it.');
       return d.ticket.effect ? { command: json('controller', 'run'), input: { subject } }
@@ -132,6 +135,8 @@ export function nextFor(subject: Subject, d: Directive | null | undefined): Next
       if (q) return { command: json('controller', 'respond'), input: { subject, questionId: q.id, decision: `<${q.choices.join('|')}>`, answer: "<the person's words>" },
         ask: { prompt: q.prompt, choices: q.choices } };
       if (d.stageId === 'verification') return VERIFY(subject, 'A verification run was interrupted or is still going; this finishes it.');
+      if (d.stageId === 'close-out') return { command: json('controller', 'check'), input: { subject, signals: { pbis: '<current child IDs, parent IDs and state categories>' } },
+        say: 'Waiting for the recorded child items to be delivered; read their current ADO states before checking again.' };
       return { command: json('controller', 'reconcile'), input: { subject }, say: 'When the running worker returns.' };
     }
     case 'reconcile':
@@ -139,7 +144,6 @@ export function nextFor(subject: Subject, d: Directive | null | undefined): Next
     case 'blocked':
       if (d.retry) return { command: json('controller', 'respond'), input: { subject, questionId: d.retry.questionId, decision: 'retry', answer: "<the person's words>" },
         say: d.reason, ask: { prompt: `${d.reason} Retry?`, choices: ['retry'] } };
-      if (d.adopt?.length) return { command: json('controller', 'prepare'), input: { subject, native: NATIVE }, say: 'Preparing adopts the edited documents.' };
       return { command: `${ENTRY} engine resume ${flagsOf(subject)}`, say: `${d.reason} Resume once the person says it is resolved.` };
     case 'paused':
       return { command: `${ENTRY} engine resume ${flagsOf(subject)}`, say: `${d.reason} Resume when the person asks.` };

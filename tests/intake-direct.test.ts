@@ -6,12 +6,13 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { it } from 'node:test';
-import { newContext, sampleConfig } from './helpers.ts';
+import { newContext, sampleConfig, proofFixture } from './helpers.ts';
 import { setConfig } from '../scripts/lib/settings.ts';
 import { runControllerCli, captureToolResult } from '../scripts/lib/controller.ts';
 import { resolveWork } from '../scripts/lib/work.ts';
 import { readIntakeCache } from '../scripts/lib/intakeCache.ts';
 import { intakeContext } from '../scripts/lib/intakeContext.ts';
+import { breakdownChildren } from '../scripts/lib/backlogIntake.ts';
 
 const ENTRY = join(import.meta.dirname, '..', 'asdf.js');
 async function cli(op: string, input: unknown) {
@@ -29,6 +30,16 @@ function adoContext() {
   return ctx;
 }
 const created = (id: number) => ({ outcome: 'confirmed', id });
+
+it('accepts harmless extra context in a child creation list', () => {
+  const plan = breakdownChildren({ team: 'Blob Store', summary: 'The approved plan', items: [
+    { key: 'read', title: 'Read metadata', description: 'Read metadata without writes.', notes: 'Source-backed delivery' },
+    { key: 'write', title: 'Write metadata', description: 'Use the observed metadata.', dependsOn: ['read'] },
+  ] });
+  assert.equal(plan.items[0].description, 'Read metadata without writes.');
+  assert.equal(plan.items[0].profile, 'feature');
+  assert.deepEqual(plan.items[1].dependsOn, ['read']);
+});
 
 it('starts local work in one call and records the intake stage without a worker', async () => {
   const ctx = newContext();
@@ -97,6 +108,87 @@ it('creates a new Feature first and puts the item under the ID that step returne
   assert.equal(request.ado.parentId, 900);
 });
 
+it('publishes human-readable scope and acceptance criteria, not the intake invocation', async () => {
+  adoContext();
+  const entry = '/asdf:intake https://dev.azure.com/contoso/Storage/_workitems/edit/4100';
+  const description = '## Scope\nInclude the region in cache keys without changing existing expiration behavior.';
+  const acceptanceCriteria = '- Identical keys in different regions do not collide.';
+  const asked = await cli('start', { intentId: randomUUID(), title: 'Region-aware cache', entry,
+    description, acceptanceCriteria, tracking: 'ado', profile: 'feature', ado: { team: 'Blob Store', parent: { id: 4100 } } });
+  assert.ok(asked.next.ask.prompt.includes(description), 'the confirmation shows the content that will be published');
+  const write = await cli('respond', { subject: asked.subject, questionId: asked.directive.question.id, decision: 'create' });
+  assert.deepEqual(write.arguments.fields.find((f: { name: string }) => f.name === 'System.Description'),
+    { name: 'System.Description', value: description, format: 'Markdown' });
+  assert.deepEqual(write.arguments.fields.find((f: { name: string }) => f.name === 'Microsoft.VSTS.Common.AcceptanceCriteria'),
+    { name: 'Microsoft.VSTS.Common.AcceptanceCriteria', value: acceptanceCriteria, format: 'Markdown' });
+  const link = await cli('report', { subject: write.subject, result: created(502) });
+  const done = await cli('report', { subject: link.subject, result: created(502) });
+  const request = JSON.parse(readFileSync(join(resolveWork(done.workKey).artifactRoot, 'request.json'), 'utf8'));
+  assert.equal(request.scope, description);
+  assert.equal(request.acceptanceCriteria, acceptanceCriteria);
+  assert.equal(request.entry, entry, 'the original invocation remains provenance, not scope');
+});
+
+it('inherits a selected parent\'s iteration and assignee before unrelated team defaults', async () => {
+  const ctx = newContext(), config: any = sampleConfig([ctx.workspace]);
+  config.orgs[0].projects[0].watchScopes = [{ kind: 'team', team: 'Blob Store' }];
+  config.workItemTypes = { parent: ['Product Backlog Item'], task: ['Task', 'Bug'], feature: ['Feature'] };
+  setConfig(config);
+  const asked = await cli('start', { intentId: randomUUID(), title: 'Child with inherited destination', tracking: 'ado', profile: 'feature',
+    ado: { team: 'Blob Store', parent: { id: 4100, title: 'Parent', areaPath: 'Storage\\Area', iterationPath: 'Storage\\2026\\Q4', assignee: 'owner@contoso.test' } } });
+  const write = await cli('respond', { subject: asked.subject, questionId: asked.directive.question.id, decision: 'create' });
+  const fields = Object.fromEntries(write.arguments.fields.map((f: { name: string; value: unknown }) => [f.name, f.value]));
+  assert.equal(fields['System.IterationPath'], 'Storage\\2026\\Q4');
+  assert.equal(fields['System.AssignedTo'], 'owner@contoso.test');
+  assert.equal(fields['System.Description'], 'Child with inherited destination');
+});
+
+it('approving a Feature creates its described children through intake and records their dependencies', async () => {
+  const ctx = adoContext();
+  const asked = await cli('start', { intentId: randomUUID(), title: 'Cache isolation', tracking: 'ado', profile: 'feature',
+    workspacePath: ctx.workspace, ado: { team: 'Blob Store', existing: { id: 4100, type: 'Feature' } } });
+  const selected = await cli('respond', { subject: asked.subject, questionId: asked.directive.question.id, decision: 'select' });
+  const subject = selected.subject, work = resolveWork(selected.workKey);
+  await cli('prepare', { subject, native: { agents: ['general-purpose'], skills: [], instructionExecutor: 'general-purpose' } });
+  const document = proofFixture(work.artifactRoot, 'breakdown.md', '# Cache isolation\nRead region metadata, then use it for cache writes.\n');
+  const plan = proofFixture(work.artifactRoot, 'breakdown-children.json', {
+    team: 'Blob Store', assignee: 'jdoe@contoso.test', areaPath: 'Storage\\Blob', iterationPath: 'Storage\\2026\\Q4',
+    items: [
+      { key: 'read', title: 'Read region metadata', description: 'Read the current region without changing cache behavior.',
+        acceptanceCriteria: '- Missing region is reported explicitly.', profile: 'feature', workspacePath: ctx.workspace },
+      { key: 'write', title: 'Region-aware cache writes', description: 'Use the region metadata in cache keys.',
+        profile: 'feature', workspacePath: ctx.workspace, dependsOn: ['read'] },
+    ],
+  });
+  const ready = await cli('report', { subject, result: { outcome: 'complete', outputs: [document.path, plan.path] } });
+  assert.equal(ready.directive.kind, 'wait', 'no child is created before approval');
+  const first = await cli('respond', { subject, questionId: ready.directive.question.id, decision: 'approve', answer: 'Create these children.' });
+  assert.equal(first.status, 'ado-write');
+  assert.equal(first.arguments.action, 'create');
+  const fields = Object.fromEntries(first.arguments.fields.map((f: { name: string; value: unknown }) => [f.name, f.value]));
+  assert.equal(fields['System.Description'], 'Read the current region without changing cache behavior.');
+  assert.equal(fields['System.IterationPath'], 'Storage\\2026\\Q4');
+  assert.equal(fields['System.AssignedTo'], 'jdoe@contoso.test');
+  const lost = await cli('run', { subject });
+  assert.equal(lost.status, 'lookup', 'resuming the parent reconciles its unfinished child write');
+  const linkA = await cli('report', { subject: first.subject, actionId: first.actionId, result: created(501) });
+  assert.equal(linkA.arguments.linkToId, 4100);
+  const second = await cli('report', { subject: linkA.subject, actionId: linkA.actionId, result: created(501) });
+  assert.equal(second.status, 'ado-write');
+  assert.equal(second.arguments.fields.find((f: { name: string }) => f.name === 'System.Title').value, 'Region-aware cache writes');
+  const linkB = await cli('report', { subject: second.subject, actionId: second.actionId, result: created(502) });
+  const complete = await cli('report', { subject: linkB.subject, actionId: linkB.actionId, result: created(502) });
+  assert.equal(complete.workKey, 'ado:contoso:501', 'only the dependency-free child is selected');
+  const parentState = JSON.parse(readFileSync(join(work.artifactRoot, 'state.json'), 'utf8'));
+  const parentWorkflow = JSON.parse(readFileSync(join(work.artifactRoot, 'workflow.json'), 'utf8'));
+  assert.deepEqual(parentState.ado.pbis, [{ id: 501, waitsFor: [] }, { id: 502, waitsFor: [501] }]);
+  assert.deepEqual(parentWorkflow.children.ids, [501, 502]);
+  assert.equal(parentWorkflow.children.completed, false);
+  const resumed = await cli('run', { subject });
+  assert.equal(resumed.status, 'wait');
+  assert.doesNotMatch(resumed.next?.say ?? '', /running worker/);
+});
+
 it('looks a lost write up by its tag instead of creating it twice, and runs it again only when it never happened', async () => {
   adoContext();
   const intentId = randomUUID();
@@ -112,6 +204,26 @@ it('looks a lost write up by its tag instead of creating it twice, and runs it a
   assert.notEqual(retried.actionId, write.actionId);
   const done = await cli('report', { subject: retried.subject, actionId: retried.actionId, result: created(733) });
   assert.equal(done.workKey, 'ado:contoso:733');
+});
+
+it('an approved existing child is enrolled without a create or a second confirmation', async () => {
+  adoContext();
+  const asked = await cli('start', { intentId: randomUUID(), title: 'Existing deliveries', tracking: 'ado', profile: 'feature',
+    ado: { team: 'Blob Store', existing: { id: 4100, type: 'Feature' } } });
+  const selected = await cli('respond', { subject: asked.subject, questionId: asked.directive.question.id, decision: 'select' });
+  const subject = selected.subject, work = resolveWork(selected.workKey);
+  await cli('prepare', { subject, native: { agents: ['general-purpose'], skills: [], instructionExecutor: 'general-purpose' } });
+  const document = proofFixture(work.artifactRoot, 'breakdown.md', '# Deliveries\nKeep the existing readiness work.\n');
+  const plan = proofFixture(work.artifactRoot, 'breakdown-children.json', { team: 'Blob Store', items: [
+    { id: 503, key: 'existing', title: 'Existing readiness work', description: 'Preserve the existing scope.', dependsOn: [] },
+  ] });
+  const ready = await cli('report', { subject, result: { outcome: 'complete', outputs: [document.path, plan.path] } });
+  const result = await cli('respond', { subject, questionId: ready.directive.question.id, decision: 'approve' });
+  assert.equal(result.status, 'wait');
+  assert.equal(resolveWork('ado:contoso:503').title, 'Existing readiness work');
+  const snapshot = JSON.parse(readFileSync(join(work.artifactRoot, 'workflow.json'), 'utf8'));
+  assert.deepEqual(snapshot.children.ids, [503]);
+  assert.equal(snapshot.children.completed, false);
 });
 
 it('replaces the preview and profile when start runs again with edited answers before Create, and keeps it on a plain replay', async () => {

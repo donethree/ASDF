@@ -32,7 +32,7 @@ export default {
       'contract-design': '## Design\nKeep answer.\n## Compatibility\nUnchanged.\n## Verification\nAcceptance.\n',
       'nfr-design': '## Design\nNo new mechanism.\n## Verification\nAcceptance.\n',
     };
-    const outputs = d.outputs.filter((o: any) => o.type !== 'approval').map((o: any) =>
+    const outputs = d.outputs.filter((o: any) => o.type !== 'approval' && o.id !== 'breakdown-children').map((o: any) =>
       proofFixture(root, o.relativePath, o.id === 'request' ? { schemaVersion: 2, kind: 'scoped-request', scope: 'Return 42', acceptance: ['R-answer'] }
         : o.id === 'implementation' ? { schemaVersion: 2, tasks: [1] }
         : o.id === 'plan' ? '# Plan\n## Task 1: Bounded answer\nKeep the answer and verify it.\n'
@@ -61,7 +61,7 @@ export default {
         stageId: d.stageId, artifact: { ...proof, id: o.id, type: o.type }, entities, claims: [],
         coverage: targets.length ? [{ requirementId: 'R-answer', status: 'covered', targets, sources: [] }] : [] });
     });
-    return { text: JSON.stringify({ outcome: d.stageId === 'breakdown' ? 'ready-for-approval' : 'complete',
+    return { text: JSON.stringify({ outcome: 'complete',
       outputs, evidence: [], indexes, ...(d.stageId === 'implementation' ? { tasks: [1] } : {}) }) };
   },
   async review(invocation: any, request: any) {

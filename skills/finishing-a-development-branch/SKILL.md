@@ -17,10 +17,11 @@ this station; it is not an instruction to open/merge/clean up a whole workflow.
   uncertain create is looked up by its source branch, not repeated.
 - Merge: real current reviewer votes/policies/build/threads and repository
   identity are required. Chat approval and worker claims are not votes.
-- Close-out: write as-built notes and historical memory; retain captured
+- Close-out: write as-built notes; retain captured
   decisions, adopted-rule sources/journals, check logs and review evidence.
   Close owned provider tasks only through actual typed effects and governing
-  assignment checks. Leave other people's items untouched.
+  assignment checks. Leave other people's items untouched. Close-out does not
+  create memories or cast votes; recorded history stays in the work context.
 
 The controller reports the exact result. Engine `done` determines whether the
 actual outcome is a retained reviewed-local branch, merged PR or completed

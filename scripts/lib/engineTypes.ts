@@ -20,7 +20,8 @@ export type EnginePlan =
   | { mode: 'legacy'; graphHash: string; stages: CompiledStage[]; originalLifecycle: WorkLifecycle; completedTasks: number[]; executionMode?: 'container' }
   | { mode: 'request'; graphHash: string; title: string; tracking: null | 'local' | 'ado'; workspacePath: string | null;
       selection: Selection | null; adoTarget: AdoCreationTarget | null; resolvedWork: string | null; canceled: boolean;
-      intake?: import('./backlogIntake.ts').IntakeState; intakeRequired?: true; entry?: string };
+      intake?: import('./backlogIntake.ts').IntakeState; intakeRequired?: true; entry?: string; description?: string; acceptanceCriteria?: string;
+      containerWorkKey?: string };
 export interface DecisionTarget { hash: string; artifacts: FileProof[] }
 export interface Question {
   id: string; prompt: string; choices: string[]; target: DecisionTarget; answerSchema?: { kind: 'text' };
@@ -99,9 +100,10 @@ export type Directive =
       advisories?: { stageId: string; checkId: string; outcome: string; reason: string; findings: import('./sensors.ts').Finding[]; proof: FileProof }[] })
   | (Actionable & { kind: 'ask'; questionId: string; prompt: string; choices: string[]; target: DecisionTarget })
   | { kind: 'wait'; subject: Subject; revision: number; stageId: string; reason: string; question: Question | null }
+  | { kind: 'create-children'; subject: Subject; revision: number; breakdownPath: string; childrenPath: string }
   | { kind: 'reconcile'; subject: Subject; revision: number; reason: string; operation: string; id: string; arguments: string[] }
   | { kind: 'paused'; subject: Subject; revision: number; reason: string }
-  | { kind: 'blocked'; subject: Subject; revision: number; reason: string; next: string; retry?: RetryResponse; adopt?: string[] }
+  | { kind: 'blocked'; subject: Subject; revision: number; reason: string; next: string; retry?: RetryResponse }
   | { kind: 'done'; subject: Subject; revision: number; outcome: 'reviewed-local-branch' | 'merged' | 'children-completed' | 'request-resolved' | 'canceled';
       workKey?: string }
   | { kind: 'error'; subject: Subject; revision: number; code: string; message: string; retry?: RetryResponse };
@@ -139,7 +141,6 @@ export type EngineEvent =
   | (EventBinding & { kind: 'blocker-result'; source: FileProof })
   | (EventBinding & { kind: 'task-effect'; source: FileProof })
   | (EventBinding & { kind: 'plan-revision'; selection: Selection })
-  | (EventBinding & { kind: 'artifact-revision'; artifacts: FileProof[] })
   | (EventBinding & { kind: 'pause'; reason: string; source: FileProof })
   | (EventBinding & { kind: 'resume' })
   | (EventBinding & { kind: 'reopen'; reason: string })
@@ -250,7 +251,7 @@ export function parseEvent(value: unknown): EngineEvent {
     'task-effect': ['source'],
     start: ['ticket'], 'stage-result': ['outcome', 'outputs', 'evidence', 'sensorInputs', 'question', 'failure', 'reason', 'tasks'],
     decision: ['decision', 'answer', 'source'], 'effect-result': ['effectId', 'outcome', 'returnedId', 'source'],
-    observation: ['source'], 'repository-bind': ['workspacePath', 'source'], 'workspace-binding': ['workspacePath', 'source'], 'plan-revision': ['selection'], 'artifact-revision': ['artifacts'], pause: ['reason', 'source'], resume: [], reopen: ['reason'],
+    observation: ['source'], 'repository-bind': ['workspacePath', 'source'], 'workspace-binding': ['workspacePath', 'source'], 'plan-revision': ['selection'], pause: ['reason', 'source'], resume: [], reopen: ['reason'],
     'feedback-reconcile': ['receipt'],
   };
   if (!Object.hasOwn(extra, value.kind)) invalid('unknown engine event kind');
@@ -322,10 +323,6 @@ export function parseEvent(value: unknown): EngineEvent {
     parseProof(v.source); if (v.kind === 'pause') string(v.reason, 'pause reason');
     if (v.kind === 'repository-bind') string(v.workspacePath, 'workspace path');
   } else if (v.kind === 'plan-revision') parseSelection(v.selection);
-  else if (v.kind === 'artifact-revision') {
-    proofs(v.artifacts);
-    if (!v.artifacts.length) invalid('adopt at least one changed document');
-  }
   else if (v.kind === 'workspace-binding') { string(v.workspacePath, 'configured workspace path'); parseProof(v.source); }
   else if (v.kind === 'feedback-reconcile') parseProof(v.receipt);
   else if (v.kind === 'reopen') bodyText(v.reason, 'reopen reason');

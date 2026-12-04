@@ -45,6 +45,23 @@ Then follow its `next`.
 Passing `"native"` to `respond`, `report`, `check` or `run` prepares the next
 worker in the same call when one is next.
 
+## Feature children
+
+After breakdown approval:
+`node "<root>\asdf.js" controller children -Json '{"subject":<subject>}'`
+The controller reads `breakdown-children.json` and uses the existing intake
+create/link/enroll steps. Follow its `ado-write` or `lookup` replies. Approval
+already covers these children; no second Create confirmation is needed.
+Stable delivery keys retain returned IDs across interruptions.
+
+An older breakdown may have only Markdown. A `children` reply names the ADO
+reads and the `controller children` input to supply. Read the approved scope
+and current parent/children, then supply that creation list; include `id` for
+existing children. Never replace started or other-owned work. Once created,
+the controller records child IDs/dependencies and selects dependency-free work.
+A child-delivery wait is not a running worker: read the recorded children's
+current ADO states and follow the reply's `controller check` input.
+
 ## Verification
 
 Verification is ASDF's own step, not a worker. When `next` names it (the stage
@@ -128,16 +145,16 @@ Local design waits are answered in chat; there is nothing to poll.
 | Where is it? | `node "<root>\asdf.js" engine status -Work <key>` |
 | What is next? | `node "<root>\asdf.js" engine next -Work <key>` |
 | Continue paused or blocked work | `node "<root>\asdf.js" engine resume -Work <key>` |
-| Use my edits to the documents | `node "<root>\asdf.js" engine adopt -Work <key>` |
+| Use my edits to the documents | Files are read as edited; no adoption command is needed. |
 | Redo a finished stage | `node "<root>\asdf.js" engine reopen -Work <key> -Json '{"stageId":"<stage>","reason":"<their words>"}'` |
 | Retry a failed attempt | `controller respond` with the `retry` question ID and `"decision":"retry"` |
 | A prepared worker was never started | `node "<root>\asdf.js" controller recover-not-invoked -Json '{"subject":<subject>,"actionId":"<actionId>"}'` |
 
 ## Replies
 
-- `blocked` with `adopt`: the person edited recorded documents; `controller
-  prepare` adopts them, reopening only the approvals that covered them. Never
-  overwrite their edits.
+- Editing a document never blocks the workflow or implicitly revokes approval.
+  A requested revision is an explicit `change` answer or `engine reopen`, not
+  a hash mismatch. `engine adopt` remains a compatibility no-op.
 - `blocked` or `error` with `retry`: present the failure; the person's retry is
   `controller respond` with `"decision":"retry"`.
 - `paused`, `blocked`, `done`, `error`: report the state and stop.

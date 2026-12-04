@@ -465,8 +465,9 @@ it('the public response binds an actual Feature-container breakdown approval to 
   const decision = cli(root, ['controller', 'respond'], { subject, questionId: question.id, targetHash: question.target.hash,
     decision: 'approve', answer: 'approve', capture });
   assert.equal(decision.code, 0, JSON.stringify(decision));
-  assert.equal(decision.json.directive.kind, 'wait');
-  assert.equal(decision.json.directive.stageId, 'close-out');
+  assert.equal(decision.json.directive.kind, 'create-children');
+  assert.equal(decision.json.status, 'children');
+  assert.match(decision.json.next.command, /controller children/);
 });
 
 it('repair A task review uses its own instruction runner and original response contract', async () => {

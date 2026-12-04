@@ -6,7 +6,7 @@
     { "id": "hld", "type": "design", "requirement": "conditional", "when": { "op": "fact", "fact": "fullDesign", "equals": true } }
   ],
   "produces": [{ "id": "close-out", "type": "close-out", "path": "as-built.json" }],
-  "worker": { "agent": "asdf:finishing-a-development-branch", "skills": ["asdf:finishing-a-development-branch"], "instructionsFiles": ["skills/finishing-a-development-branch/SKILL.md"], "behavior": "feature", "boundaries": ["Record actual delivery, as-built notes and historical memory; retain the only delivered local branch and use item.md for no-HLD routes."] },
+  "worker": { "agent": "asdf:finishing-a-development-branch", "skills": ["asdf:finishing-a-development-branch"], "instructionsFiles": ["skills/finishing-a-development-branch/SKILL.md"], "behavior": "feature", "boundaries": ["Record actual delivery and as-built notes; retain the delivered local branch and use item.md for no-HLD routes."] },
   "sensors": [{ "id": "artifact-shape", "mode": "advisory" }],
   "applicability": { "op": "always" }, "approval": "none"
 }

@@ -38,7 +38,7 @@ flowchart LR
   E --> F[Pull request]
   F -->|review comments| F
   F -->|approved and green| G[Merge via auto-complete]
-  G --> H[Close tasks, as-built notes,<br>memory bank]
+  G --> H[Close tasks and record as-built notes]
 ```
 
 - **Full-design routes.**
@@ -81,7 +81,7 @@ flowchart LR
   - ASDF fixes or answers review comments, and fixes builds.
   - Once the PR is approved, the build is green and no comment is left unanswered, ASDF sets auto-complete, and Azure DevOps merges when its policies pass.
   - After the merge, ASDF closes its tasks. It closes the parent too, but only if the parent is yours and all of its child tasks are done.
-  - It then adds as-built notes to the HLD and records the HLD and its decisions in a local **memory bank**, which future designs reuse.
+  - It adds as-built notes to the HLD and retains the decisions in the work context. It does not create memories or cast votes.
 - **Changing your mind.** Reopening an approved HLD task stops build work and sends the item back to design. This works until the PR is set to auto-complete. After that, the PR still merges.
 - **Single Tasks and Bugs.** Profile/variant selection records explicit evidence,
   rather than writing historical size/route fields.
@@ -329,7 +329,7 @@ its own profile and applicable approval/delivery route.
   change. Existing work adopts a changed route only through admitted revision;
   historical size values are preserved, not patched.
 - **The breakdown** works like a lighter HLD: a deep dive into the code across the Feature, then question rounds and approval on the Feature's **Breakdown task**, with every decision recorded. It holds the requirements, the PBIs, and only the decisions that span PBIs. Each PBI's detailed design stays in its own HLD.
-- **After approval,** ASDF creates the PBIs the breakdown lists, assigned to you, and starts the ones that wait for nothing. Each one then runs the normal flow, and its HLD starts from the breakdown, so settled questions aren't asked again.
+- **After approval,** ASDF creates the PBIs described in `breakdown-children.json` through the existing intake create/link/enroll flow, inheriting the selected parent defaults. Descriptions contain the approved scope and acceptance criteria, not the intake command. Stable delivery keys preserve returned IDs on resume; existing children can be named by ID. ASDF records the child IDs and dependencies and selects dependency-free work. Each PBI then runs its own profile.
 - **You start a PBI that waits for another,** by moving it to In Progress. ASDF never starts it; its run summary tells you when what it waits for is done. That way, for example, you can wait until an import has actually run in production.
 - **When every PBI is finished,** ASDF closes the Feature, if it's yours and all its children are complete, and posts a summary.
 - **Changing the plan.** Reopening the Breakdown task revises the breakdown. PBIs that have started keep their own HLDs, and ASDF never removes a PBI.
@@ -887,8 +887,8 @@ told.
   message. A dismissed or cancelled form is not a decision.
 - **Proofs** are `{path,sha256}` records of what was cited. Files are read as
   they are now; a recorded hash is history, not something re-checked before the
-  engine moves. The person's own edits to approved documents still reopen the
-  approvals that covered them (`adopt`).
+  engine moves. Ordinary edits do not restart stages or revoke approvals.
+  Revisions happen when the person requests them, not when a hash changes.
 - **Sensors** are advisory. Their results appear as notes on the next step and
   never block it.
 - **Tests and reviews** are the work of their stages. The engine does not
@@ -986,14 +986,10 @@ Items started before the engine existed carry on from where they are:
   a new plan, so a worker that is already running can still report.
 - `engine resume -Work <key>` lifts a blocker as well as a pause. A failed
   attempt behind the blocker still needs its own retry decision.
-- Documents ASDF recorded, and documents an approval or an open question
-  covers, are the person's to edit. `engine next` reports such edits as
-  `blocked` with an `adopt` list; `engine adopt -Work <key>` keeps the edited
-  documents as they are, reopens the approvals that covered them and redoes
-  only the stages after them. A confirmed provider action (a created PR or
-  work item) is never repeated. A changed external input still needs
-  `engine compile`, and a deleted document must be restored first.
-  `controller prepare` adopts edits on its own.
+- Documents are read as edited. Editing never produces an outside-edit blocker
+  or implicitly restarts work. `engine adopt` is retained as a compatibility
+  no-op. Use an explicit change answer or `engine reopen` to request revisions.
+  Confirmed provider actions are still reconciled rather than repeated.
 - Outside edits to bookkeeping (`stats`) and display (`slug`) fields are
   allowed. An outside change to a field that decides what the engine does or
   what the person approved is an authority conflict whose message names the

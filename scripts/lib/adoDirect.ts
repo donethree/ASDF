@@ -23,7 +23,8 @@ export function mcpServer(org: string): string | null {
   } catch { return null; }
 }
 const toolName = (server: string | null, name: string) => server ? `${server}-${name}` : name;
-const fieldList = (fields: Record<string, unknown>) => Object.entries(fields).map(([name, value]) => ({ name, value }));
+const fieldList = (fields: Record<string, unknown>) => Object.entries(fields).map(([name, value]) => ({ name, value,
+  ...(['System.Description', 'Microsoft.VSTS.Common.AcceptanceCriteria'].includes(name) ? { format: 'Markdown' } : {}) }));
 
 function defaultTarget(work: WorkContext): string {
   const root = work.repository?.workspacePath;

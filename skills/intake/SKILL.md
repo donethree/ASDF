@@ -21,7 +21,7 @@ before the item is created.
    workflow (feature, bugfix, refactor, express; recommend one), title (prefilled
    from the request).
 2. Run:
-   `node "<root>\asdf.js" controller start -Json '{"intentId":"<new uuid>","title":"<title>","entry":"<the person''s whole message>","sessionStart":<ASDF_NATIVE_SESSION_START>,"tracking":"local","profile":"<feature|bugfix|refactor|express>","delivery":"<local|pr>","workspacePath":"<repository folder, for pr>"}'`
+   `node "<root>\asdf.js" controller start -Json '{"intentId":"<new uuid>","title":"<title>","description":"<human-readable scope>","entry":"<the person''s whole message>","sessionStart":<ASDF_NATIVE_SESSION_START>,"tracking":"local","profile":"<feature|bugfix|refactor|express>","delivery":"<local|pr>","workspacePath":"<repository folder, for pr>"}'`
 3. The reply is the work's first stage (`workKey`, `next`). Continue with the
    main loop in `asdf:controller`.
 
@@ -37,12 +37,15 @@ before the item is created.
    first (`<server>-wit_backlog` list_work_items, then `<server>-wit_work_item`
    get_batch with those IDs) and pass what they returned as `featureCache`.
 2. Run:
-   `node "<root>\asdf.js" controller start -Json '{"intentId":"<new uuid>","title":"<title>","entry":"<the person''s whole message>","sessionStart":<ASDF_NATIVE_SESSION_START>,"tracking":"ado","profile":"<feature|bugfix|refactor|express>","workspacePath":"<ASDF_INTAKE.workspace.path>","ado":{"team":"<team>","type":"<type>","parent":{"id":<feature id>}},"featureCache":{"team":"<team>","items":[<features you read, optional>]}}'`
+   `node "<root>\asdf.js" controller start -Json '{"intentId":"<new uuid>","title":"<title>","description":"<human-readable scope>","acceptanceCriteria":"<acceptance criteria, if known>","entry":"<the person''s whole message>","sessionStart":<ASDF_NATIVE_SESSION_START>,"tracking":"ado","profile":"<feature|bugfix|refactor|express>","workspacePath":"<ASDF_INTAKE.workspace.path>","ado":{"team":"<team>","type":"<type>","parent":{"id":<feature id>}},"featureCache":{"team":"<team>","items":[<features you read, optional>]}}'`
    Use `"parent":{"create":{"title":"<feature title>"}}` for a new Feature,
    `"parent":null` for none, or `"existing":{"id":<id>}` instead of `parent`
    to work on an item that already exists. Optional: `"areaPath"`,
-   `"iterationPath"`, `"assignee"` (defaults: the parent's area, the team's
-   last iteration, `adoIdentity`).
+   `"iterationPath"`, `"assignee"` inherit the selected parent's values first,
+   then the team's last defaults and `adoIdentity`.
+   `description` is readable scope, constraints and exclusions, not a command
+   or a local-file pointer. `acceptanceCriteria` is optional when not yet known.
+   `entry` preserves the original message only; it is never published as scope.
 3. The reply is `question`: its `next.ask` is the Create preview. Ask it with
    `ask_user` (Create | Change | Cancel):
    - Create or Cancel: `node "<root>\asdf.js" controller respond -Json '{"subject":<subject>,"questionId":"<directive.question.id>","decision":"<create|cancel>","answer":"<the person''s words>"}'`

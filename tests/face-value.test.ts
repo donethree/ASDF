@@ -10,7 +10,8 @@ import { applyEngineEvent, loadWorkflow } from '../scripts/lib/engine.ts';
 import { setSettings } from '../scripts/lib/settings.ts';
 import { setLocalConfig } from '../scripts/lib/localConfig.ts';
 import { createLocalWork, resolveWork } from '../scripts/lib/work.ts';
-import { independentNodeTests, newFolder, proofFixture, REPO } from './helpers.ts';
+import { independentNodeTests, newContext, newFolder, proofFixture, REPO } from './helpers.ts';
+import { newItem } from '../scripts/lib/itemStore.ts';
 import adapter from './fixtures/controller-host.ts';
 
 let sequence = 0;
@@ -150,4 +151,64 @@ it('a dismissed form is not an answer and the question stays open', () => {
   const r = command(f.root, 'controller', 'respond', { subject: f.subject, questionId: q.id, decision: 'answer', answer: 'A', capture }, 1);
   assert.equal(r.error, 'ASDF_ENGINE_HUMAN_SOURCE');
   assert.equal(intake(f).question?.id, q.id);
+});
+
+async function publicController(subject: { kind: 'work'; key: string }, operation: string, input: object = {}) {
+  const result = await controller.runControllerCli([operation, '-Json', JSON.stringify({ subject, ...input })]);
+  const value = JSON.parse(result.output);
+  assert.equal(result.exitCode, 0, result.output);
+  return value;
+}
+
+async function breakdownFixture() {
+  const ctx = newContext();
+  newItem({ id: 471, org: 'contoso', project: 'Storage', kind: 'feature', type: 'Feature', title: 'Child deliveries' });
+  const work = resolveWork('ado:contoso:471'), subject = { kind: 'work' as const, key: work.key };
+  command(ctx.context, 'engine', 'open', { eventId: 'open-feature', work: work.key,
+    selection: { profile: 'feature', options: { delivery: 'pr' } } });
+  await publicController(subject, 'prepare', { native });
+  const request = proofFixture(work.artifactRoot, 'request.json', { scope: 'Deliver the approved children.' });
+  await publicController(subject, 'report', { result: { outcome: 'complete', outputs: [request.path] } });
+  const prepared = await publicController(subject, 'prepare', { native });
+  return { work, subject, prepared };
+}
+
+it('editing a recorded document is ordinary work, not a blocker or an implicit request to redo stages', async () => {
+  const f = fixture();
+  await publicController(f.subject, 'prepare', { native });
+  const request = proofFixture(f.work.artifactRoot, 'request.json', { scope: 'Original request' });
+  await publicController(f.subject, 'report', { result: { outcome: 'complete', outputs: [request.path] } });
+  writeFileSync(request.path, JSON.stringify({ scope: 'Clarified in this session' }));
+  const next = await publicController(f.subject, 'prepare', { native });
+  assert.equal(next.status, 'prepared');
+  assert.equal(intake(f).state, 'completed');
+  assert.ok(next.invocation.context.some((input: { text: string }) => input.text.includes('Clarified in this session')));
+});
+
+it('a completed breakdown asks for approval instead of requiring a special worker outcome', async () => {
+  const f = await breakdownFixture();
+  const output = proofFixture(f.work.artifactRoot, 'breakdown.md', '# Breakdown\nTwo useful deliveries.\n');
+  const result = await publicController(f.subject, 'report', { result: { outcome: 'complete', outputs: [output.path] } });
+  assert.equal(result.directive.kind, 'wait');
+  assert.deepEqual(result.directive.question.choices, ['approve', 'change']);
+  assert.equal(loadWorkflow(f.work).snapshot.stages.breakdown.state, 'awaiting-approval');
+  assert.equal(loadWorkflow(f.work).snapshot.approvals.breakdown, undefined);
+});
+
+it('public reconcile consumes a captured revision without adopting edits or rerunning the worker', async () => {
+  const f = await breakdownFixture();
+  const output = proofFixture(f.work.artifactRoot, 'breakdown.md', '# Breakdown\nOriginal deliveries.\n');
+  const first = await publicController(f.subject, 'report', { result: { outcome: 'ready-for-approval', outputs: [output.path] } });
+  await publicController(f.subject, 'respond', { questionId: first.directive.question.id, decision: 'change', answer: 'Clarify dependencies.' });
+  const revised = await publicController(f.subject, 'prepare', { native });
+  writeFileSync(output.path, '# Breakdown\nRevised dependencies.\n');
+  controller.captureToolResult({ sessionId: 's', toolName: 'task', toolArgs: { prompt: revised.captureMarker },
+    toolResult: { textResultForLlm: JSON.stringify({ outcome: 'complete', outputs: [output.path] }) } });
+  const result = await publicController(f.subject, 'reconcile');
+  assert.equal(result.status, 'reported');
+  assert.equal(result.directive.kind, 'wait');
+  const snapshot = loadWorkflow(f.work).snapshot;
+  assert.equal(snapshot.stages.breakdown.state, 'awaiting-approval');
+  assert.equal(snapshot.stages.breakdown.number, 2);
+  assert.notEqual(result.directive.question.target.hash, first.directive.question.target.hash);
 });

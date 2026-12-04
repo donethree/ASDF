@@ -261,6 +261,30 @@ it('actual shared-design adoption binds the other recorded owner without grantin
   assert.equal(getItem(41).ado.hldOwned, true);
 });
 
+it('recording existing Feature children updates both workflow children and dependency records', () => {
+  newContext();
+  newItem({ id: 50, org: 'contoso', project: 'Storage', kind: 'feature', type: 'Feature', title: 'Existing children' });
+  fixtureStage(50, 'awaiting-pbis');
+  const work = resolveWork('ado:contoso:50');
+  const source = captureAdapterSource(work, {
+    schemaVersion: 2, kind: 'provider-relation-result', subject: { kind: 'work', key: work.key }, role: 'children',
+    provider: 'ado', observedAt: '2026-12-04T02:00:00Z', complete: true, resultId: 'read-existing-children',
+    workItem: { id: 50, assignedToMe: true, stateCategory: 'InProgress' },
+    records: [
+      { id: 51, org: 'contoso', project: 'Storage', type: 'User Story', parentId: 50, assignedToMe: true, stateCategory: 'Completed', waitsFor: [] },
+      { id: 52, org: 'contoso', project: 'Storage', type: 'User Story', parentId: 50, assignedToMe: true, stateCategory: 'Proposed', waitsFor: [51] },
+    ],
+  });
+  const event = adapterEvent(work, 'work-relation', { role: 'children', source }, 'record-existing-children');
+  applyEngineEvent(work, event);
+  const snapshot = JSON.parse(readFileSync(join(work.artifactRoot, 'workflow.json'), 'utf8'));
+  assert.deepEqual(snapshot.children?.ids, [51, 52]);
+  assert.equal(snapshot.children.completed, false);
+  assert.deepEqual(getItem(50).ado.pbis, [{ id: 51, waitsFor: [] }, { id: 52, waitsFor: [51] }]);
+  applyEngineEvent(work, event);
+  assert.equal(JSON.parse(readFileSync(join(work.artifactRoot, 'workflow.json'), 'utf8')).revision, snapshot.revision);
+});
+
 it('a newer actual design reopening is not erased by an older task-result source', () => {
   parent();
   fixtureItem(42, { ado: { hldId: 43, hldOwned: true }, hld: { version: 1, approvedAt: '2026-11-07T06:00:00Z', closedAt: '2026-11-07T06:01:00Z' } });

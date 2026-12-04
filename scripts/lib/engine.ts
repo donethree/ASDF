@@ -178,18 +178,6 @@ function load(location: EngineLocation, previewRules = false): WorkflowSnapshot 
     if (conflict) snapshot.error = { code: 'ASDF_ENGINE_AUTHORITY_CONFLICT', message: conflict };
   }
   snapshot.observedChanges = [];
-  if (location.work) {
-    // Documents ASDF recorded, and documents an approval or open question
-    // covers (including ones written before the engine), are the person's to
-    // edit; an edit reopens what covered them and redoes the stages after.
-    const covered = [...Object.values(snapshot.artifacts), ...Object.values(snapshot.approvals).flatMap(a => a.target.artifacts),
-      ...Object.values(snapshot.stages).flatMap(a => ['awaiting-input', 'awaiting-approval'].includes(a.state) && a.question ? a.question.target.artifacts : [])];
-    for (const proof of covered) {
-      if (snapshot.observedChanges.includes(proof.path)) continue;
-      const path = isAbsolute(proof.path) ? proof.path : join(location.root, proof.path);
-      if (!stat(path) || fingerprint(path).sha256 !== proof.sha256) snapshot.observedChanges.push(proof.path);
-    }
-  }
   if (previewRules && location.work && !snapshot.rules && !pending.length) {
     const directive = nextFromSnapshot(location.work, snapshot);
     if (directive.kind === 'run-stage' || directive.kind === 'ask') snapshot.rules = resolveRules(location.work, null);
@@ -329,33 +317,14 @@ export function applyEngineEvent(work: WorkContext | null, input: EngineEvent, o
     if (!a || a.attemptId !== event.attemptId || a.actionId !== event.actionId) fail('ASDF_ENGINE_STALE', 'this result is for an attempt that has since been replaced');
     admitted.event = { ...event, expectedRevision: current.revision, graphHash: graphHash(current.plan) };
   }
-  if (event.kind === 'plan-revision' || event.kind === 'artifact-revision') {
-    if (event.kind === 'artifact-revision') {
-      // Adopt exactly the documents that changed, as they are now; the plan stays.
-      if (!current.observedChanges.length) fail('ASDF_ENGINE_TRANSITION', 'no recorded document changed since ASDF recorded it');
-      const external = current.plan.mode === 'profile' ? current.plan.compiled.externalInputs.map(i => i.path) : [];
-      if (current.observedChanges.some(p => external.includes(p))) fail('ASDF_ENGINE_TRANSITION', 'a selected external input changed; select its new version with engine compile');
-      const now = current.observedChanges.map(path => {
-        if (!stat(path)) fail('ASDF_ENGINE_INPUT_REQUIRED', `${path} was deleted; restore it to continue`);
-        return fingerprint(path);
-      });
-      const byPath = (a: FileProof, b: FileProof) => a.path.localeCompare(b.path);
-      if (!sameValue([...now].sort(byPath), [...event.artifacts].map(p => ({ path: p.path, sha256: p.sha256 })).sort(byPath))) {
-        fail('ASDF_ENGINE_STALE', 'adopt exactly the documents that changed, as they are now');
-      }
-      for (const p of now) location.readSet.set(p.path, p.sha256);
-      admitted.plan = current.plan;
-    } else {
-      if (!work) validateRequestSelection(location, event.selection);
-      admitted.plan = work ? compiled(event.selection, refreshWork(work)) : current.plan.mode === 'request'
-        ? { ...current.plan, selection: event.selection, graphHash: hashContent(canonical(event.selection)) } : invalid('missing request plan');
-    }
-    admitted.revisedArtifacts = Object.fromEntries(Object.entries(current.artifacts)
-      .filter(([, p]) => current.observedChanges.includes(p.path)).map(([id, p]) => [id, { ...p, ...fingerprint(p.path) }]));
+  if (event.kind === 'plan-revision') {
+    if (!work) validateRequestSelection(location, event.selection);
+    admitted.plan = work ? compiled(event.selection, refreshWork(work)) : current.plan.mode === 'request'
+      ? { ...current.plan, selection: event.selection, graphHash: hashContent(canonical(event.selection)) } : invalid('missing request plan');
+    admitted.revisedArtifacts = {};
     if (admitted.plan.mode === 'profile') for (const external of admitted.plan.compiled.externalInputs) admitted.revisedArtifacts[external.id] = {
       ...fingerprint(external.path), id: external.id, type: external.type,
     };
-    admitted.revisedIndexes = {};
   }
   if (event.kind === 'resume' && location.work?.repository?.checkout) {
     try { admitted.execution = workExecutionContext(location.work); } catch { /* the next stage reads its checkout itself */ }
@@ -495,7 +464,7 @@ function requestId(eventId: string): string {
 }
 export function requestIdFor(eventId: string): string { return requestId(eventId); }
 function openRequest(v: Record<string, any>): MutationResult {
-  const r = record(v.request, ['title', 'tracking', 'workspacePath', 'selection', 'adoTarget', 'entry'], 'intake request');
+  const r = record(v.request, ['title', 'tracking', 'workspacePath', 'selection', 'adoTarget', 'entry', 'description', 'acceptanceCriteria', 'containerWorkKey'], 'intake request');
   const title = string(r.title, 'request title');
   if (r.entry !== undefined && typeof r.entry !== 'string') invalid('entry is the person\'s own words as text');
   if (![undefined, null, 'local', 'ado'].includes(r.tracking)) invalid('tracking is local, ado, or null');
@@ -520,7 +489,10 @@ function openRequest(v: Record<string, any>): MutationResult {
   }
   const plan: EnginePlan = { mode: 'request', graphHash: hashContent(canonical(r)), title, tracking: r.tracking ?? null,
     workspacePath: r.workspacePath ?? null, selection: r.selection === undefined ? null : parseSelection(r.selection), adoTarget,
-    resolvedWork: null, canceled: false, ...(typeof r.entry === 'string' && r.entry.trim() ? { entry: r.entry } : {}) };
+    resolvedWork: null, canceled: false, ...(typeof r.entry === 'string' && r.entry.trim() ? { entry: r.entry } : {}),
+    ...(r.description ? { description: bodyText(r.description, 'description') } : {}),
+    ...(r.acceptanceCriteria ? { acceptanceCriteria: bodyText(r.acceptanceCriteria, 'acceptanceCriteria') } : {}),
+    ...(r.containerWorkKey ? { containerWorkKey: string(r.containerWorkKey, 'container work key') } : {}) };
   location.readSet = new Map();
   if (plan.selection) validateRequestSelection(location, plan.selection);
   if (r.workspacePath !== undefined) {
@@ -572,7 +544,7 @@ export const ENGINE_HELP = `ASDF deterministic engine
   compile -File <selection.json>
   verify -File <verification.json>
 Queries never write or dispatch. Engine resume resumes paused or blocked workflow, not a conversation.
-Adopt takes recorded documents as you edited them, reopens the approvals or questions that covered them and redoes only the stages after them.
+Documents are read as edited. Adopt remains a compatibility no-op; use an explicit change decision to revise an approved design.
 Reopen sends a stage back to run again at the person's request, keeping its work and history; stages after it run again too, unless one already changed Azure DevOps or git.
 Implementation reports its finished plan task numbers (tasks); while plan tasks remain, a complete result records progress and implementation runs again.
 Open: {eventId,work,selection?:{profile,options}} OR {eventId,request:{title,tracking?:null|"local"|"ado",workspacePath?,selection?,adoTarget?}}.
@@ -647,9 +619,7 @@ export function runEngine(args: string[]): { exitCode: number; output: string } 
       value = applyEngineEvent(location!.work, binding(snapshot, 'resume', `resume-${hashContent(canonical({ subject: snapshot.subject, revision: snapshot.revision }))}`), { requestId: p.request });
     } else if (operation === 'adopt') {
       const snapshot = load(location!);
-      const artifacts = snapshot.observedChanges.map(path => stat(path) ? fingerprint(path) : { path, sha256: '0'.repeat(64) });
-      value = applyEngineEvent(location!.work, { ...binding(snapshot, 'artifact-revision',
-        `adopt-${hashContent(canonical({ subject: snapshot.subject, revision: snapshot.revision, artifacts }))}`), artifacts } as EngineEvent, { requestId: p.request });
+      value = { operationApplied: false, revision: snapshot.revision, directive: nextFromSnapshot(location!.work, snapshot) };
     } else if (operation === 'pause') {
       const input = record(readInput(p.file), ['schemaVersion', 'eventId', 'expectedRevision', 'reason', 'source'], 'pause request');
       const snapshot = load(location!);

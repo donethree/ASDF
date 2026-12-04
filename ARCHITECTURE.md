@@ -947,7 +947,7 @@ Conventions:
 | `plan.md` | `writing-plans` |
 | `sdd\` | the CLI, driven by `subagent-driven-development` or `executing-plans` |
 | `reviews\` | `requesting-code-review` |
-| Qualified `memory-path` result | `finishing-a-development-branch`, at close-out. `brainstorming` reads it. Legacy name-only entries require identity verification before reuse. |
+| Qualified `memory-path` result | Historical indexes retained for explicit use. Routine close-out writes work-local as-built notes, not new memories. |
 | `<worktreeRoot>\<short-name>` | `worktree-path` reserves it; using-git-worktrees creates it. Removed at close-out only after ownership/merge checks. |
 
 The memory path encodes lowercase org, project and repo independently, with safe prefixes and escaped dots/separators. `memory-path` is the authority for its spelling. Repository names can repeat across projects; work-item folders remain numeric-id keyed with explicit cross-org collision rejection.
@@ -1037,8 +1037,9 @@ Typed `display-update`, `design-operation`, `work-relation`, `task-effect`,
 `blocker-result`, `workspace-binding`, `checkout-binding`, `worktree-reservation`,
 `watch-update`, `execution-record`, `check-execution`, `input-index`,
 `sensor-decision`, `rule-operation` and `rules-refresh` events share admission,
-reduction, source deduplication and audit-before-commit. Exact source/artifact
-hashes and checkout HEAD/branch/physical identity are rechecked before commit.
+reduction, source deduplication and audit-before-commit. Document hashes record
+history, not edit permissions. Checkout identity and the journal's concurrent
+state updates are checked before commit; ordinary document edits need no adoption.
 Slow Git/provider/command work is outside short guards. Original numeric record
 and nested versions remain unchanged; new-only sidecars/receipts are version 2.
 

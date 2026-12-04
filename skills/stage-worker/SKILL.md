@@ -19,7 +19,9 @@ produce their declared outputs at their paths and end with a StageReturn:
 ```
 
 `outcome` is one of `complete`, `ready-for-approval`, `input-required`,
-`failed` or `skip`. Outputs, evidence and indexes may be plain paths
+`failed` or `skip`. Use `complete` when the work is done; the engine opens any
+required approval itself. `ready-for-approval` remains an accepted success
+alias, not a separate worker decision. Outputs, evidence and indexes may be plain paths
 (absolute, or relative to the context folder or the code root) or
 `{"path","sha256"}` objects; the controller fingerprints them. Extra fields are
 ignored. `indexes` are optional evidence-index files that feed advisory

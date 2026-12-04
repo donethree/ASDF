@@ -80,5 +80,7 @@ export function admitWorkRelation(location: EngineLocation, snapshot: WorkflowSn
   const stage = event.role === 'children' && ['approved', 'awaiting-pbis'].includes(state.stage) ? 'awaiting-pbis'
     : event.role === 'parent' ? getTransition(state, { workItem: own, parent: records[0] }, v.observedAt).stage ?? state.stage : state.stage;
   return { legacyProjection: { stage, ado },
+    ...(event.role === 'children' ? { children: { source: event.source, ids: records.map(r => r.id),
+      completed: records.every(r => ['Completed', 'Removed'].includes(r.stateCategory)) } } : {}),
     authority: { source: event.source, observedAt: v.observedAt, assignedToMe: true, eligible: true } };
 }

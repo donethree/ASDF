@@ -110,7 +110,7 @@ function taskProgress(work: WorkContext, snapshot: WorkflowSnapshot, event: Extr
 }
 export function admitEvent(location: EngineLocation, snapshot: WorkflowSnapshot, event: EngineEvent, at: string): AdmittedEvent {
   const admitted: AdmittedEvent = { event, at }, work = location.work;
-  if (['plan-revision', 'artifact-revision', 'resume', 'feedback-reconcile', 'pause'].includes(event.kind)) return admitted;
+  if (['plan-revision', 'resume', 'feedback-reconcile', 'pause'].includes(event.kind)) return admitted;
   if (event.kind === 'reopen') {
     // Reopened implementation is told which plan tasks are already done.
     if (work && event.stageId === 'implementation') admitted.taskProgress = { completed: doneTasks(work, snapshot, []), remaining: [] };
@@ -419,6 +419,9 @@ function admitObservation(location: EngineLocation, snapshot: WorkflowSnapshot, 
     admitted.approvalAt = observedAt;
   }
   admitted.legacyProjection = t.stage ? { stage: t.stage, reason: t.reason, ...t.patch } : { stage: state.stage };
+  if (admitted.children && admitted.legacyProjection && work.ref.kind === 'ado') admitted.legacyProjection.ado = { ...state.ado,
+    pbis: admitted.children.ids.map(id => ({ id,
+      waitsFor: raw.signals.pbis.find((c: { id: number }) => c.id === id)?.waitsFor ?? state.ado.pbis.find((c: { id: number }) => c.id === id)?.waitsFor ?? [] })) };
   if (effectiveState !== state) admitted.legacyProjection = { ...admitted.legacyProjection, stage: 'answers-received',
     hld: { ...effectiveState.hld, ...(admitted.legacyProjection?.hld as object) } };
   const pending = t.patch?.hld?.pendingFeedback;

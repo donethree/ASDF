@@ -1,4 +1,4 @@
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { canonical, hashContent } from './harness.ts';
 import { fail } from './util.ts';
 import type { WorkContext } from './work.ts';
@@ -98,7 +98,9 @@ function intakePrompt(p: import('./backlogIntake.ts').IntakePreview): string {
   const parent = p.parent ? `${p.parent.id}: ${p.parent.title}` : p.newFeature ? `a new ${p.newFeature.type} "${p.newFeature.title}"` : 'none';
   return [`Create this ${p.type} in ${p.destination.label}?`, `Title: ${p.title}`, `Parent: ${parent}`,
     `Assigned to: ${p.assignee || 'nobody'}`, `Area: ${p.areaPath || 'the team default'}`, `Iteration: ${p.iterationPath || 'the team default'}`,
-    ...(p.tag ? [`Tag: ${p.tag} (lets ASDF find it again if a reply is lost)`] : [])].join('\n');
+    ...(p.tag ? [`Tag: ${p.tag} (lets ASDF find it again if a reply is lost)`] : []),
+    `Description:\n${p.fields['System.Description'] ?? p.title}`,
+    ...(p.fields['Microsoft.VSTS.Common.AcceptanceCriteria'] ? [`Acceptance criteria:\n${p.fields['Microsoft.VSTS.Common.AcceptanceCriteria']}`] : [])].join('\n');
 }
 function requestNext(snapshot: WorkflowSnapshot): Directive {
   if (snapshot.plan.mode !== 'request') throw new Error('request route required');
@@ -172,15 +174,6 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
     operation: 'recover', id: snapshot.pendingFeedback.feedbackId, arguments: subject.kind === 'work' ? ['-Work', subject.key] : ['-Request', subject.id] };
   const retry = retryResponse(snapshot);
   if (snapshot.error) return { kind: 'error', subject, revision, ...snapshot.error, ...(retry ? { retry } : {}) };
-  if (snapshot.observedChanges.length) {
-    // The plan pins an external input; a new version of one is a new plan.
-    const external = snapshot.plan.mode === 'profile' ? snapshot.plan.compiled.externalInputs.map(i => i.path) : [];
-    if (snapshot.observedChanges.some(p => external.includes(p))) return { kind: 'blocked', subject, revision,
-      reason: 'A selected external input changed; select its new version.', next: 'engine compile -File <explicit-plan-revision.json>' };
-    return { kind: 'blocked', subject, revision,
-      reason: `Edited since ASDF recorded them: ${snapshot.observedChanges.map(p => basename(p)).join(', ')}. Adopting them reopens the approvals that covered them and redoes only the stages after them.`,
-      next: 'engine adopt', adopt: snapshot.observedChanges };
-  }
   if (snapshot.state === 'paused') return { kind: 'paused', subject, revision, reason: snapshot.pauseReason ?? 'Work is paused.' };
   if (snapshot.state === 'blocked') return { kind: 'blocked', subject, revision, reason: snapshot.blocker ?? 'A required remedy is unresolved.',
     next: retry ? 'Report the verified remedy or decide retry for the current failed attempt.' : 'Resume when the blocker is resolved: engine resume.', ...(retry ? { retry } : {}) };
@@ -191,8 +184,11 @@ export function nextFromSnapshot(context: WorkContext | null, snapshot: Workflow
   if (snapshot.state === 'completed') return { kind: 'done', subject, revision,
     outcome: snapshot.plan.executionMode === 'container' ? 'children-completed' : context?.delivery.mode === 'local' ? 'reviewed-local-branch' : 'merged' };
   if (snapshot.plan.executionMode === 'container' && (snapshot.stages.breakdown?.state === 'completed' || !snapshot.stages.breakdown)
-    && !snapshot.children?.completed) return { kind: 'wait', subject, revision, stageId: 'close-out',
-      reason: 'Waiting for the child items to be delivered.', question: null };
+    && !snapshot.children?.completed) {
+    if (!snapshot.children?.ids.length) return { kind: 'create-children', subject, revision,
+      breakdownPath: join(context!.artifactRoot, 'breakdown.md'), childrenPath: join(context!.artifactRoot, 'breakdown-children.json') };
+    return { kind: 'wait', subject, revision, stageId: 'close-out', reason: 'Waiting for the child items to be delivered.', question: null };
+  }
   if (snapshot.plan.mode === 'legacy' && context?.lifecycle.stage === 'merged' && snapshot.pr?.status !== 'completed') {
     return { kind: 'reconcile', subject, revision, operation: 'observe-merged-pr',
       id: context.delivery.mode === 'pr' ? String(context.delivery.prId) : context.key,
@@ -271,7 +267,6 @@ export interface AdmittedEvent {
   prRepair?: boolean;
   intake?: import('./backlogIntake.ts').IntakeState;
   revisedArtifacts?: Record<string, ArtifactProof>;
-  revisedIndexes?: Record<string, FileProof>;
   authority?: WorkflowSnapshot['authority'];
   execution?: WorkflowSnapshot['execution'];
   pr?: WorkflowSnapshot['pr'];
@@ -379,6 +374,13 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     if (!admitted.legacyProjection) fail('ASDF_ENGINE_ADMISSION', 'a validated actual work relation result is required');
     if (admitted.localRelations) snapshot.localRelations = admitted.localRelations;
     if (admitted.authority) snapshot.authority = admitted.authority;
+    if (admitted.children) {
+      snapshot.children = admitted.children;
+      if (snapshot.plan.mode !== 'request' && snapshot.plan.executionMode === 'container'
+        && (snapshot.stages.breakdown?.state === 'completed' || !snapshot.stages.breakdown)) {
+        snapshot.state = admitted.children.completed ? 'active' : 'waiting';
+      }
+    }
   } else if (event.kind === 'pause') {
     if (!['active', 'waiting', 'blocked'].includes(snapshot.state)) fail('ASDF_ENGINE_TRANSITION', 'this workflow cannot be paused again');
     snapshot.resumeState = snapshot.state === 'waiting' ? 'waiting' : 'active'; snapshot.state = 'paused'; snapshot.pauseReason = event.reason;
@@ -415,22 +417,15 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     if (admitted.taskProgress) snapshot.completedTasks = admitted.taskProgress.completed;
     if (snapshot.state !== 'paused') snapshot.state = 'active';
     snapshot.error = null; snapshot.blocker = null;
-  } else if (event.kind === 'plan-revision' || event.kind === 'artifact-revision') {
+  } else if (event.kind === 'plan-revision') {
     if (!admitted.plan) fail('ASDF_ENGINE_ADMISSION', 'compiled plan is required');
-    // Adopting the person's edits never waits on a worker or a question: the
-    // stages an edit touches are redone and the rest carry on.
-    const adopting = event.kind === 'artifact-revision', changed = before.observedChanges;
-    if (!adopting && Object.values(snapshot.stages).some(a => ['running', 'awaiting-input'].includes(a.state))) fail('ASDF_ENGINE_BUSY', 'reconcile the active attempt before adopting a route revision');
-    const touches = (target?: { artifacts: { path: string }[] } | null) => !!target?.artifacts.some(x => changed.includes(x.path));
+    if (Object.values(snapshot.stages).some(a => ['running', 'awaiting-input'].includes(a.state))) fail('ASDF_ENGINE_BUSY', 'reconcile the active attempt before adopting a route revision');
     const newStages = stagesOf(admitted.plan), oldStages = stagesOf(snapshot.plan);
     const priorApprovals = structuredClone(snapshot.approvals);
     const invalidated = new Set<string>();
     for (const s of newStages) {
       const a = snapshot.stages[s.id], old = oldStages.find(x => x.id === s.id);
-      if (a && (a.inputs.some(x => changed.includes(x.path)
-        || before.indexes?.[x.id] && changed.includes(before.indexes[x.id].path))
-        || touches(snapshot.approvals[s.id]?.target)
-        || ['awaiting-input', 'awaiting-approval'].includes(a.state) && touches(a.question?.target)
+      if (a && (a.inputs.some(x => admitted.revisedArtifacts?.[x.id] && !sameValue(x, admitted.revisedArtifacts[x.id]))
         || old && !sameValue({ consumes: old.consumes, produces: old.produces, worker: old.worker, sensors: old.sensors, bindings: installedBindings(old.bindings) },
           { consumes: s.consumes, produces: s.produces, worker: s.worker, sensors: s.sensors, bindings: installedBindings(s.bindings) })
         || s.dependsOn.some(id => invalidated.has(id)))) invalidated.add(s.id);
@@ -441,20 +436,6 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         // A confirmed provider action (a created or merged PR, an ADO item) is
         // never repeated; the stages after it are still redone.
         if (effects.some(e => e.status === 'confirmed')) continue;
-        const covered = snapshot.approvals[s.id]?.target ?? (['awaiting-input', 'awaiting-approval'].includes(a.state) ? a.question?.target : null);
-        if (adopting && snapshot.plan.mode === 'legacy' && s.approval !== 'none' && covered && touches(covered)) {
-          // A pre-engine gate covers the documents themselves; ask again on them as edited.
-          const edited = event.kind === 'artifact-revision' ? event.artifacts : [];
-          const artifacts = covered.artifacts.map(p => edited.find(x => x.path === p.path) ?? p);
-          const target = { hash: hashContent(canonical({ reopened: covered.hash, artifacts })), artifacts };
-          const id = hashContent(canonical({ eventId: event.eventId, stageId: s.id, target }));
-          if (a.attemptId) a.history.push({ attemptId: a.attemptId, state: a.state, evidence: a.evidence });
-          snapshot.stages[s.id] = { ...emptyAttempt(), number: a.number + 1, history: a.history, state: 'awaiting-approval',
-            attemptId: id, actionId: id, question: { id, prompt: 'Decide on the edited document.', choices: ['approve', 'change'], target } };
-          delete snapshot.approvals[s.id];
-          snapshot.state = 'waiting';
-          continue;
-        }
         if (a.attemptId) a.history.push({ attemptId: a.attemptId, state: a.state, evidence: a.evidence });
         snapshot.stages[s.id] = { ...emptyAttempt(), number: a.number, history: a.history };
         delete snapshot.approvals[s.id];
@@ -464,7 +445,7 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
     snapshot.plan = admitted.plan; snapshot.observedChanges = [];
     const activeArtifactIds = new Set(newStages.flatMap(s => s.produces.map(o => o.id)));
     if (admitted.plan.mode === 'profile') admitted.plan.compiled.externalInputs.forEach(i => activeArtifactIds.add(i.id));
-    snapshot.indexes = Object.fromEntries(Object.entries({ ...snapshot.indexes, ...admitted.revisedIndexes }).filter(([id]) => activeArtifactIds.has(id)));
+    snapshot.indexes = Object.fromEntries(Object.entries(snapshot.indexes ?? {}).filter(([id]) => activeArtifactIds.has(id)));
     if (snapshot.plan.mode === 'request' && snapshot.plan.selection) {
       for (const id of ['profile-choice', ...(snapshot.plan.selection.options.delivery === 'local' ? ['repository-choice'] : [])]) {
         const choosing = snapshot.stages[id];
@@ -687,20 +668,18 @@ export function reduceEvent(context: WorkContext | null, before: WorkflowSnapsho
         }
       }
       if (admitted.taskProgress) snapshot.completedTasks = admitted.taskProgress.completed;
-      if (event.outcome === 'complete' && admitted.taskProgress?.remaining.length) {
+      if (['complete', 'ready-for-approval'].includes(event.outcome) && admitted.taskProgress?.remaining.length) {
         // Planned tasks remain: the stage runs again for them.
         a.state = 'pending'; snapshot.state = 'active';
-      } else if (event.outcome === 'complete') {
-        if (stage.approval !== 'none') fail('ASDF_ENGINE_APPROVAL_REQUIRED', 'technical results cannot supply a human gate decision');
-        a.state = 'completed'; snapshot.state = 'active';
-        if (stage.id === 'close-out') snapshot.state = 'completed';
-      } else if (event.outcome === 'ready-for-approval') {
-        if (stage.approval === 'none') fail('ASDF_ENGINE_TRANSITION', 'this technical stage has no approval gate');
+      } else if (['complete', 'ready-for-approval'].includes(event.outcome) && stage.approval !== 'none') {
         const target = stage.approval === 'pr' ? targetFor(stage, snapshot, context)
           : { hash: hashContent(canonical({ subject: snapshot.subject, gate: stage.approval, artifacts: a.outputs })),
             artifacts: a.outputs.map(({ path, sha256 }) => ({ path, sha256 })) };
         a.question = { id: event.actionId, prompt: 'Decide on the complete current target.', choices: ['approve', 'change'], target };
         a.state = 'awaiting-approval'; snapshot.state = 'waiting';
+      } else if (['complete', 'ready-for-approval'].includes(event.outcome)) {
+        a.state = 'completed'; snapshot.state = 'active';
+        if (stage.id === 'close-out') snapshot.state = 'completed';
       } else if (event.outcome === 'input-required') {
         a.state = 'awaiting-input'; a.question = event.question!; snapshot.state = 'waiting';
       } else if (event.outcome === 'skip') {

@@ -11,10 +11,10 @@ import { atomicJson, atomicText, withDirectoryGuard } from './localState.ts';
 import { contextPath, getSettings, getConfig } from './settings.ts';
 import { workExecutionContext } from './execution.ts';
 import { resolveWork, workArtifactPath } from './work.ts';
-import { adoptIntake, executeLocalIntake, directPreview, teamDestination, type StartAdo } from './backlogIntake.ts';
+import { adoptIntake, executeLocalIntake, directPreview, teamDestination, breakdownChildren, type StartAdo } from './backlogIntake.ts';
 import { canonical, hashContent } from './harness.ts';
 import { AsdfError, fail, git, isObject } from './util.ts';
-import { record, parseSubject, parseProof, string, type ActionTicket, type Directive,
+import { record, parseSubject, parseProof, string, bodyText, type ActionTicket, type Directive,
   type EngineEvent, type FileProof, type Subject } from './engineTypes.ts';
 import type { WorkExecutionContext } from './execution.ts';
 import type { ResolvedBinding } from './workflowTypes.ts';
@@ -227,13 +227,7 @@ function promoteRequestConversation(subject: Subject) {
   presentQuestion(workSubject, engine('next', workSubject));
 }
 export function prepareController(subject: Subject, base?: string, host?: ControllerHost, native?: NativeCapabilities): any {
-  let d: Directive = engine('next', subject);
-  if (d.kind === 'blocked' && d.adopt?.length) {
-    // The person edited recorded documents; adopting them reopens the
-    // approvals that covered them.
-    engine('adopt', subject);
-    d = engine('next', subject);
-  }
+  const d: Directive = engine('next', subject);
   if (d.kind === 'wait' && d.question) {
     presentQuestion(subject, d);
     return { status: 'question', directive: engine('next', subject) };
@@ -785,9 +779,15 @@ export async function settle(start: Subject, native?: NativeCapabilities): Promi
       subject = { kind: 'work', key: d.workKey! };
       const note = bindWorkspace(subject, origin);
       if (note) notes.push(note);
+      if (origin?.containerWorkKey) {
+        const intake = engine('next', subject) as Directive;
+        if (intake.kind === 'run-stage' && intake.stageId === 'intake') completeWorkIntake(subject, intake, origin);
+        subject = { kind: 'work', key: origin.containerWorkKey }; origin = null;
+      }
       continue;
     }
     const extra = notes.length ? { notes } : {};
+    if (d.kind === 'create-children') return createChildrenController(subject, undefined, native);
     if (d.kind === 'ask') {
       const prepared = prepareController(subject);
       if (prepared.status === 'question') return reply(subject, 'question', engine('next', subject), extra);
@@ -821,7 +821,10 @@ export async function settle(start: Subject, native?: NativeCapabilities): Promi
 function completeWorkIntake(subject: Subject, d: RunDirective, origin: RequestPlan | null) {
   const work = resolveWork((subject as { key: string }).key), started = engine('start', subject, d.ticket);
   const t: ActionTicket = started.ticket ?? d.ticket, intake = origin?.intake;
-  const value = { schemaVersion: 2, kind: 'scoped-request', workKey: work.key, title: work.title, scope: origin?.entry ?? work.title,
+  const scope = intake?.preview.fields['System.Description'] ?? origin?.description ?? work.title;
+  const acceptanceCriteria = intake?.preview.fields['Microsoft.VSTS.Common.AcceptanceCriteria'] ?? origin?.acceptanceCriteria;
+  const value = { schemaVersion: 2, kind: 'scoped-request', workKey: work.key, title: work.title, scope,
+    ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
     ...(origin?.entry ? { entry: origin.entry } : {}), tracking: work.ref.kind, profile: work.profile, delivery: work.delivery.mode,
     ...(work.ref.kind === 'ado' ? { ado: { org: work.ref.org, id: work.ref.id, ...(intake ? { type: intake.preview.type,
       parentId: intake.featureId ?? intake.preview.parent?.id ?? intake.preview.existing?.parentId ?? null } : {}) } } : {}),
@@ -1048,12 +1051,13 @@ function asUuid(value: string) {
 }
 export interface StartInput {
   intentId: string; title: string; entry?: string; sessionStart?: unknown; tracking: 'local' | 'ado';
+  description?: string; acceptanceCriteria?: string;
   profile: string; delivery?: 'local' | 'pr'; workspacePath?: string; ado?: StartAdo;
   featureCache?: { team: string; items: unknown[] }; native?: NativeCapabilities;
 }
 // Opens the work from every intake answer at once. Local work is created
 // straight away; Azure DevOps work stops once, at the Create preview.
-export async function startController(input: unknown): Promise<any> {
+export async function startController(input: unknown, containerWorkKey?: string): Promise<any> {
   const v = record(input, fieldsOf('start'), 'start') as StartInput;
   const intentId = string(v.intentId, 'intentId (a new UUID for this piece of work)'), title = string(v.title, 'title');
   if (!['local', 'ado'].includes(v.tracking)) fail('ASDF_CONTROLLER_ARGUMENT', 'tracking is local or ado');
@@ -1076,7 +1080,10 @@ export async function startController(input: unknown): Promise<any> {
   }
   const eventId = `start-${intentId}`, subject: Subject = { kind: 'request', id: requestIdFor(eventId) };
   const request = { title, tracking: v.tracking, selection: { profile: v.profile, options: { delivery } },
-    ...(v.workspacePath ? { workspacePath: v.workspacePath } : {}), ...(v.entry ? { entry: v.entry } : {}) };
+    ...(v.workspacePath ? { workspacePath: v.workspacePath } : {}), ...(v.entry ? { entry: v.entry } : {}),
+    ...(v.description ? { description: bodyText(v.description, 'description') } : {}),
+    ...(v.acceptanceCriteria ? { acceptanceCriteria: bodyText(v.acceptanceCriteria, 'acceptanceCriteria') } : {}),
+    ...(containerWorkKey ? { containerWorkKey } : {}) };
   if (!readSnapshot(location(subject))) engine('open', subject, { eventId, request });
   if (v.sessionStart !== undefined && !readSnapshot(location(subject))?.nativeConversation) {
     selectControllerConversation({ subject, sessionStart: v.sessionStart, entry: v.entry ?? title });
@@ -1095,7 +1102,7 @@ export async function startController(input: unknown): Promise<any> {
       const key = teamCacheKey(ado.team, ado.project);
       const known = { features: key ? cache.features?.[key]?.items ?? [] : [], teamDefaults: key ? cache.teamDefaults?.[key] : undefined,
         adoIdentity: ado.assignee ?? (getConfig() as any)?.adoIdentity ?? cache.adoIdentity };
-      const preview = directPreview(intentId, title, v.entry, v.profile, ado, known);
+      const preview = directPreview(intentId, title, v.description, v.profile, ado, known, v.acceptanceCriteria);
       if (s.plan.mode === 'request' && (!s.plan.intake || canonical(s.plan.intake.preview) !== canonical(preview))) {
         const id = hashContent(canonical(preview)).slice(0, 32);
         const path = enginePath(location(subject), 'engine', 'controller', `intake-preview-${id}.json`);
@@ -1109,7 +1116,62 @@ export async function startController(input: unknown): Promise<any> {
           ...(ado.areaPath ? { areaPath: ado.areaPath } : {}), ...(ado.iterationPath ? { iterationPath: ado.iterationPath } : {}) } } } : {}) }));
     }
   } else updateIntakeCache(c => ({ ...c, lastDestination: { local: true } }));
+  if (containerWorkKey) {
+    const s = readSnapshot(location(subject))!;
+    if (s.plan.mode === 'request' && s.plan.intake && !s.plan.intake.authorized) {
+      const parent = resolveWork(containerWorkKey), owner = readSnapshot(workLocation(parent))!;
+      const approval = owner.approvals.breakdown?.source ?? fingerprint(workArtifactPath(parent, 'state.json'));
+      const prepared = prepareController(subject);
+      engine('decide', subject, bind(prepared.ticket, 'decision', {
+        decision: s.plan.intake.preview.mode === 'existing' ? 'select' : 'create', source: approval,
+      }, 'approved-breakdown'));
+    }
+  }
   return settle(subject, v.native);
+}
+
+async function createChildrenController(subject: Subject, input?: unknown, native?: NativeCapabilities): Promise<any> {
+  const d = engine('next', subject) as Directive;
+  if (d.kind !== 'create-children' || subject.kind !== 'work') return reply(subject, d.kind, d);
+  const parent = resolveWork(subject.key);
+  if (parent.ref.kind !== 'ado') fail('ASDF_INTAKE_INVALID', 'ADO child creation belongs to an ADO Feature');
+  if (input === undefined && !existsSync(d.childrenPath)) return reply(subject, 'children', d, {
+    reads: readsFor(parent).reads,
+    say: `Read the approved breakdown at ${d.breakdownPath} and the current ADO children. Supply their human-readable scope, acceptance criteria, defaults and dependency keys; include id for children that already exist.`,
+    next: { command: `${ENTRY} controller children -Json`, input: { subject, children: {
+      team: '<selected team>', assignee: '<parent assignee>', areaPath: '<parent area>', iterationPath: '<parent iteration>',
+      items: [{ key: '<delivery key>', title: '<title>', description: '<approved scope>', acceptanceCriteria: '<acceptance criteria>',
+        profile: 'feature', workspacePath: '<repository>', dependsOn: [] }],
+    } } },
+  });
+  const plan = breakdownChildren(input ?? JSON.parse(readFileSync(d.childrenPath, 'utf8')));
+  if (input !== undefined) atomicJson(d.childrenPath, plan);
+  const recorded: { id: number; key: string; waitsFor: number[] }[] = [];
+  const ids = new Map<string, number>();
+  let ready: string | null = null;
+  for (const child of plan.items) {
+    const intentId = asUuid(`child:${parent.key}:${child.key}`), requestId = requestIdFor(`start-${intentId}`);
+    const request = readSnapshot(requestLocation(requestId)), p = request?.plan.mode === 'request' ? request.plan : null;
+    const existing = child.id && itemPath(child.id) ? resolveWork(`ado:${parent.ref.org}:${child.id}`) : null;
+    if (!existing && !p?.resolvedWork) return startController({ intentId, title: child.title, description: child.description,
+      acceptanceCriteria: child.acceptanceCriteria, tracking: 'ado', profile: child.profile,
+      workspacePath: child.workspacePath ?? parent.repository?.workspacePath,
+      ado: { team: plan.team, project: getItem(parent.ref.id).project,
+        ...(child.id ? { existing: { id: child.id, type: getConfig().workItemTypes.parent[0], parentId: parent.ref.id } }
+          : { parent: { id: parent.ref.id, title: parent.title, areaPath: plan.areaPath, iterationPath: plan.iterationPath, assignee: plan.assignee } }),
+        areaPath: plan.areaPath, iterationPath: plan.iterationPath, assignee: plan.assignee },
+    }, parent.key);
+    const work = existing ?? resolveWork(p!.resolvedWork!);
+    if (work.ref.kind !== 'ado' || getItem(work.ref.id).ado.parentId !== parent.ref.id) fail('ASDF_INTAKE_INVALID', 'the existing child must belong to this Feature');
+    ids.set(child.key, work.ref.id);
+    recorded.push({ id: work.ref.id, key: child.key, waitsFor: [] });
+    if (!child.id && !child.dependsOn.length && ['new', 'tracked'].includes(work.lifecycle.stage)) ready ??= work.key;
+  }
+  for (const child of recorded) child.waitsFor = plan.items.find(c => c.key === child.key)!.dependsOn.map(key => ids.get(key)!);
+  const preserved = getItem(parent.ref.id).ado.pbis.filter((c: { id: number }) => !recorded.some(r => r.id === c.id));
+  const result = await checkController({ subject, signals: { pbis: [...preserved, ...recorded].map(c => ({ id: c.id,
+    parentId: parent.ref.kind === 'ado' ? parent.ref.id : null, waitsFor: c.waitsFor })) } });
+  return ready ? settle({ kind: 'work', key: ready }, native) : result;
 }
 function teamDestinationOrNull(team: string, project?: string) {
   try { return teamDestination(team, project); } catch { return null; }
@@ -1321,6 +1383,10 @@ export async function runControllerCli(args: string[]) {
     }
     let value: any;
     if (operation === 'start') value = await startController(input);
+    else if (operation === 'children') {
+      record(input, fieldsOf('children'), 'approved children');
+      value = await createChildrenController(parseSubject(input.subject), input.children, input.native);
+    }
     else if (operation === 'capture-user') value = captureUserPrompt(input);
     else if (operation === 'capture-session') value = captureSessionStart(input);
     else if (operation === 'bind-session') value = bindControllerSession(input);

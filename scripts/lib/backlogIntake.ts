@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import { contextPath, getConfig } from './settings.ts';
 import { scopeKey, normalizeConfig, type WatchSource } from './watchScopes.ts';
 import { canonical, hashContent } from './harness.ts';
-import { string, type Selection } from './engineTypes.ts';
-import { AsdfError, fail } from './util.ts';
+import { bodyText, string, type Selection } from './engineTypes.ts';
+import type { ProfileId } from './workflowTypes.ts';
+import { AsdfError, fail, isObject } from './util.ts';
 import { runEngine } from './engine.ts';
 import { enginePath, requestLocation, readSnapshot } from './engineStore.ts';
 import { atomicJson } from './localState.ts';
@@ -64,11 +65,42 @@ export function intakeRoots(): { schemaVersion: 2; destinations: Destination[]; 
 
 export interface StartAdo {
   team: string; project?: string; type?: string;
-  parent?: { id: number; title?: string; areaPath?: string; iterationPath?: string } | { create: { title: string } } | null;
+  parent?: { id: number; title?: string; areaPath?: string; iterationPath?: string; assignee?: string } | { create: { title: string } } | null;
   existing?: { id: number; title?: string; type?: string; parentId?: number | null };
   areaPath?: string; iterationPath?: string; assignee?: string;
 }
 export interface Known { features: FeatureRow[]; teamDefaults?: { areaPath?: string; iterationPath?: string }; adoIdentity?: string }
+
+export interface BreakdownChild {
+  key: string; title: string; description: string; acceptanceCriteria?: string;
+  profile: ProfileId; workspacePath?: string; dependsOn: string[]; id?: number;
+}
+export interface BreakdownChildren {
+  team: string; assignee?: string; areaPath?: string; iterationPath?: string; items: BreakdownChild[];
+}
+export function breakdownChildren(value: unknown): BreakdownChildren {
+  if (!isObject(value)) fail('ASDF_INTAKE_INVALID', 'the child creation list needs a team and items');
+  const v = value;
+  if (!Array.isArray(v.items) || !v.items.length) fail('ASDF_INTAKE_INVALID', 'list the child deliveries in the approved breakdown');
+  const items: BreakdownChild[] = v.items.map((raw: unknown) => {
+    if (!isObject(raw)) fail('ASDF_INTAKE_INVALID', 'describe each child delivery');
+    const c = raw;
+    const profile = c.profile ?? 'feature';
+    if (!['feature', 'bugfix', 'refactor', 'express'].includes(profile)) fail('ASDF_INTAKE_INVALID', 'choose a supported child profile');
+    if (c.id !== undefined && (!Number.isSafeInteger(c.id) || c.id < 1)) fail('ASDF_INTAKE_INVALID', 'an existing child needs its ADO ID');
+    if (c.dependsOn !== undefined && !Array.isArray(c.dependsOn)) fail('ASDF_INTAKE_INVALID', 'child dependencies are delivery keys');
+    return { ...c, key: string(c.key, 'delivery key'), title: string(c.title, 'child title'),
+      description: bodyText(c.description, 'child description'), profile, dependsOn: c.dependsOn ?? [] };
+  });
+  const keys = new Set(items.map(c => c.key)), remaining = new Set(keys);
+  if (keys.size !== items.length || items.some(c => c.dependsOn.some(k => !keys.has(k)))) fail('ASDF_INTAKE_INVALID', 'use unique child keys and dependencies from this breakdown');
+  while (remaining.size) {
+    const ready = items.filter(c => remaining.has(c.key) && c.dependsOn.every(k => !remaining.has(k)));
+    if (!ready.length) fail('ASDF_INTAKE_INVALID', 'child dependencies contain a cycle');
+    for (const c of ready) remaining.delete(c.key);
+  }
+  return { ...v, team: string(v.team, 'team'), items };
+}
 
 export function teamDestination(team: string, project?: string): Destination & { mcpServer: string | null } {
   const config = getConfig();
@@ -81,11 +113,10 @@ export function teamDestination(team: string, project?: string): Destination & {
   const org = (config.orgs as { org: string; mcpServer?: string }[]).find(o => o.org.toLowerCase() === found[0].org.toLowerCase());
   return { ...found[0], mcpServer: org?.mcpServer ?? null };
 }
-const escapeHtml = (s: string) => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
-
 // The preview of what will be created, built from the answers, configuration
 // and what intake remembers. The person confirms it before anything is written.
-export function directPreview(intentId: string, title: string, entry: string | undefined, profile: string, ado: StartAdo, known: Known): IntakePreview {
+export function directPreview(intentId: string, title: string, description: string | undefined, profile: string, ado: StartAdo, known: Known,
+  acceptanceCriteria?: string): IntakePreview {
   const config = getConfig(), dest = teamDestination(ado.team, ado.project);
   const types = config.workItemTypes as { parent: string[]; task: string[]; feature: string[] };
   const type = ado.existing?.type ?? ado.type
@@ -113,14 +144,16 @@ export function directPreview(intentId: string, title: string, entry: string | u
     if (!Number.isSafeInteger(id) || id < 1) fail('ASDF_INTAKE_INVALID', 'the parent needs its numeric ID');
     const row = known.features.find(f => f.id === id);
     parent = item(id, types.feature[0] ?? 'Feature', p.title ?? row?.title ?? `Feature ${id}`,
-      { areaPath: p.areaPath ?? row?.areaPath ?? '', iterationPath: p.iterationPath ?? row?.iterationPath ?? '' });
+      { areaPath: p.areaPath ?? row?.areaPath ?? '', iterationPath: p.iterationPath ?? row?.iterationPath ?? '',
+        assignee: p.assignee ?? row?.assignedTo ?? '' });
   }
   const areaPath = ado.areaPath ?? parent?.areaPath ?? known.teamDefaults?.areaPath ?? '';
-  const iterationPath = ado.iterationPath ?? known.teamDefaults?.iterationPath ?? '';
-  const assignee = ado.assignee ?? known.adoIdentity ?? '';
+  const iterationPath = ado.iterationPath ?? (parent?.iterationPath || known.teamDefaults?.iterationPath) ?? '';
+  const assignee = ado.assignee ?? (parent?.assignee || known.adoIdentity) ?? '';
   const common = { 'System.Tags': tag, ...(areaPath ? { 'System.AreaPath': areaPath } : {}), ...(assignee ? { 'System.AssignedTo': assignee } : {}) };
   const fields: Record<string, unknown> = { 'System.Title': title, ...common, ...(iterationPath ? { 'System.IterationPath': iterationPath } : {}),
-    ...(entry ? { 'System.Description': `<p>${escapeHtml(entry)}</p>` } : {}) };
+    'System.Description': description?.trim() ? description : title,
+    ...(acceptanceCriteria?.trim() ? { 'Microsoft.VSTS.Common.AcceptanceCriteria': acceptanceCriteria } : {}) };
   const recipe: RecipeStep[] = [];
   if (p && 'create' in p) {
     const featureTitle = string(p.create?.title, 'new feature title');

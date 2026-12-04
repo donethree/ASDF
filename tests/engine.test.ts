@@ -375,29 +375,18 @@ it('completed historical inspection does not validate an unused present-day work
     }
   }
 });
-it('blocked unpinned guidance preview does not resolve rules before checking its actual adopted inputs', async () => {
+it('edited external guidance does not require document adoption before continuing', async () => {
   const f = await fixture(), sourceRoot = newFolder('preview-input');
   const original = '# Selected knowledge\nCurrent source.\n';
   const source = file(sourceRoot, 'policy.md', original), selection = { ...f.selection, options: { ...f.selection.options,
     externalInputs: [{ id: 'policy', type: 'rule', path: 'policy.md', root: sourceRoot, evidence: ['explicit-source-selection'] }] } };
   assert.equal(cli(f.root, 'compile', { eventId: 'preview-source-revision', work: f.work.key,
     expectedRevision: next(f).revision, selection }).code, 0);
-  const ticket = next(f).ticket, config = join(f.work.artifactRoot, '..', '..', 'workflow-config.json');
-  file(sourceRoot, 'policy.md', '# Changed source\nNot yet adopted.\n');
-  writeFileSync(config, '{"schemaVersion":1,"ruleMemberships":[]}');
-  const before = tree(f.work.artifactRoot);
-  try {
-    const blocked = next(f);
-    assert.equal(blocked.kind, 'blocked');
-    assert.deepEqual(f.a.loadWorkflow(f.work, { previewRules: true }).snapshot.observedChanges, [source.path]);
-    assert.equal(f.a.loadWorkflow(f.work, { previewRules: true }).snapshot.rules, undefined);
-    const refused = cli(f.root, 'start', ticket);
-    assert.equal(refused.json.error, 'ASDF_ENGINE_INPUT_STALE');
-    assert.deepEqual(tree(f.work.artifactRoot), before);
-  } finally {
-    fs.rmSync(config);
-    file(sourceRoot, 'policy.md', original);
-  }
+  file(sourceRoot, 'policy.md', '# Changed source\nRead the current guidance.\n');
+  const current = next(f);
+  assert.equal(current.kind, 'run-stage');
+  assert.equal(cli(f.root, 'start', current.ticket).code, 0);
+  assert.match(readFileSync(source.path, 'utf8'), /Read the current guidance/);
   assert.equal(next(f).kind, 'run-stage');
 });
 it('public verification executes and reads back its real unpinned receipt without unrelated rule configuration', async () => {
@@ -731,7 +720,7 @@ it('a blocked local item resumes on request instead of asking to retry an attemp
   assert.equal(resumed.code, 0, JSON.stringify(resumed));
   assert.notEqual(next(f).kind, 'blocked');
 });
-it('an edited pre-engine design is adopted and asked about again on its edited content', async () => {
+it('editing a pre-engine design preserves its open approval question', async () => {
   await api(); newContext();
   newItem({ org: 'contoso', project: 'Storage', id: 444, kind: 'parent', type: 'User Story', title: 'Edited design' });
   setItem(444, { ado: { hldId: 4440, hldOwned: true }, hld: { version: 1 } });
@@ -743,20 +732,18 @@ it('an edited pre-engine design is adopted and asked about again on its edited c
   assert.equal(asked.kind, 'wait'); assert.equal(asked.stageId, 'design-approval');
   const edited = '# HLD\nEdited by the person before approving.\n';
   file(work.artifactRoot, 'hld.md', edited);
-  const blocked = next(f);
-  assert.equal(blocked.kind, 'blocked');
-  assert.deepEqual(blocked.adopt, asked.question.target.artifacts.map((a: { path: string }) => a.path));
+  assert.equal(next(f).kind, 'wait');
   const adopted = cli(f.root, 'adopt', undefined, ['-Work', work.key]);
   assert.equal(adopted.code, 0, JSON.stringify(adopted));
   const reasked = next(f);
   assert.equal(reasked.kind, 'wait'); assert.equal(reasked.stageId, 'design-approval');
-  assert.notEqual(reasked.question.target.hash, asked.question.target.hash);
+  assert.equal(adopted.json.operationApplied, false);
+  assert.equal(reasked.question.id, asked.question.id);
   const current = fingerprint(hld.path).sha256;
   assert.notEqual(current, hld.sha256);
-  assert.deepEqual(reasked.question.target.artifacts.map((a: { sha256: string }) => a.sha256), [current]);
   assert.equal(readFileSync(hld.path, 'utf8'), edited, 'adoption never rewrites the person\'s edit');
 });
-it('an edited approved design reopens its approval and redoes only the stages after it', async () => {
+it('editing an approved design does not implicitly revoke approval or redo completed stages', async () => {
   const f = await fixture('feature');
   while (next(f).kind === 'run-stage') await complete(f);
   const d = next(f), s = start(f, d);
@@ -764,15 +751,13 @@ it('an edited approved design reopens its approval and redoes only the stages af
   assert.equal(next(f).stageId, 'planning');
   const hld = d.target.artifacts.find((a: { path: string }) => /hld\.md$/.test(a.path)).path;
   writeFileSync(hld, `${readFileSync(hld, 'utf8')}\nEdited by the person after approval.\n`);
-  const blocked = next(f);
-  assert.equal(blocked.kind, 'blocked');
-  assert.deepEqual(blocked.adopt, [hld]);
+  assert.equal(next(f).stageId, 'planning');
   assert.equal(cli(f.root, 'adopt', undefined, ['-Work', f.work.key]).code, 0);
   const status = cli(f.root, 'status', undefined, ['-Work', f.work.key]).json;
   assert.equal(status.stages['hld-synthesis'].state, 'completed', 'the edited design is kept, not regenerated');
-  assert.equal(status.stages['design-review'].state, 'pending');
-  assert.equal(status.stages['design-approval'].state, 'pending');
-  assert.equal(next(f).stageId, 'design-review', 'only the stages after the edited design are redone');
+  assert.equal(status.stages['design-review'].state, 'completed');
+  assert.equal(status.stages['design-approval'].state, 'completed');
+  assert.equal(next(f).stageId, 'planning');
 });
 it('ADO admission verifies a real current checkout instead of nullable historical metadata', async () => {
   const a = await api(), ctx = newContext();
@@ -1048,7 +1033,7 @@ it('an ADO Feature container approves breakdown once and waits for actual childr
   const waiting = next(f), q = waiting.question;
   const gate = { ...d, questionId: q.id, target: q.target };
   assert.equal(cli(f.root, 'decide', event({ ...s, revision: ready.json.revision }, 'decision', { decision: 'approve', source: human(f, gate, 'approve') })).code, 0);
-  assert.equal(next(f).kind, 'wait');
+  assert.equal(next(f).kind, 'create-children');
   assert.equal(getItem(471).stage, 'awaiting-pbis');
   observe([{ id: 472, parentId: 471, stateCategory: 'Completed' }, { id: 473, parentId: 471, stateCategory: 'Completed' }]);
   assert.equal(next(f).stageId, 'close-out');
